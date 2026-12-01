@@ -81,10 +81,7 @@ export const UserManagementView: React.FC = () => {
           isFieldWorker: resolvedIsFieldWorker
         });
       } else {
-        const isFw = Boolean(u.isFieldWorker || [
-          'Site Survey Engineer', 'Site Inspector', 'Civil Team',
-          'Structure Team', 'Installation Team', 'Electrical Team', 'Technician'
-        ].includes(u.role));
+        const isFw = Boolean(u.isFieldWorker);
         const userEmp: Employee = {
           id: u.id,
           employeeCode: u.employeeId || `EMP-${u.id.slice(-4).toUpperCase()}`,
@@ -153,7 +150,7 @@ export const UserManagementView: React.FC = () => {
     designation: 'Solar Engineer',
     role: 'Site Survey Engineer',
     phone: '',
-    isFieldWorker: true,
+    isFieldWorker: false,
     loginEnabled: true,
     status: 'ACTIVE',
     tempPassword: ''
@@ -213,18 +210,7 @@ export const UserManagementView: React.FC = () => {
         (statusFilter === 'ACTIVE' && emp.status === 'ACTIVE' && emp.accountStatus !== 'DISABLED') ||
         (statusFilter === 'DISABLED' && (emp.accountStatus === 'DISABLED' || emp.status === 'INACTIVE'));
 
-      const isFw = Boolean(
-        emp.isFieldWorker ??
-          [
-            'Site Survey Engineer',
-            'Site Inspector',
-            'Civil Team',
-            'Structure Team',
-            'Installation Team',
-            'Electrical Team',
-            'Technician'
-          ].includes(emp.systemRole || '')
-      );
+      const isFw = Boolean(emp.isFieldWorker);
 
       const matchesFieldWorker =
         fieldWorkerFilter === 'ALL' ||
@@ -244,20 +230,7 @@ export const UserManagementView: React.FC = () => {
     const active = nonCustomerEmployees.filter(
       e => e.status === 'ACTIVE' && e.accountStatus !== 'DISABLED'
     ).length;
-    const fieldWorkers = nonCustomerEmployees.filter(e =>
-      Boolean(
-        e.isFieldWorker ??
-          [
-            'Site Survey Engineer',
-            'Site Inspector',
-            'Civil Team',
-            'Structure Team',
-            'Installation Team',
-            'Electrical Team',
-            'Technician'
-          ].includes(e.systemRole || '')
-      )
-    ).length;
+    const fieldWorkers = nonCustomerEmployees.filter(e => Boolean(e.isFieldWorker)).length;
 
     return { total, active, fieldWorkers };
   }, [employees]);
@@ -312,18 +285,7 @@ export const UserManagementView: React.FC = () => {
       designation: emp.designation || 'Solar Engineer',
       role: (emp.systemRole || emp.assignedRole || 'Site Survey Engineer') as UserRole,
       phone: emp.phone || '',
-      isFieldWorker: Boolean(
-        emp.isFieldWorker ??
-          [
-            'Site Survey Engineer',
-            'Site Inspector',
-            'Civil Team',
-            'Structure Team',
-            'Installation Team',
-            'Electrical Team',
-            'Technician'
-          ].includes(emp.systemRole || '')
-      ),
+      isFieldWorker: Boolean(emp.isFieldWorker),
       loginEnabled: emp.loginEnabled ?? true,
       status: emp.accountStatus === 'DISABLED' || emp.status === 'INACTIVE' ? 'INACTIVE' : 'ACTIVE',
       tempPassword: ''
@@ -520,7 +482,8 @@ export const UserManagementView: React.FC = () => {
           phone: formData.phone.trim() || '+91 98000 00000',
           status: formData.status === 'ACTIVE' ? 'ACTIVE' : 'INACTIVE',
           employee_id: cleanCode,
-          isFieldWorker: formData.isFieldWorker,
+          isFieldWorker: Boolean(formData.isFieldWorker),
+          is_field_worker: formData.isFieldWorker ? 1 : 0,
           login_enabled: formData.loginEnabled ? 1 : 0
         });
         await storageService.hydrateFromBackend();
@@ -696,18 +659,7 @@ export const UserManagementView: React.FC = () => {
                   const roleDef = ROLE_DEFINITIONS.find(
                     r => r.role === (emp.systemRole || emp.assignedRole)
                   );
-                  const isFw = Boolean(
-                    emp.isFieldWorker ??
-                      [
-                        'Site Survey Engineer',
-                        'Site Inspector',
-                        'Civil Team',
-                        'Structure Team',
-                        'Installation Team',
-                        'Electrical Team',
-                        'Technician'
-                      ].includes(emp.systemRole || '')
-                  );
+                  const isFw = Boolean(emp.isFieldWorker);
                   const isActive = emp.accountStatus !== 'DISABLED' && emp.status !== 'INACTIVE';
                   const isRootAdmin = emp.systemRole === 'Admin' && emp.id === 'emp-1';
 
@@ -975,20 +927,11 @@ export const UserManagementView: React.FC = () => {
                     onChange={e => {
                       const newRole = e.target.value as UserRole;
                       const roleDef = ROLE_DEFINITIONS.find(r => r.role === newRole);
-                      const isFwRole = [
-                        'Site Survey Engineer',
-                        'Site Inspector',
-                        'Civil Team',
-                        'Structure Team',
-                        'Installation Team',
-                        'Electrical Team',
-                        'Technician'
-                      ].includes(newRole);
                       setFormData({
                         ...formData,
                         role: newRole,
                         department: roleDef?.department || formData.department,
-                        isFieldWorker: editingEmployee ? formData.isFieldWorker : isFwRole
+                        isFieldWorker: formData.isFieldWorker
                       });
                     }}
                     className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500 font-medium"

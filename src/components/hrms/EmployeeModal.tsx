@@ -333,11 +333,7 @@ export const EmployeeModal: React.FC<EmployeeModalProps> = ({
       setLoginEnabled(employeeToEdit.loginEnabled ?? true);
       setLoginEmail(employeeToEdit.email || '');
       setSystemRole(resolvedRole);
-      setIsFieldWorker(
-        employeeToEdit.isFieldWorker !== undefined
-          ? Boolean(employeeToEdit.isFieldWorker)
-          : isDefaultFieldWorkerRole(resolvedRole)
-      );
+      setIsFieldWorker(Boolean(employeeToEdit.isFieldWorker));
       fieldWorkerTouchedRef.current = true;
       setAccountStatus(employeeToEdit.accountStatus || 'ACTIVE');
       setShouldResetPassword(false);
@@ -371,7 +367,7 @@ export const EmployeeModal: React.FC<EmployeeModalProps> = ({
       setLoginEnabled(true);
       setLoginEmail('');
       setSystemRole('Site Survey Engineer');
-      setIsFieldWorker(true);
+      setIsFieldWorker(false);
       fieldWorkerTouchedRef.current = false;
       setAccountStatus('ACTIVE');
       setShouldResetPassword(false);
@@ -405,15 +401,12 @@ export const EmployeeModal: React.FC<EmployeeModalProps> = ({
     }
   };
 
-  // Suggest matching system role and field worker flag when department changes (for new employees)
+  // Suggest matching system role when department changes (for new employees) without overriding explicit Field Worker flag
   const handleDepartmentChange = (newDept: Employee['department']) => {
     setFormData(prev => ({ ...prev, department: newDept }));
     if (!employeeToEdit?.systemRole) {
       const nextRole = getDefaultSystemRole(newDept, formData.designation);
       setSystemRole(nextRole);
-      if (!fieldWorkerTouchedRef.current) {
-        setIsFieldWorker(isDefaultFieldWorkerRole(nextRole));
-      }
     }
   };
 
@@ -1212,9 +1205,6 @@ export const EmployeeModal: React.FC<EmployeeModalProps> = ({
                         onChange={e => {
                           const nextRole = e.target.value as UserRole;
                           setSystemRole(nextRole);
-                          if (!isEditing && !fieldWorkerTouchedRef.current) {
-                            setIsFieldWorker(isDefaultFieldWorkerRole(nextRole));
-                          }
                         }}
                         className="w-full text-xs border border-slate-200 rounded-xl p-2.5 bg-white font-medium focus:outline-hidden focus:ring-2 focus:ring-amber-500 cursor-pointer"
                       >

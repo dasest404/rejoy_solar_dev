@@ -208,18 +208,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         if (verifyRes.success && verifyRes.user) {
           const u = verifyRes.user;
-          const isFw = Boolean(
-            u.isFieldWorker ??
-            [
-              'Site Survey Engineer',
-              'Site Inspector',
-              'Civil Team',
-              'Structure Team',
-              'Installation Team',
-              'Electrical Team',
-              'Technician'
-            ].includes(u.role)
-          );
+          const isFw = Boolean(u.isFieldWorker);
 
           const verifiedProfile: UserProfile = {
             id: u.id,
@@ -277,18 +266,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
 
       const u = data.user;
-      const isFw = Boolean(
-        u.isFieldWorker ??
-        [
-          'Site Survey Engineer',
-          'Site Inspector',
-          'Civil Team',
-          'Structure Team',
-          'Installation Team',
-          'Electrical Team',
-          'Technician'
-        ].includes(u.role)
-      );
+      const isFw = Boolean(u.isFieldWorker);
 
       const authenticatedProfile: UserProfile = {
         id: u.id,
@@ -429,6 +407,47 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     throw new Error('Self-service password reset requires an email token; please ask your System Administrator to reset your password in User Management.');
   };
 
+  // Keep currentUser.isFieldWorker synchronized immediately whenever employee/user records update in MySQL/SPA
+  useEffect(() => {
+    if (!currentUser || typeof window === 'undefined') return;
+    const syncFieldWorkerFlag = () => {
+      try {
+        const emps = storageService.getEmployees();
+        const users = storageService.getUsers();
+        const emailLower = (currentUser.email || '').trim().toLowerCase();
+        const matchedEmp = emps.find(
+          e =>
+            e &&
+            (e.id === currentUser.id ||
+              e.authUid === currentUser.id ||
+              (currentUser.employeeId && e.employeeCode === currentUser.employeeId) ||
+              (emailLower && (e.email || '').trim().toLowerCase() === emailLower))
+        );
+        const matchedUser = users.find(
+          u =>
+            u &&
+            (u.id === currentUser.id ||
+              (emailLower && (u.email || '').trim().toLowerCase() === emailLower))
+        );
+        const nextFlag = matchedEmp
+          ? Boolean(matchedEmp.isFieldWorker)
+          : matchedUser
+            ? Boolean(matchedUser.isFieldWorker)
+            : currentUser.isFieldWorker;
+        if (nextFlag !== undefined && Boolean(nextFlag) !== Boolean(currentUser.isFieldWorker)) {
+          setCurrentUser(prev => (prev ? { ...prev, isFieldWorker: Boolean(nextFlag) } : prev));
+        }
+      } catch {}
+    };
+    syncFieldWorkerFlag();
+    window.addEventListener('solarpulse_employees_updated', syncFieldWorkerFlag);
+    window.addEventListener('solarpulse_storage_updated', syncFieldWorkerFlag);
+    return () => {
+      window.removeEventListener('solarpulse_employees_updated', syncFieldWorkerFlag);
+      window.removeEventListener('solarpulse_storage_updated', syncFieldWorkerFlag);
+    };
+  }, [currentUser?.id, currentUser?.email, currentUser?.employeeId]);
+
   const updateRole = (newRole: UserRole) => {
     if (!currentUser) return;
     const def = ROLE_DEFINITIONS.find(r => r.role === newRole);
@@ -437,7 +456,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       role: newRole,
       department: def?.department || currentUser.department,
       designation: def?.role || currentUser.designation,
-      isFieldWorker: Boolean(def?.isFieldWorkerDefault)
+      isFieldWorker: Boolean(currentUser.isFieldWorker)
     };
     saveUserProfile(updated);
   };
@@ -450,7 +469,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       role: profile.role,
       department: profile.department || def?.department || currentUser.department,
       designation: profile.designation || def?.role || currentUser.designation,
-      isFieldWorker: Boolean(profile.isFieldWorker ?? def?.isFieldWorkerDefault)
+      isFieldWorker: Boolean(profile.isFieldWorker)
     };
     saveUserProfile(updated);
   };
@@ -460,18 +479,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const isCustomer = normalizedRoleLower === 'customer' || normalizedRoleLower === 'client';
   const isAdmin = normalizedRoleLower === 'admin' || normalizedRoleLower === 'super admin';
   const isProjectManager = normalizedRoleLower === 'project manager';
-  const isFieldStaff = Boolean(
-    currentUser?.isFieldWorker ||
-    [
-      'Site Survey Engineer',
-      'Site Inspector',
-      'Civil Team',
-      'Structure Team',
-      'Installation Team',
-      'Electrical Team',
-      'Technician'
-    ].includes(currentRole)
-  );
+  const isFieldStaff = Boolean(currentUser && !isCustomer && currentUser.isFieldWorker);
 
   const hasPermission = (permissionId: string): boolean => {
     if (isAdmin) return true;

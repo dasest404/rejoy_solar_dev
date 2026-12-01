@@ -2214,44 +2214,28 @@ class StorageService {
 
   async updateFuelApprovalAsync(
     attendanceId: string,
-    approvalStatus: 'APPROVED' | 'REJECTED' | 'PENDING',
+    approvalStatus: 'APPROVED' | 'REJECTED',
     reviewedBy: string,
     notes?: string
   ): Promise<AttendanceRecord> {
     const updated = await apiClient.updateFuelApproval(attendanceId, approvalStatus, reviewedBy, notes);
+    if (!updated || !updated.id) {
+      throw new Error('Server did not return updated attendance record after fuel approval.');
+    }
+
     const existingList = [...this.getAttendance()];
     const idx = existingList.findIndex(a => a.id === attendanceId);
-    const fallbackUpdated = idx >= 0
-      ? {
-          ...existingList[idx],
-          fuelExpense: existingList[idx].fuelExpense
-            ? {
-                ...existingList[idx].fuelExpense!,
-                approvalStatus,
-                approvedBy: reviewedBy,
-                approvedAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-                approvalNotes: notes ?? existingList[idx].fuelExpense!.approvalNotes
-              }
-            : undefined
-        }
-      : undefined;
-
-    const committedRaw: any = updated && updated.id ? updated : fallbackUpdated;
-    if (committedRaw && committedRaw.id) {
-      const committed: AttendanceRecord = {
-        ...committedRaw,
-        date: committedRaw.date || committedRaw.attendanceDate,
-        attendanceDate: committedRaw.attendanceDate || committedRaw.date
-      };
-      if (idx >= 0) existingList[idx] = committed;
-      else existingList.unshift(committed);
-      this.memStore.set(STORAGE_KEYS.ATTENDANCE, existingList);
-      this.lastSyncError = null;
-      this.notifyStorageUpdated();
-      return committed;
-    }
-    throw new Error('Attendance record not found after fuel approval update.');
+    const committed: AttendanceRecord = {
+      ...updated,
+      date: updated.date || updated.attendanceDate,
+      attendanceDate: updated.attendanceDate || updated.date
+    };
+    if (idx >= 0) existingList[idx] = committed;
+    else existingList.unshift(committed);
+    this.memStore.set(STORAGE_KEYS.ATTENDANCE, existingList);
+    this.lastSyncError = null;
+    this.notifyStorageUpdated();
+    return committed;
   }
 
   recordAttendance(record: AttendanceRecord): void {

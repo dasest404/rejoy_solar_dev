@@ -60,6 +60,12 @@ export const HrmsView: React.FC = () => {
   const canPunchAttendance = hasPermission('hrms.attendance_punch') || canManageHr;
   const canApplyLeave = hasPermission('hrms.leave_apply') || canManageHr || currentUser?.role !== 'Customer';
   const canReviewLeaves = hasPermission('hrms.leave_review') || canManageHr;
+  const currentRoleLower = String(currentUser?.role || '').trim().toLowerCase();
+  const canApproveFuel =
+    currentRoleLower === 'admin' ||
+    currentRoleLower === 'super admin' ||
+    currentRoleLower === 'hr manager' ||
+    hasPermission('hrms.fuel_approve');
 
   const [activeTab, setActiveTab] = useState<
     'EMPLOYEES' | 'ATTENDANCE' | 'PAYROLL' | 'LEAVES'
@@ -86,6 +92,23 @@ export const HrmsView: React.FC = () => {
   const [employeeForPayslip, setEmployeeForPayslip] = useState<Employee | null>(null);
   const [payslipToEdit, setPayslipToEdit] = useState<Payslip | null>(null);
   const [payslipToView, setPayslipToView] = useState<Payslip | null>(null);
+  const [fuelRejectModal, setFuelRejectModal] = useState<{
+    isOpen: boolean;
+    attendanceId: string;
+    employeeName: string;
+    date: string;
+    km: number;
+    reason: string;
+    error: string | null;
+  }>({
+    isOpen: false,
+    attendanceId: '',
+    employeeName: '',
+    date: '',
+    km: 0,
+    reason: '',
+    error: null
+  });
 
   // Delete dialog state
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -447,16 +470,26 @@ export const HrmsView: React.FC = () => {
     });
   };
 
-  const handleUpdateFuelApproval = async (attendanceId: string, status: 'APPROVED' | 'REJECTED') => {
-    if (updatingFuelId === attendanceId) return;
+  const handleUpdateFuelApproval = async (
+    attendanceId: string,
+    status: 'APPROVED' | 'REJECTED',
+    rejectionReason?: string
+  ) => {
+    if (!canApproveFuel || updatingFuelId === attendanceId) return;
     setUpdatingFuelId(attendanceId);
     try {
       await storageService.updateFuelApprovalAsync(
         attendanceId,
         status,
-        currentUser?.name || 'HR Admin'
+        currentUser?.name || 'HR Manager',
+        rejectionReason
       );
-      showToast(`Fuel log marked as ${status} for payroll reimbursement.`, 'success');
+      showToast(
+        status === 'APPROVED'
+          ? 'Fuel claim approved for payroll reimbursement.'
+          : 'Fuel claim rejected and excluded from payroll.',
+        status === 'APPROVED' ? 'success' : 'warning'
+      );
       triggerRefresh();
       setLocalUpdateCounter(c => c + 1);
     } catch (err: unknown) {
@@ -465,6 +498,18 @@ export const HrmsView: React.FC = () => {
     } finally {
       setUpdatingFuelId(null);
     }
+  };
+
+  const handleConfirmRejectFuel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanReason = fuelRejectModal.reason.trim();
+    if (!cleanReason) {
+      setFuelRejectModal(prev => ({ ...prev, error: 'Please enter a reason for rejecting this fuel claim.' }));
+      return;
+    }
+    const targetId = fuelRejectModal.attendanceId;
+    setFuelRejectModal(prev => ({ ...prev, isOpen: false, error: null }));
+    await handleUpdateFuelApproval(targetId, 'REJECTED', cleanReason);
   };
 
   const getStatusBadge = (status: Employee['status']) => {
@@ -820,6 +865,12 @@ export const HrmsView: React.FC = () => {
                             Suspended
                           </span>
                         )}
+                        {Boolean(e.isFieldWorker) && (
+                          <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200" title="Enabled for Live GPS Location Sharing">
+                            <MapPin className="w-2.5 h-2.5 text-amber-600" />
+                            <span>Field GPS</span>
+                          </span>
+                        )}
                         {Boolean(e.documents && e.documents.length > 0) && (
                           <span
                             className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-md bg-blue-50 text-blue-700 border border-blue-200"
@@ -942,44 +993,77 @@ export const HrmsView: React.FC = () => {
                           {a.siteProjectTitle && (
                             <p className="text-[10px] text-slate-500 truncate">{a.siteProjectTitle}</p>
                           )}
-                          {Boolean(a.fuelExpense) && (Number(a.fuelExpense?.totalKmDriven) > 0 || (Number(a.fuelExpense?.finalOdometerReading) > Number(a.fuelExpense?.initialOdometerReading))) && (
-                            <div className="pt-1 flex items-center gap-1.5 flex-wrap">
-                              <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200">
-                                <span>🚗 {a.fuelExpense?.totalKmDriven || Math.max(0, Number(a.fuelExpense?.finalOdometerReading) - Number(a.fuelExpense?.initialOdometerReading))} km</span>
-                              </span>
-                              <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold border ${
-                                a.fuelExpense?.approvalStatus === 'APPROVED'
-                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                  : a.fuelExpense?.approvalStatus === 'REJECTED'
-                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                    : 'bg-amber-50 text-amber-700 border-amber-200'
-                              }`}>
-                                {a.fuelExpense?.approvalStatus || 'APPROVED'}
-                              </span>
-                              {(canManageHr || canProcessPayroll) && a.fuelExpense?.approvalStatus !== 'APPROVED' && (
-                                <button
-                                  type="button"
-                                  disabled={updatingFuelId === a.id}
-                                  onClick={() => handleUpdateFuelApproval(a.id, 'APPROVED')}
-                                  title="Approve Fuel Expense for Payroll"
-                                  className="text-[9px] px-1.5 py-0.5 font-bold rounded bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
-                                >
-                                  {updatingFuelId === a.id ? 'Saving...' : 'Approve'}
-                                </button>
-                              )}
-                              {(canManageHr || canProcessPayroll) && a.fuelExpense?.approvalStatus !== 'REJECTED' && (
-                                <button
-                                  type="button"
-                                  disabled={updatingFuelId === a.id}
-                                  onClick={() => handleUpdateFuelApproval(a.id, 'REJECTED')}
-                                  title="Reject Fuel Expense"
-                                  className="text-[9px] px-1.5 py-0.5 font-bold rounded bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 disabled:opacity-50 cursor-pointer"
-                                >
-                                  {updatingFuelId === a.id ? 'Saving...' : 'Reject'}
-                                </button>
-                              )}
-                            </div>
-                          )}
+                          {Boolean(a.fuelExpense) && (Number(a.fuelExpense?.totalKmDriven) > 0 || (Number(a.fuelExpense?.finalOdometerReading) > Number(a.fuelExpense?.initialOdometerReading))) && (() => {
+                            const fuelKm = a.fuelExpense?.totalKmDriven || Math.max(0, Number(a.fuelExpense?.finalOdometerReading) - Number(a.fuelExpense?.initialOdometerReading));
+                            const fuelStatus = a.fuelExpense?.approvalStatus || 'PENDING';
+                            return (
+                              <div className="pt-1.5 space-y-1">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200">
+                                    <span>🚗 {fuelKm} km</span>
+                                  </span>
+                                  <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                                    fuelStatus === 'APPROVED'
+                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                      : fuelStatus === 'REJECTED'
+                                        ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                        : 'bg-amber-50 text-amber-700 border-amber-200'
+                                  }`}>
+                                    {fuelStatus}
+                                  </span>
+                                  {canApproveFuel && fuelStatus !== 'APPROVED' && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={updatingFuelId === a.id}
+                                        onClick={() => handleUpdateFuelApproval(a.id, 'APPROVED')}
+                                        title="Approve Fuel Expense for Payroll"
+                                        className="text-[9px] px-1.5 py-0.5 font-bold rounded bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                                      >
+                                        {updatingFuelId === a.id ? 'Saving...' : 'Approve'}
+                                      </button>
+                                      {fuelStatus !== 'REJECTED' && (
+                                        <button
+                                          type="button"
+                                          disabled={updatingFuelId === a.id}
+                                          onClick={() =>
+                                            setFuelRejectModal({
+                                              isOpen: true,
+                                              attendanceId: a.id,
+                                              employeeName: a.employeeName || 'Employee',
+                                              date: a.date,
+                                              km: fuelKm,
+                                              reason: '',
+                                              error: null
+                                            })
+                                          }
+                                          title="Reject Fuel Expense"
+                                          className="text-[9px] px-1.5 py-0.5 font-bold rounded bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 disabled:opacity-50 cursor-pointer"
+                                        >
+                                          Reject
+                                        </button>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
+                                {(a.fuelExpense?.approvedBy || a.fuelExpense?.rejectionReason || a.fuelExpense?.approvalNotes) && (
+                                  <div className="text-[10px] text-slate-500">
+                                    {a.fuelExpense?.approvedBy && (
+                                      <span>
+                                        {fuelStatus === 'APPROVED' ? 'Approved' : 'Reviewed'} by <strong className="text-slate-700">{a.fuelExpense.approvedBy}</strong>
+                                        {a.fuelExpense.approvedAt ? ` • ${new Date(a.fuelExpense.approvedAt).toLocaleDateString()}` : ''}
+                                      </span>
+                                    )}
+                                    {fuelStatus === 'REJECTED' && (a.fuelExpense?.rejectionReason || a.fuelExpense?.approvalNotes) && (
+                                      <span className="block text-rose-700">
+                                        Reason: {a.fuelExpense.rejectionReason || a.fuelExpense.approvalNotes}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </div>
                       </td>
                       <td className="py-3.5 px-4 text-right">
@@ -1431,6 +1515,62 @@ export const HrmsView: React.FC = () => {
           payslip={payslipToView}
           onEdit={(slip) => handleOpenEditPayslip(slip)}
         />
+      )}
+
+      {/* Fuel Claim Rejection Reason Modal */}
+      {fuelRejectModal.isOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="fuel-reject-title"
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in"
+        >
+          <div className="w-full max-w-md bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 bg-rose-50/70">
+              <h3 id="fuel-reject-title" className="text-sm font-bold text-slate-900">
+                Reject Fuel Reimbursement Claim
+              </h3>
+              <p className="text-[11px] text-slate-600 mt-0.5">
+                {fuelRejectModal.employeeName} • {fuelRejectModal.date} • {fuelRejectModal.km} km
+              </p>
+            </div>
+            <form onSubmit={handleConfirmRejectFuel} className="p-5 space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                  Rejection Reason <span className="text-rose-600">*</span>
+                </label>
+                <textarea
+                  rows={3}
+                  autoFocus
+                  value={fuelRejectModal.reason}
+                  onChange={e =>
+                    setFuelRejectModal(prev => ({ ...prev, reason: e.target.value, error: null }))
+                  }
+                  placeholder="Specify why this odometer/fuel claim is rejected (e.g., unclear meter photo, discrepancy in site travel)..."
+                  className="w-full text-xs border border-slate-300 rounded-xl p-2.5 bg-white text-slate-900 focus:outline-hidden focus:ring-2 focus:ring-rose-500"
+                />
+                {fuelRejectModal.error && (
+                  <p className="text-[11px] text-rose-600 font-semibold mt-1">{fuelRejectModal.error}</p>
+                )}
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setFuelRejectModal(prev => ({ ...prev, isOpen: false, error: null }))}
+                  className="px-4 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl cursor-pointer"
+                >
+                  Confirm Rejection
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
     </div>
   );

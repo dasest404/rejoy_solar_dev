@@ -260,6 +260,13 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
       ? parseFloat((fin - init).toFixed(1))
       : undefined;
 
+    if (todayRecord.fuelExpense?.approvalStatus === 'APPROVED') {
+      const msg = 'Approved fuel claims are locked for payroll reimbursement and cannot be modified.';
+      setFuelError(msg);
+      showToast(msg, 'warning');
+      return;
+    }
+
     const nowIso = new Date().toISOString();
     const fuelExpense: DailyFuelExpense = {
       initialOdometerReading: init,
@@ -269,7 +276,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
       initialOdometerImageName: initialOdoImgName || undefined,
       finalOdometerImageUrl: finalOdoImg || undefined,
       finalOdometerImageName: finalOdoImgName || undefined,
-      approvalStatus: todayRecord.fuelExpense?.approvalStatus || 'APPROVED',
+      approvalStatus: 'PENDING',
       submittedAt: todayRecord.fuelExpense?.submittedAt || nowIso,
       updatedAt: nowIso
     };
@@ -299,8 +306,8 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
       triggerRefresh();
       showToast(
         kmDriven !== undefined
-          ? `Daily fuel log saved: ${kmDriven} km recorded for payroll reimbursement! 🚗`
-          : 'Daily odometer readings saved!',
+          ? `Fuel claim (${kmDriven} km) submitted with status Pending for HR review.`
+          : 'Daily odometer readings saved (Pending HR review).',
         'success'
       );
     } catch (err: unknown) {
@@ -405,6 +412,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
         initialOdometerReading: init,
         initialOdometerImageUrl: initialOdoImg || undefined,
         initialOdometerImageName: initialOdoImgName || undefined,
+        approvalStatus: 'PENDING',
         submittedAt: new Date().toISOString()
       } : undefined;
 
@@ -491,6 +499,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
         ? parseFloat((fin - init).toFixed(1))
         : todayRecord.fuelExpense?.totalKmDriven;
 
+      const prevStatus = todayRecord.fuelExpense?.approvalStatus;
       const fuelExpense: DailyFuelExpense | undefined = (init !== undefined || fin !== undefined || initialOdoImg || finalOdoImg) ? {
         ...todayRecord.fuelExpense,
         initialOdometerReading: init,
@@ -500,7 +509,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
         finalOdometerImageUrl: finalOdoImg || todayRecord.fuelExpense?.finalOdometerImageUrl,
         finalOdometerImageName: finalOdoImgName || todayRecord.fuelExpense?.finalOdometerImageName,
         totalKmDriven: kmDriven,
-        approvalStatus: todayRecord.fuelExpense?.approvalStatus || 'APPROVED',
+        approvalStatus: prevStatus === 'APPROVED' ? 'APPROVED' : 'PENDING',
         updatedAt: new Date().toISOString()
       } : todayRecord.fuelExpense;
 
@@ -811,9 +820,29 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
                       <span>🚗 {todayRecord.fuelExpense.totalKmDriven} km recorded</span>
                     </span>
                   )}
+                  {(todayRecord?.fuelExpense || calculatedKm !== null) && (() => {
+                    const feStatus = todayRecord?.fuelExpense?.approvalStatus || 'PENDING';
+                    const badgeCls =
+                      feStatus === 'APPROVED'
+                        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                        : feStatus === 'REJECTED'
+                          ? 'bg-rose-100 text-rose-800 border-rose-300'
+                          : 'bg-amber-100 text-amber-800 border-amber-300';
+                    const label =
+                      feStatus === 'APPROVED'
+                        ? 'HR Approved'
+                        : feStatus === 'REJECTED'
+                          ? 'Rejected'
+                          : 'Pending HR Approval';
+                    return (
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${badgeCls}`}>
+                        {label}
+                      </span>
+                    );
+                  })()}
                 </h3>
                 <p className="text-[11px] text-slate-500">
-                  Record vehicle odometer readings with photo verification for HR travel reimbursement.
+                  Record vehicle odometer readings with photo verification. New claims require HR Manager approval before payroll reimbursement.
                 </p>
               </div>
             </div>
@@ -830,6 +859,38 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
 
           {isFuelSectionOpen && (
             <div className="space-y-4 pt-1 animate-in fade-in">
+              {todayRecord?.fuelExpense?.approvalStatus === 'APPROVED' && (
+                <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-900 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>
+                      Approved by <strong>{todayRecord.fuelExpense.approvedBy || 'HR Manager'}</strong>
+                      {todayRecord.fuelExpense.approvedAt ? ` on ${new Date(todayRecord.fuelExpense.approvedAt).toLocaleString()}` : ''}. Locked for payroll reimbursement.
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {todayRecord?.fuelExpense?.approvalStatus === 'REJECTED' && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-900 space-y-1">
+                  <div className="flex items-center gap-2 font-bold">
+                    <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                    <span>
+                      Fuel Claim Rejected by {todayRecord.fuelExpense.approvedBy || 'HR Manager'}
+                      {todayRecord.fuelExpense.approvedAt ? ` on ${new Date(todayRecord.fuelExpense.approvedAt).toLocaleString()}` : ''}
+                    </span>
+                  </div>
+                  {(todayRecord.fuelExpense.rejectionReason || todayRecord.fuelExpense.approvalNotes) && (
+                    <p className="text-[11px] text-rose-800 pl-6">
+                      Reason: {todayRecord.fuelExpense.rejectionReason || todayRecord.fuelExpense.approvalNotes}
+                    </p>
+                  )}
+                  <p className="text-[11px] text-rose-700 pl-6">
+                    Update the odometer readings and save again to resubmit for HR review (Excluded from payroll until approved).
+                  </p>
+                </div>
+              )}
+
               {/* Odometer Inputs Grid */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 {/* Morning / Initial Odometer Card */}
@@ -850,6 +911,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
                       type="number"
                       min="0"
                       step="1"
+                      disabled={todayRecord?.fuelExpense?.approvalStatus === 'APPROVED'}
                       value={initialOdo}
                       onChange={e => {
                         fuelDirtyRef.current = true;
@@ -857,7 +919,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
                         setFuelError(null);
                       }}
                       placeholder="e.g. 14210"
-                      className="w-full text-xs font-mono font-bold border border-slate-200 rounded-xl p-2.5 bg-white focus:outline-hidden focus:ring-2 focus:ring-amber-500"
+                      className="w-full text-xs font-mono font-bold border border-slate-200 rounded-xl p-2.5 bg-white disabled:bg-slate-50 disabled:text-slate-500 focus:outline-hidden focus:ring-2 focus:ring-amber-500"
                     />
                   </div>
 
@@ -888,18 +950,20 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
                             </span>
                           </div>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            fuelDirtyRef.current = true;
-                            setInitialOdoImg('');
-                            setInitialOdoImgName('');
-                          }}
-                          className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                          aria-label="Remove start photo"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {todayRecord?.fuelExpense?.approvalStatus !== 'APPROVED' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              fuelDirtyRef.current = true;
+                              setInitialOdoImg('');
+                              setInitialOdoImgName('');
+                            }}
+                            className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                            aria-label="Remove start photo"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <label className="flex items-center justify-center gap-2 p-2.5 border border-dashed border-slate-300 hover:border-amber-400 bg-slate-50 hover:bg-amber-50/50 rounded-xl text-xs font-semibold text-slate-600 hover:text-amber-800 transition-colors cursor-pointer">
@@ -908,6 +972,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
                         <input
                           type="file"
                           accept="image/*"
+                          disabled={todayRecord?.fuelExpense?.approvalStatus === 'APPROVED'}
                           onChange={e => handleUploadOdoPhoto(e, 'INITIAL')}
                           className="sr-only"
                         />
@@ -934,6 +999,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
                       type="number"
                       min="0"
                       step="1"
+                      disabled={todayRecord?.fuelExpense?.approvalStatus === 'APPROVED'}
                       value={finalOdo}
                       onChange={e => {
                         fuelDirtyRef.current = true;
@@ -941,7 +1007,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
                         setFuelError(null);
                       }}
                       placeholder="e.g. 14258"
-                      className="w-full text-xs font-mono font-bold border border-slate-200 rounded-xl p-2.5 bg-white focus:outline-hidden focus:ring-2 focus:ring-amber-500"
+                      className="w-full text-xs font-mono font-bold border border-slate-200 rounded-xl p-2.5 bg-white disabled:bg-slate-50 disabled:text-slate-500 focus:outline-hidden focus:ring-2 focus:ring-amber-500"
                     />
                   </div>
 
@@ -972,18 +1038,20 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
                             </span>
                           </div>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            fuelDirtyRef.current = true;
-                            setFinalOdoImg('');
-                            setFinalOdoImgName('');
-                          }}
-                          className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                          aria-label="Remove end photo"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {todayRecord?.fuelExpense?.approvalStatus !== 'APPROVED' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              fuelDirtyRef.current = true;
+                              setFinalOdoImg('');
+                              setFinalOdoImgName('');
+                            }}
+                            className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                            aria-label="Remove end photo"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <label className="flex items-center justify-center gap-2 p-2.5 border border-dashed border-slate-300 hover:border-orange-400 bg-slate-50 hover:bg-orange-50/50 rounded-xl text-xs font-semibold text-slate-600 hover:text-orange-800 transition-colors cursor-pointer">
@@ -992,6 +1060,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
                         <input
                           type="file"
                           accept="image/*"
+                          disabled={todayRecord?.fuelExpense?.approvalStatus === 'APPROVED'}
                           onChange={e => handleUploadOdoPhoto(e, 'FINAL')}
                           className="sr-only"
                         />
@@ -1026,7 +1095,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
                   </span>
                 </div>
 
-                {todayRecord && (
+                {todayRecord && todayRecord.fuelExpense?.approvalStatus !== 'APPROVED' && (
                   <button
                     type="button"
                     disabled={isSavingFuel}
@@ -1034,7 +1103,13 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
                     className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-60 text-white font-bold text-xs rounded-xl shadow-2xs transition-colors cursor-pointer self-end sm:self-auto shrink-0"
                   >
                     <Check className="w-3.5 h-3.5" />
-                    <span>{isSavingFuel ? 'Saving...' : 'Save Fuel Log'}</span>
+                    <span>
+                      {isSavingFuel
+                        ? 'Saving...'
+                        : todayRecord.fuelExpense?.approvalStatus === 'REJECTED'
+                          ? 'Resubmit Fuel Claim'
+                          : 'Save Fuel Log'}
+                    </span>
                   </button>
                 )}
               </div>

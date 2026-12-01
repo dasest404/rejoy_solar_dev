@@ -633,7 +633,7 @@ class ApiClient {
 
   async updateFuelApproval(
     attendanceId: string,
-    approvalStatus: 'APPROVED' | 'REJECTED' | 'PENDING',
+    approvalStatus: 'APPROVED' | 'REJECTED',
     reviewedBy: string,
     notes?: string
   ): Promise<any> {
@@ -645,6 +645,7 @@ class ApiClient {
         approvedBy: reviewedBy,
         status: approvalStatus,
         reviewedBy,
+        rejectionReason: notes,
         notes
       })
     });

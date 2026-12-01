@@ -210,10 +210,20 @@ class MySqlDatabaseManager {
       try {
         const [cols]: any = await this.pool.query("SHOW COLUMNS FROM `solar_attendance`");
         const existing = new Set<string>((cols as any[]).map(c => String(c.Field).toLowerCase()));
-        if (!existing.has('fuel_expense_json')) {
-          try {
-            await this.pool.query("ALTER TABLE `solar_attendance` ADD COLUMN `fuel_expense_json` LONGTEXT DEFAULT NULL");
-          } catch {}
+        const neededAttCols: Record<string, string> = {
+          fuel_expense_json: "LONGTEXT DEFAULT NULL",
+          fuel_approval_status: "VARCHAR(24) DEFAULT NULL",
+          fuel_approved_by_id: "VARCHAR(64) DEFAULT NULL",
+          fuel_approved_by: "VARCHAR(255) DEFAULT NULL",
+          fuel_approved_at: "VARCHAR(64) DEFAULT NULL",
+          fuel_rejection_reason: "TEXT DEFAULT NULL"
+        };
+        for (const [col, typeDef] of Object.entries(neededAttCols)) {
+          if (!existing.has(col.toLowerCase())) {
+            try {
+              await this.pool.query(`ALTER TABLE \`solar_attendance\` ADD COLUMN \`${col}\` ${typeDef}`);
+            } catch {}
+          }
         }
       } catch {}
 
@@ -4578,6 +4588,13 @@ class MySqlDatabaseManager {
       } catch (syncErr: any) {
         console.warn('[DB Manager] Notice syncing user from employee:', syncErr?.message || syncErr);
       }
+
+      if (!isFieldWorker) {
+        await this.pool.query(
+          "UPDATE `solar_workforce_locations` SET `is_online` = 0, `is_sharing_location` = 0, `status` = 'offline' WHERE `user_id` IN (?, ?) OR LOWER(`email`) = ?",
+          [item.id, authUid, email.toLowerCase()]
+        ).catch(() => {});
+      }
     }
 
     const savedEmp: any = {
@@ -7436,62 +7453,112 @@ class MySqlDatabaseManager {
   // ==========================================================
   // CRUD: ATTENDANCE
   // ==========================================================
+  private normalizeAttendanceFuelExpense(rowOrJson: any, columns?: {
+    fuel_approval_status?: any;
+    fuel_approved_by_id?: any;
+    fuel_approved_by?: any;
+    fuel_approved_at?: any;
+    fuel_rejection_reason?: any;
+  }): any {
+    let fuel: any = undefined;
+    if (rowOrJson) {
+      if (typeof rowOrJson === 'string') {
+        try { fuel = JSON.parse(rowOrJson); } catch { fuel = undefined; }
+      } else if (typeof rowOrJson === 'object') {
+        fuel = { ...rowOrJson };
+      }
+    }
+
+    const colStatus = columns?.fuel_approval_status ? String(columns.fuel_approval_status).trim().toUpperCase() : undefined;
+    if (!fuel && !colStatus) return undefined;
+    if (!fuel) fuel = {};
+
+    if (fuel.totalKmDriven == null && fuel.finalOdometerReading != null && fuel.initialOdometerReading != null) {
+      const diff = Number(fuel.finalOdometerReading) - Number(fuel.initialOdometerReading);
+      if (diff >= 0) {
+        fuel.totalKmDriven = Math.round(diff * 10) / 10;
+      }
+    }
+
+    const rawStatus = String(colStatus || fuel.approvalStatus || 'PENDING').trim().toUpperCase();
+    const validStatus = rawStatus === 'APPROVED' || rawStatus === 'REJECTED' || rawStatus === 'PENDING'
+      ? rawStatus
+      : 'PENDING';
+
+    fuel.approvalStatus = validStatus;
+    if (columns?.fuel_approved_by_id !== undefined && columns.fuel_approved_by_id !== null && columns.fuel_approved_by_id !== '') {
+      fuel.approvedById = columns.fuel_approved_by_id;
+    }
+    if (columns?.fuel_approved_by !== undefined && columns.fuel_approved_by !== null && columns.fuel_approved_by !== '') {
+      fuel.approvedBy = columns.fuel_approved_by;
+    }
+    if (columns?.fuel_approved_at !== undefined && columns.fuel_approved_at !== null && columns.fuel_approved_at !== '') {
+      fuel.approvedAt = columns.fuel_approved_at;
+    }
+    const colReason = columns?.fuel_rejection_reason !== undefined && columns.fuel_rejection_reason !== null
+      ? String(columns.fuel_rejection_reason)
+      : undefined;
+    if (colReason !== undefined && colReason !== '') {
+      fuel.rejectionReason = colReason;
+      fuel.approvalNotes = fuel.approvalNotes || colReason;
+    } else if (fuel.rejectionReason && !fuel.approvalNotes) {
+      fuel.approvalNotes = fuel.rejectionReason;
+    } else if (fuel.approvalNotes && !fuel.rejectionReason && validStatus === 'REJECTED') {
+      fuel.rejectionReason = fuel.approvalNotes;
+    }
+
+    return fuel;
+  }
+
+  private mapAttendanceRow(r: any): any {
+    const fuelExpense = this.normalizeAttendanceFuelExpense(r.fuel_expense_json, {
+      fuel_approval_status: r.fuel_approval_status,
+      fuel_approved_by_id: r.fuel_approved_by_id,
+      fuel_approved_by: r.fuel_approved_by,
+      fuel_approved_at: r.fuel_approved_at,
+      fuel_rejection_reason: r.fuel_rejection_reason
+    });
+
+    // Format date strictly as YYYY-MM-DD regardless of mysql2 Date object or string format
+    let formattedDate = '';
+    if (r.attendance_date instanceof Date) {
+      const y = r.attendance_date.getFullYear();
+      const m = String(r.attendance_date.getMonth() + 1).padStart(2, '0');
+      const d = String(r.attendance_date.getDate()).padStart(2, '0');
+      formattedDate = `${y}-${m}-${d}`;
+    } else if (r.attendance_date) {
+      const s = String(r.attendance_date).trim();
+      formattedDate = s.includes('T') ? s.split('T')[0] : (s.length >= 10 ? s.slice(0, 10) : s);
+    }
+
+    const parsedCheckInGps = r.check_in_gps_json ? (typeof r.check_in_gps_json === 'string' ? JSON.parse(r.check_in_gps_json) : r.check_in_gps_json) : undefined;
+    const parsedCheckOutGps = r.check_out_gps_json ? (typeof r.check_out_gps_json === 'string' ? JSON.parse(r.check_out_gps_json) : r.check_out_gps_json) : undefined;
+
+    return {
+      id: r.id,
+      employeeId: r.employee_id,
+      employeeName: r.employee_name,
+      date: formattedDate,
+      attendanceDate: formattedDate,
+      checkInTime: r.check_in_time,
+      checkOutTime: r.check_out_time,
+      checkInGPS: parsedCheckInGps,
+      checkInGps: parsedCheckInGps,
+      checkOutGPS: parsedCheckOutGps,
+      checkOutGps: parsedCheckOutGps,
+      siteProjectId: r.site_project_id,
+      siteProjectTitle: r.site_project_title,
+      status: r.status,
+      fuelExpense,
+      createdAt: r.created_at
+    };
+  }
+
   public async getAttendance(): Promise<any[]> {
     if (!this.isConnected) return this.getFallbackItems('attendance');
     this.assertDbConnected();
     const [rows] = await this.pool!.query('SELECT * FROM `solar_attendance` ORDER BY `attendance_date` DESC, `check_in_time` DESC');
-    const mapped = (rows as any[]).map(r => {
-      let fuelExpense: any = undefined;
-      if (r.fuel_expense_json) {
-        try {
-          fuelExpense = typeof r.fuel_expense_json === 'string' ? JSON.parse(r.fuel_expense_json) : r.fuel_expense_json;
-        } catch {}
-      }
-
-      // Format date strictly as YYYY-MM-DD regardless of mysql2 Date object or string format
-      let formattedDate = '';
-      if (r.attendance_date instanceof Date) {
-        const y = r.attendance_date.getFullYear();
-        const m = String(r.attendance_date.getMonth() + 1).padStart(2, '0');
-        const d = String(r.attendance_date.getDate()).padStart(2, '0');
-        formattedDate = `${y}-${m}-${d}`;
-      } else if (r.attendance_date) {
-        const s = String(r.attendance_date).trim();
-        formattedDate = s.includes('T') ? s.split('T')[0] : (s.length >= 10 ? s.slice(0, 10) : s);
-      }
-
-      // If fuelExpense has initial & final readings but missing totalKmDriven, compute it
-      if (fuelExpense) {
-        if (fuelExpense.totalKmDriven == null && fuelExpense.finalOdometerReading != null && fuelExpense.initialOdometerReading != null) {
-          const diff = Number(fuelExpense.finalOdometerReading) - Number(fuelExpense.initialOdometerReading);
-          if (diff >= 0) {
-            fuelExpense.totalKmDriven = Math.round(diff * 10) / 10;
-          }
-        }
-      }
-
-      const parsedCheckInGps = r.check_in_gps_json ? (typeof r.check_in_gps_json === 'string' ? JSON.parse(r.check_in_gps_json) : r.check_in_gps_json) : undefined;
-      const parsedCheckOutGps = r.check_out_gps_json ? (typeof r.check_out_gps_json === 'string' ? JSON.parse(r.check_out_gps_json) : r.check_out_gps_json) : undefined;
-
-      return {
-        id: r.id,
-        employeeId: r.employee_id,
-        employeeName: r.employee_name,
-        date: formattedDate,
-        attendanceDate: formattedDate,
-        checkInTime: r.check_in_time,
-        checkOutTime: r.check_out_time,
-        checkInGPS: parsedCheckInGps,
-        checkInGps: parsedCheckInGps,
-        checkOutGPS: parsedCheckOutGps,
-        checkOutGps: parsedCheckOutGps,
-        siteProjectId: r.site_project_id,
-        siteProjectTitle: r.site_project_title,
-        status: r.status,
-        fuelExpense,
-        createdAt: r.created_at
-      };
-    });
+    const mapped = (rows as any[]).map(r => this.mapAttendanceRow(r));
     this.setFallbackItems('attendance', mapped);
     return mapped;
   }
@@ -7517,29 +7584,105 @@ class MySqlDatabaseManager {
     const inGpsObj = typeof rawInGps === 'string' ? (() => { try { return JSON.parse(rawInGps); } catch { return undefined; } })() : (rawInGps || undefined);
     const outGpsObj = typeof rawOutGps === 'string' ? (() => { try { return JSON.parse(rawOutGps); } catch { return undefined; } })() : (rawOutGps || undefined);
 
+    const existingRow = item.id ? await this.getExistingRow('solar_attendance', item.id) : null;
+    const existingFuel = existingRow
+      ? this.normalizeAttendanceFuelExpense(existingRow.fuel_expense_json, {
+          fuel_approval_status: existingRow.fuel_approval_status,
+          fuel_approved_by_id: existingRow.fuel_approved_by_id,
+          fuel_approved_by: existingRow.fuel_approved_by,
+          fuel_approved_at: existingRow.fuel_approved_at,
+          fuel_rejection_reason: existingRow.fuel_rejection_reason
+        })
+      : undefined;
+
     let fuelExpense = item.fuelExpense;
     if (!fuelExpense && item.fuel_expense_json) {
       try {
         fuelExpense = typeof item.fuel_expense_json === 'string' ? JSON.parse(item.fuel_expense_json) : item.fuel_expense_json;
       } catch {}
     }
+
     if (fuelExpense && typeof fuelExpense === 'object') {
+      fuelExpense = { ...fuelExpense };
       if (fuelExpense.totalKmDriven == null && fuelExpense.finalOdometerReading != null && fuelExpense.initialOdometerReading != null) {
         const diff = Number(fuelExpense.finalOdometerReading) - Number(fuelExpense.initialOdometerReading);
         if (diff >= 0) {
-          fuelExpense = { ...fuelExpense, totalKmDriven: Math.round(diff * 10) / 10 };
+          fuelExpense.totalKmDriven = Math.round(diff * 10) / 10;
         }
       }
+
+      if (existingFuel && existingFuel.approvalStatus === 'APPROVED') {
+        // Once approved by HR/Admin, preserve approved state and approved mileage readings immutably
+        fuelExpense = {
+          ...fuelExpense,
+          initialOdometerReading: existingFuel.initialOdometerReading ?? fuelExpense.initialOdometerReading,
+          finalOdometerReading: existingFuel.finalOdometerReading ?? fuelExpense.finalOdometerReading,
+          totalKmDriven: existingFuel.totalKmDriven ?? fuelExpense.totalKmDriven,
+          approvalStatus: 'APPROVED',
+          approvedById: existingFuel.approvedById,
+          approvedBy: existingFuel.approvedBy,
+          approvedAt: existingFuel.approvedAt,
+          rejectionReason: existingFuel.rejectionReason,
+          approvalNotes: existingFuel.approvalNotes
+        };
+      } else if (existingFuel && existingFuel.approvalStatus === 'REJECTED') {
+        const readingsUnchanged =
+          Number(fuelExpense.initialOdometerReading ?? -1) === Number(existingFuel.initialOdometerReading ?? -1) &&
+          Number(fuelExpense.finalOdometerReading ?? -1) === Number(existingFuel.finalOdometerReading ?? -1) &&
+          Number(fuelExpense.totalKmDriven ?? -1) === Number(existingFuel.totalKmDriven ?? -1);
+        if (readingsUnchanged) {
+          fuelExpense = {
+            ...fuelExpense,
+            approvalStatus: 'REJECTED',
+            approvedById: existingFuel.approvedById,
+            approvedBy: existingFuel.approvedBy,
+            approvedAt: existingFuel.approvedAt,
+            rejectionReason: existingFuel.rejectionReason,
+            approvalNotes: existingFuel.approvalNotes
+          };
+        } else {
+          // Modified odometer readings reset claim to Pending for fresh HR review
+          fuelExpense = {
+            ...fuelExpense,
+            approvalStatus: 'PENDING',
+            approvedById: undefined,
+            approvedBy: undefined,
+            approvedAt: undefined,
+            rejectionReason: undefined,
+            approvalNotes: undefined
+          };
+        }
+      } else {
+        // New or pending fuel claims ALWAYS start as PENDING — never auto-approved
+        fuelExpense = {
+          ...fuelExpense,
+          approvalStatus: 'PENDING',
+          approvedById: undefined,
+          approvedBy: undefined,
+          approvedAt: undefined,
+          rejectionReason: undefined,
+          approvalNotes: undefined
+        };
+      }
+    } else if (existingFuel) {
+      fuelExpense = existingFuel;
     }
 
     const fuelExpenseJson = fuelExpense ? JSON.stringify(fuelExpense) : null;
+    const fuelStatusCol = fuelExpense ? (fuelExpense.approvalStatus || 'PENDING') : null;
+    const fuelApproverIdCol = fuelExpense?.approvedById || null;
+    const fuelApproverCol = fuelExpense?.approvedBy || null;
+    const fuelApprovedAtCol = fuelExpense?.approvedAt || null;
+    const fuelRejectionReasonCol = fuelExpense?.rejectionReason || (fuelStatusCol === 'REJECTED' ? (fuelExpense?.approvalNotes || null) : null);
 
     const sql = `
       INSERT INTO \`solar_attendance\` (
         \`id\`, \`employee_id\`, \`employee_name\`, \`attendance_date\`,
         \`check_in_time\`, \`check_out_time\`, \`check_in_gps_json\`, \`check_out_gps_json\`,
-        \`site_project_id\`, \`site_project_title\`, \`status\`, \`fuel_expense_json\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        \`site_project_id\`, \`site_project_title\`, \`status\`, \`fuel_expense_json\`,
+        \`fuel_approval_status\`, \`fuel_approved_by_id\`, \`fuel_approved_by\`,
+        \`fuel_approved_at\`, \`fuel_rejection_reason\`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         \`employee_id\` = VALUES(\`employee_id\`),
         \`employee_name\` = VALUES(\`employee_name\`),
@@ -7551,7 +7694,12 @@ class MySqlDatabaseManager {
         \`check_out_gps_json\` = VALUES(\`check_out_gps_json\`),
         \`site_project_id\` = VALUES(\`site_project_id\`),
         \`site_project_title\` = VALUES(\`site_project_title\`),
-        \`fuel_expense_json\` = VALUES(\`fuel_expense_json\`)
+        \`fuel_expense_json\` = VALUES(\`fuel_expense_json\`),
+        \`fuel_approval_status\` = VALUES(\`fuel_approval_status\`),
+        \`fuel_approved_by_id\` = VALUES(\`fuel_approved_by_id\`),
+        \`fuel_approved_by\` = VALUES(\`fuel_approved_by\`),
+        \`fuel_approved_at\` = VALUES(\`fuel_approved_at\`),
+        \`fuel_rejection_reason\` = VALUES(\`fuel_rejection_reason\`)
     `;
     await this.pool!.query(sql, [
       item.id,
@@ -7565,7 +7713,12 @@ class MySqlDatabaseManager {
       item.siteProjectId || '',
       item.siteProjectTitle || '',
       item.status || 'PRESENT',
-      fuelExpenseJson
+      fuelExpenseJson,
+      fuelStatusCol,
+      fuelApproverIdCol,
+      fuelApproverCol,
+      fuelApprovedAtCol,
+      fuelRejectionReasonCol
     ]);
 
     const normalized = {
@@ -7582,6 +7735,139 @@ class MySqlDatabaseManager {
     else items.unshift(normalized);
     this.setFallbackItems('attendance', items);
     return normalized;
+  }
+
+  public async updateAttendanceFuelApproval(
+    attendanceId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    actor: { id?: string; name: string },
+    rejectionReason?: string
+  ): Promise<any> {
+    this.assertDbConnected();
+
+    if (decision !== 'APPROVED' && decision !== 'REJECTED') {
+      const err: any = new Error('Invalid fuel decision. Expected APPROVED or REJECTED.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const cleanReason = String(rejectionReason || '').trim();
+    if (decision === 'REJECTED' && !cleanReason) {
+      const err: any = new Error('A rejection reason is required when rejecting a fuel claim.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const conn = await this.pool!.getConnection();
+    let updatedMapped: any = null;
+    try {
+      await conn.beginTransaction();
+      const [rows]: any = await conn.query(
+        'SELECT * FROM `solar_attendance` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+        [attendanceId]
+      );
+      if (!Array.isArray(rows) || rows.length === 0) {
+        const err: any = new Error('Attendance record not found.');
+        err.statusCode = 404;
+        throw err;
+      }
+
+      const row = rows[0];
+      const currentFuel = this.normalizeAttendanceFuelExpense(row.fuel_expense_json, {
+        fuel_approval_status: row.fuel_approval_status,
+        fuel_approved_by_id: row.fuel_approved_by_id,
+        fuel_approved_by: row.fuel_approved_by,
+        fuel_approved_at: row.fuel_approved_at,
+        fuel_rejection_reason: row.fuel_rejection_reason
+      });
+
+      const hasFuelClaim = Boolean(
+        currentFuel && (
+          Number(currentFuel.totalKmDriven) > 0 ||
+          (currentFuel.finalOdometerReading != null && currentFuel.initialOdometerReading != null && Number(currentFuel.finalOdometerReading) > Number(currentFuel.initialOdometerReading)) ||
+          currentFuel.initialOdometerReading != null
+        )
+      );
+      if (!hasFuelClaim) {
+        const err: any = new Error('No fuel claim found on this attendance record.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const currentStatus = String(currentFuel.approvalStatus || 'PENDING').toUpperCase();
+      if (currentStatus === 'APPROVED') {
+        const err: any = new Error('Fuel claim has already been approved and cannot be approved again or altered.');
+        err.statusCode = 409;
+        throw err;
+      }
+      if (currentStatus === 'REJECTED' && decision === 'REJECTED') {
+        const err: any = new Error('Fuel claim has already been rejected.');
+        err.statusCode = 409;
+        throw err;
+      }
+
+      const nowIso = new Date().toISOString();
+      const approverId = String(actor?.id || '').trim() || 'hr-admin';
+      const approverName = String(actor?.name || '').trim() || 'HR Manager';
+
+      const updatedFuel = {
+        ...currentFuel,
+        approvalStatus: decision,
+        approvedById: approverId,
+        approvedBy: approverName,
+        approvedAt: nowIso,
+        reviewedAt: nowIso,
+        updatedAt: nowIso,
+        rejectionReason: decision === 'REJECTED' ? cleanReason : undefined,
+        approvalNotes: decision === 'REJECTED' ? cleanReason : (currentFuel.approvalNotes || 'Approved for payroll reimbursement')
+      };
+
+      await conn.query(
+        `UPDATE \`solar_attendance\`
+         SET \`fuel_expense_json\` = ?,
+             \`fuel_approval_status\` = ?,
+             \`fuel_approved_by_id\` = ?,
+             \`fuel_approved_by\` = ?,
+             \`fuel_approved_at\` = ?,
+             \`fuel_rejection_reason\` = ?
+         WHERE \`id\` = ?`,
+        [
+          JSON.stringify(updatedFuel),
+          decision,
+          approverId,
+          approverName,
+          nowIso,
+          decision === 'REJECTED' ? cleanReason : null,
+          attendanceId
+        ]
+      );
+
+      await conn.commit();
+
+      updatedMapped = this.mapAttendanceRow({
+        ...row,
+        fuel_expense_json: JSON.stringify(updatedFuel),
+        fuel_approval_status: decision,
+        fuel_approved_by_id: approverId,
+        fuel_approved_by: approverName,
+        fuel_approved_at: nowIso,
+        fuel_rejection_reason: decision === 'REJECTED' ? cleanReason : null
+      });
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
+
+    if (updatedMapped) {
+      const items = this.getFallbackItems('attendance');
+      const idx = items.findIndex(a => a.id === updatedMapped.id);
+      if (idx >= 0) items[idx] = { ...items[idx], ...updatedMapped };
+      else items.unshift(updatedMapped);
+      this.setFallbackItems('attendance', items);
+    }
+    return updatedMapped;
   }
 
   public async deleteAttendance(id: string): Promise<boolean> {
@@ -9810,6 +10096,13 @@ class MySqlDatabaseManager {
           console.warn('[DB Manager] Notice syncing employee from user:', e.message);
         }
       }
+
+      if (!isFieldWorker) {
+        await this.pool.query(
+          "UPDATE `solar_workforce_locations` SET `is_online` = 0, `is_sharing_location` = 0, `status` = 'offline' WHERE `user_id` = ? OR LOWER(`email`) = ?",
+          [canonicalId, email]
+        ).catch(() => {});
+      }
     }
 
     const sanitizedUser = {
@@ -10560,6 +10853,12 @@ class MySqlDatabaseManager {
     const cleanCustId = idOrEmail.startsWith('usr-') ? idOrEmail.slice(4) : idOrEmail;
 
     this.assertDbConnected();
+    const [empRows]: any = await this.pool!.query(
+      'SELECT id, employee_code, name, email, system_role, designation, phone, department, is_field_worker, status, login_enabled, account_status, auth_uid FROM `solar_employee` WHERE id = ? OR auth_uid = ? OR LOWER(email) = ? LIMIT 1',
+      [idOrEmail, idOrEmail, clean]
+    ).catch(() => [[]]);
+    const matchedEmp = Array.isArray(empRows) && empRows.length > 0 ? empRows[0] : null;
+
     const [users]: any = await this.pool!.query(
       'SELECT id, name, email, role, phone, department, designation, employee_id, is_field_worker, status FROM `solar_users` WHERE id = ? OR LOWER(email) = ?',
       [idOrEmail, clean]
@@ -10575,8 +10874,27 @@ class MySqlDatabaseManager {
         department: u.department,
         designation: u.designation,
         employeeId: u.employee_id,
-        isFieldWorker: Boolean(u.is_field_worker),
+        isFieldWorker: matchedEmp ? Boolean(matchedEmp.is_field_worker) : Boolean(u.is_field_worker),
         status: u.status || 'ACTIVE'
+      };
+    }
+
+    if (matchedEmp) {
+      const isDisabledEmp = matchedEmp.login_enabled === 0 || matchedEmp.login_enabled === false
+        || ['DISABLED', 'INACTIVE', 'TERMINATED'].includes(String(matchedEmp.status || 'ACTIVE').toUpperCase())
+        || String(matchedEmp.account_status || 'ACTIVE').toUpperCase() === 'DISABLED';
+      return {
+        id: matchedEmp.id,
+        userId: matchedEmp.auth_uid || matchedEmp.id,
+        name: matchedEmp.name,
+        email: matchedEmp.email,
+        role: matchedEmp.system_role || matchedEmp.designation || 'Staff',
+        phone: matchedEmp.phone,
+        department: matchedEmp.department,
+        designation: matchedEmp.designation,
+        employeeId: matchedEmp.employee_code || matchedEmp.id,
+        isFieldWorker: Boolean(matchedEmp.is_field_worker),
+        status: isDisabledEmp ? 'DISABLED' : (matchedEmp.status || 'ACTIVE')
       };
     }
 
@@ -10754,50 +11072,16 @@ class MySqlDatabaseManager {
   // ==========================================================
   // WORKFORCE LIVE TRACKING & PRESENCE (PERSISTED IN MYSQL)
   // ==========================================================
-  private isEligibleFieldWorkerRole(role?: string | null, isFieldFlag?: any, department?: string | null): boolean {
-    if (Boolean(isFieldFlag) && String(isFieldFlag) !== '0' && String(isFieldFlag).toLowerCase() !== 'false') {
-      return true;
-    }
+  private isEligibleFieldWorkerRole(role?: string | null, isFieldFlag?: any, _department?: string | null): boolean {
     const normRole = String(role || '').toLowerCase().trim();
-    const normDept = String(department || '').toLowerCase().trim();
-    if (!normRole) return false;
-    if (
-      normRole === 'customer' ||
-      normRole === 'admin' ||
-      normRole === 'super admin' ||
-      normRole.includes('accountant') ||
-      normRole.includes('finance') ||
-      normRole === 'hr manager' ||
-      normRole.includes('director') ||
-      normRole.includes('executive assistant')
-    ) {
+    if (normRole === 'customer' || normRole === 'client') {
       return false;
     }
-    const eligibleRoles = [
-      'site survey engineer',
-      'site inspector',
-      'civil team',
-      'civil engineer',
-      'structure team',
-      'structure engineer',
-      'installation team',
-      'installation engineer',
-      'electrical team',
-      'electrical engineer',
-      'project engineer',
-      'technician',
-      'service engineer',
-      'service manager'
-    ];
-    return (
-      eligibleRoles.some((r) => normRole.includes(r)) ||
-      normDept.includes('engineering') ||
-      normDept.includes('installation') ||
-      normDept.includes('electrical') ||
-      normDept.includes('civil') ||
-      normDept.includes('structure') ||
-      normDept.includes('service')
-    );
+    if (isFieldFlag === undefined || isFieldFlag === null) return false;
+    if (typeof isFieldFlag === 'boolean') return isFieldFlag;
+    if (typeof isFieldFlag === 'number') return isFieldFlag === 1;
+    const normFlag = String(isFieldFlag).trim().toLowerCase();
+    return normFlag === '1' || normFlag === 'true' || normFlag === 'yes';
   }
 
   private async loadVerifiedActiveFieldStaffMap(): Promise<{
@@ -10813,6 +11097,7 @@ class MySqlDatabaseManager {
     const byCode = new Map<string, any>();
     const allKnownIds = new Set<string>();
     const allKnownEmails = new Set<string>();
+    const disqualifiedKeys = new Set<string>();
 
     const register = (rec: {
       id: string;
@@ -10824,15 +11109,31 @@ class MySqlDatabaseManager {
       phone: string;
       isFieldWorker: boolean;
       active: boolean;
-    }) => {
-      if (rec.id) allKnownIds.add(rec.id.trim().toLowerCase());
-      if (rec.email) allKnownEmails.add(rec.email.trim().toLowerCase());
-      if (!rec.active) return;
-      if (!this.isEligibleFieldWorkerRole(rec.role, rec.isFieldWorker, rec.department)) return;
-
+    }, authoritative: boolean = false) => {
       const idKey = rec.id.trim().toLowerCase();
       const emailKey = rec.email.trim().toLowerCase();
       const codeKey = rec.employeeCode.trim().toLowerCase();
+      if (idKey) allKnownIds.add(idKey);
+      if (emailKey) allKnownEmails.add(emailKey);
+
+      const eligible = rec.active && this.isEligibleFieldWorkerRole(rec.role, rec.isFieldWorker, rec.department);
+      if (!eligible) {
+        if (authoritative) {
+          if (idKey) disqualifiedKeys.add(idKey);
+          if (emailKey) disqualifiedKeys.add(emailKey);
+          if (codeKey) disqualifiedKeys.add(codeKey);
+        }
+        return;
+      }
+
+      if (
+        (idKey && disqualifiedKeys.has(idKey)) ||
+        (emailKey && disqualifiedKeys.has(emailKey)) ||
+        (codeKey && disqualifiedKeys.has(codeKey))
+      ) {
+        return;
+      }
+
       if (idKey && !byId.has(idKey)) byId.set(idKey, rec);
       if (emailKey && !byEmail.has(emailKey)) byEmail.set(emailKey, rec);
       if (codeKey && !byCode.has(codeKey)) byCode.set(codeKey, rec);
@@ -10862,7 +11163,7 @@ class MySqlDatabaseManager {
               phone: String(e.phone || ''),
               isFieldWorker: Boolean(e.is_field_worker),
               active
-            });
+            }, true);
           }
         }
       } catch {
@@ -11010,6 +11311,7 @@ class MySqlDatabaseManager {
         role: staff.role,
         department: staff.department || 'Operations',
         phone: staff.phone || '',
+        isFieldWorker: true,
         latitude: hasCoords ? r.latitude : undefined,
         longitude: hasCoords ? r.longitude : undefined,
         accuracy: typeof r.accuracy === 'number' ? r.accuracy : undefined,

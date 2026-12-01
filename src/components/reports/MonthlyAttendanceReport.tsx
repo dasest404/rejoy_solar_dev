@@ -275,13 +275,14 @@ export const MonthlyAttendanceReport: React.FC<MonthlyAttendanceReportProps> = (
                 <th className="py-3 px-4">Check In</th>
                 <th className="py-3 px-4">Check Out</th>
                 <th className="py-3 px-4">Site / Location</th>
+                <th className="py-3 px-4">Fuel Claim</th>
                 <th className="py-3 px-4">Project Link</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs text-slate-700">
               {filteredAttendance.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-400">
+                  <td colSpan={9} className="py-12 text-center text-slate-400">
                     <CalendarCheck className="w-8 h-8 mx-auto mb-2 text-slate-300" />
                     <p className="font-semibold text-slate-600">No attendance records found matching filters</p>
                   </td>
@@ -315,6 +316,28 @@ export const MonthlyAttendanceReport: React.FC<MonthlyAttendanceReportProps> = (
                           <MapPin className="w-3 h-3 text-slate-400 shrink-0" />
                           <span className="truncate max-w-[140px]">{rec.siteLocation || 'Office HQ'}</span>
                         </div>
+                      </td>
+                      <td className="py-3.5 px-4 whitespace-nowrap">
+                        {rec.fuelExpense && (Number(rec.fuelExpense.totalKmDriven) > 0 || Number(rec.fuelExpense.finalOdometerReading) > Number(rec.fuelExpense.initialOdometerReading)) ? (() => {
+                          const km = Number(rec.fuelExpense.totalKmDriven) || Math.max(0, Number(rec.fuelExpense.finalOdometerReading) - Number(rec.fuelExpense.initialOdometerReading));
+                          const st = String(rec.fuelExpense.approvalStatus || 'PENDING').toUpperCase();
+                          return (
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono font-semibold text-slate-700">{km} km</span>
+                              <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${
+                                st === 'APPROVED'
+                                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                  : st === 'REJECTED'
+                                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                    : 'bg-amber-50 text-amber-700 border-amber-200'
+                              }`}>
+                                {st}
+                              </span>
+                            </div>
+                          );
+                        })() : (
+                          <span className="text-slate-400">-</span>
+                        )}
                       </td>
                       <td className="py-3.5 px-4 text-slate-500 text-[11px] truncate max-w-[180px]">
                         {rec.siteProjectTitle || '-'}

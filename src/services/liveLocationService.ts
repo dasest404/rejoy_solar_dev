@@ -199,48 +199,13 @@ class LiveLocationService {
     }
   }
 
-  // Check whether an employee role is eligible for field tracking
-  isEligibleFieldWorker(role: string, department?: string, isFieldWorkerFlag?: boolean): boolean {
+  // Check whether an employee is marked as a field worker based strictly on persisted MySQL flag
+  isEligibleFieldWorker(role: string, _department?: string, isFieldWorkerFlag?: boolean): boolean {
     const normalizedRole = (role || '').toLowerCase().trim();
-    if (!normalizedRole && !isFieldWorkerFlag) return false;
-    if (normalizedRole === 'customer' || normalizedRole.includes('customer')) {
+    if (normalizedRole === 'customer' || normalizedRole === 'client' || normalizedRole.includes('customer')) {
       return false;
     }
-
-    if (isFieldWorkerFlag === true) {
-      return true;
-    }
-
-    const normalizedDept = (department || '').toLowerCase().trim();
-
-    // Disqualify customer, admin, and office-only roles unless explicitly marked isFieldWorker
-    if (
-      normalizedRole === 'admin' ||
-      normalizedRole === 'super admin' ||
-      normalizedRole.includes('accountant') ||
-      normalizedRole.includes('finance') ||
-      normalizedRole.includes('hr') ||
-      normalizedRole.includes('director') ||
-      normalizedRole.includes('executive assistant') ||
-      normalizedDept.includes('hr') ||
-      normalizedDept.includes('finance') ||
-      normalizedDept.includes('accounting')
-    ) {
-      return false;
-    }
-
-    // Match against eligible field worker titles or field departments
-    return (
-      ELIGIBLE_FIELD_ROLES.some((r) =>
-        normalizedRole.includes(r.toLowerCase())
-      ) ||
-      normalizedDept.includes('engineering') ||
-      normalizedDept.includes('installation') ||
-      normalizedDept.includes('electrical') ||
-      normalizedDept.includes('civil') ||
-      normalizedDept.includes('structure') ||
-      normalizedDept.includes('service')
-    );
+    return Boolean(isFieldWorkerFlag);
   }
 
   public setLocationSharingActive(active: boolean) {

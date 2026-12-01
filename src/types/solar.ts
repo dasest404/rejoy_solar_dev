@@ -548,8 +548,11 @@ export interface DailyFuelExpense {
   initialOdometerImageName?: string;
   finalOdometerImageName?: string;
   approvalStatus?: 'APPROVED' | 'PENDING' | 'REJECTED';
+  approvedById?: string;
   approvedBy?: string;
   approvedAt?: string;
+  reviewedAt?: string;
+  rejectionReason?: string;
   approvalNotes?: string;
   submittedAt?: string;
   updatedAt?: string;

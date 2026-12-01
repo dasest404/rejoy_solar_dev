@@ -430,16 +430,6 @@ export class AuthService {
    * Fetch full user profile from linked table
    */
   public async fetchUserProfile(pool: mysql.Pool, cred: AuthCredentialRecord): Promise<SanitizedUser> {
-    const isFieldWorkerRole = [
-      'Site Survey Engineer',
-      'Site Inspector',
-      'Civil Team',
-      'Structure Team',
-      'Installation Team',
-      'Electrical Team',
-      'Technician'
-    ].includes(cred.role);
-
     const resolveCustomer = async (): Promise<SanitizedUser | null> => {
       const custId = String(cred.linked_entity_id || cred.user_id || '').replace(/^usr-/, '');
       const [cRows]: any = await pool.query(
@@ -504,7 +494,7 @@ export class AuthService {
           phone: e.phone || '',
           department: e.department || 'Operations',
           designation: e.designation || cred.role,
-          isFieldWorker: Boolean(e.is_field_worker || isFieldWorkerRole),
+          isFieldWorker: Boolean(e.is_field_worker),
           accountType: cred.account_type,
           status: isDisabledEmp ? 'DISABLED' : (e.status || 'ACTIVE')
         };
@@ -529,7 +519,7 @@ export class AuthService {
           phone: u.phone || '',
           department: u.department || 'Administration',
           designation: u.designation || cred.role,
-          isFieldWorker: Boolean(u.is_field_worker || isFieldWorkerRole),
+          isFieldWorker: Boolean(u.is_field_worker),
           accountType: cred.account_type,
           status: u.status || 'ACTIVE'
         };
@@ -541,9 +531,13 @@ export class AuthService {
       const cProf = await resolveCustomer();
       if (cProf) return cProf;
     } else if (cred.account_type === 'ADMIN') {
-      const uProf = await resolveUser();
-      if (uProf) return uProf;
       const eProf = await resolveEmployee();
+      const uProf = await resolveUser();
+      if (uProf) {
+        return eProf
+          ? { ...uProf, isFieldWorker: Boolean(eProf.isFieldWorker) }
+          : uProf;
+      }
       if (eProf) return eProf;
     } else {
       const eProf = await resolveEmployee();
@@ -559,7 +553,7 @@ export class AuthService {
       name: cred.email.split('@')[0],
       email: cred.email,
       role: cred.role,
-      isFieldWorker: isFieldWorkerRole,
+      isFieldWorker: false,
       accountType: cred.account_type,
       status: cred.status
     };

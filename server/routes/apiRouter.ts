@@ -386,6 +386,13 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
           error: 'Forbidden: Only Administrators or HR Managers can modify employee directory records.'
         });
       }
+    } else if (normalizedCollection === 'attendance' || normalizedCollection === 'solar_attendance') {
+      if ((action === 'delete' || req.body.isDelete) && !['Admin', 'Super Admin', 'HR Manager'].includes(user.role)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden: Only Administrators or HR Managers can delete attendance records.'
+        });
+      }
     }
 
     // For singleton stores like settings and acl_config, allow passing either directly or via items
@@ -1775,6 +1782,13 @@ apiRouter.get('/attendance', async (_req: Request, res: Response) => {
 
 apiRouter.post('/attendance', async (req: Request, res: Response) => {
   try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Access denied: Customers cannot modify attendance.' });
+    }
     const att = { ...req.body, id: req.body.id || `att-${Date.now()}` };
     const saved = await dbManager.saveAttendance(att);
     res.status(201).json({ success: true, data: saved });
@@ -1784,7 +1798,7 @@ apiRouter.post('/attendance', async (req: Request, res: Response) => {
 });
 
 // Batch Attendance Import (Excel / CSV Hub)
-apiRouter.post(['/attendance/import', '/attendance/import/'], async (req: Request, res: Response) => {
+apiRouter.post(['/attendance/import', '/attendance/import/'], requireRole(['Admin', 'Super Admin', 'HR Manager']), async (req: Request, res: Response) => {
   try {
     const { attendance, rows } = req.body || {};
     const list = Array.isArray(attendance) ? attendance : (Array.isArray(rows) ? rows : (Array.isArray(req.body) ? req.body : []));
@@ -1807,6 +1821,13 @@ apiRouter.post(['/attendance/import', '/attendance/import/'], async (req: Reques
 
 apiRouter.put('/attendance/:id', async (req: Request, res: Response) => {
   try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Access denied: Customers cannot modify attendance.' });
+    }
     const { id } = req.params;
     const saved = await dbManager.saveAttendance({ ...req.body, id });
     res.json({ success: true, data: saved });
@@ -1815,42 +1836,53 @@ apiRouter.put('/attendance/:id', async (req: Request, res: Response) => {
   }
 });
 
-apiRouter.put('/attendance/:id/fuel-approval', async (req: Request, res: Response) => {
+apiRouter.put('/attendance/:id/fuel-approval', requireRole(['Admin', 'Super Admin', 'HR Manager']), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const { approvalStatus, approvedBy, status, reviewedBy, notes } = req.body || {};
-    const resolvedStatus = approvalStatus || status || 'APPROVED';
-    const resolvedReviewer = approvedBy || reviewedBy || (req as any).user?.name || 'Administrator';
-    const attendanceRecords = await dbManager.getAttendance();
-    const existing = attendanceRecords.find((a: any) => a.id === id);
+    const actor = (req as any).user;
+    const { approvalStatus, status, rejectionReason, notes, reason } = req.body || {};
+    const resolvedDecision = String(approvalStatus || status || '').trim().toUpperCase();
 
-    if (!existing) {
-      return res.status(404).json({ success: false, message: 'Attendance record not found.' });
+    if (resolvedDecision !== 'APPROVED' && resolvedDecision !== 'REJECTED') {
+      return res.status(400).json({
+        success: false,
+        message: 'A valid fuel approval decision ("APPROVED" or "REJECTED") is required.'
+      });
     }
 
-    const currentFuel = existing.fuelExpense || {};
-    const updatedFuel = {
-      ...currentFuel,
-      approvalStatus: resolvedStatus,
-      approvedBy: resolvedReviewer,
-      approvedAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      approvalNotes: notes ?? currentFuel.approvalNotes
-    };
+    const cleanReason = String(rejectionReason ?? notes ?? reason ?? '').trim();
+    if (resolvedDecision === 'REJECTED' && !cleanReason) {
+      return res.status(400).json({
+        success: false,
+        message: 'A rejection reason is required when rejecting a fuel claim.'
+      });
+    }
 
-    const updatedRecord = {
-      ...existing,
-      fuelExpense: updatedFuel
-    };
+    const saved = await dbManager.updateAttendanceFuelApproval(
+      id,
+      resolvedDecision as 'APPROVED' | 'REJECTED',
+      { id: String(actor?.id || ''), name: String(actor?.name || 'HR Manager') },
+      cleanReason || undefined
+    );
 
-    const saved = await dbManager.saveAttendance(updatedRecord);
-    res.json({ success: true, data: saved, message: `Fuel log marked as ${resolvedStatus}.` });
+    res.json({
+      success: true,
+      data: saved,
+      message: `Fuel claim marked as ${resolvedDecision === 'APPROVED' ? 'Approved' : 'Rejected'}.`
+    });
   } catch (err: any) {
+    const statusCode = Number(err?.statusCode);
+    if (statusCode === 400 || statusCode === 404 || statusCode === 409) {
+      return res.status(statusCode).json({
+        success: false,
+        message: err?.message || 'Failed to update fuel approval status.'
+      });
+    }
     sendApiError(res, err, 'Failed to update fuel approval status');
   }
 });
 
-apiRouter.delete('/attendance/:id', async (req: Request, res: Response) => {
+apiRouter.delete('/attendance/:id', requireRole(['Admin', 'Super Admin', 'HR Manager']), async (req: Request, res: Response) => {
   try {
     await dbManager.deleteAttendance(req.params.id);
     res.json({ success: true, message: 'Attendance record deleted from MySQL.' });

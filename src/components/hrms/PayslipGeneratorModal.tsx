@@ -197,10 +197,44 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
         }
       }
       if (km <= 0) return false;
-      // Exclude only explicitly rejected fuel expenses
-      if ((a.fuelExpense as any).approvalStatus === 'REJECTED') return false;
-      return true;
+      // Strictly include ONLY HR-approved fuel claims (Pending & Rejected are excluded)
+      return String(a.fuelExpense.approvalStatus || 'PENDING').toUpperCase() === 'APPROVED';
     });
+  }, [monthAttendanceLogs]);
+
+  const excludedFuelSummary = useMemo(() => {
+    let pendingCount = 0;
+    let pendingKm = 0;
+    let rejectedCount = 0;
+    let rejectedKm = 0;
+    monthAttendanceLogs.forEach(a => {
+      if (!a.fuelExpense) return;
+      let km = Number(a.fuelExpense.totalKmDriven);
+      if (isNaN(km) || km <= 0) {
+        const init = Number(a.fuelExpense.initialOdometerReading);
+        const fin = Number(a.fuelExpense.finalOdometerReading);
+        if (!isNaN(init) && !isNaN(fin) && fin >= init) {
+          km = Math.round((fin - init) * 10) / 10;
+        } else {
+          km = 0;
+        }
+      }
+      if (km <= 0) return;
+      const st = String(a.fuelExpense.approvalStatus || 'PENDING').toUpperCase();
+      if (st === 'REJECTED') {
+        rejectedCount += 1;
+        rejectedKm += km;
+      } else if (st !== 'APPROVED') {
+        pendingCount += 1;
+        pendingKm += km;
+      }
+    });
+    return {
+      pendingCount,
+      pendingKm: Math.round(pendingKm * 10) / 10,
+      rejectedCount,
+      rejectedKm: Math.round(rejectedKm * 10) / 10
+    };
   }, [monthAttendanceLogs]);
 
   const totalFuelKmInMonth = useMemo(() => {
@@ -389,6 +423,8 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
           ];
         }
       });
+    } else if (totalFuelKmInMonth === 0 && !existingPayslip) {
+      setAdditionalExpenses(prev => prev.filter(item => !item.id.startsWith('exp-fuel-auto-')));
     }
   }, [
     totalFuelKmInMonth,
@@ -396,6 +432,7 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
     currentEmployee?.id,
     salaryMonth,
     isOpen,
+    existingPayslip,
     duplicateReimbursementInfo?.alreadyReimbursedInOther,
     currencySymbol
   ]);
@@ -1061,9 +1098,9 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
                   </div>
                   <div>
                     <h5 className="text-xs font-bold text-slate-900 flex items-center gap-1.5 flex-wrap">
-                      <span>Daily Fuel & Mileage Attendance Sync</span>
+                      <span>Approved Fuel & Mileage Reimbursement Sync</span>
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 border border-amber-300">
-                        {totalFuelKmInMonth} km Logged
+                        {totalFuelKmInMonth} km HR-Approved
                       </span>
                       {totalFuelKmInMonth > 0 && !duplicateReimbursementInfo?.alreadyReimbursedInOther && (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-100 text-emerald-900 border border-emerald-300 flex items-center gap-1">
@@ -1073,7 +1110,7 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
                       )}
                     </h5>
                     <p className="text-[10px] text-slate-500">
-                      Calculated from daily field odometer readings submitted by {currentEmployee.name} for {salaryMonth}.
+                      Calculated strictly from HR-approved fuel claims for {currentEmployee.name} in {salaryMonth}.
                     </p>
                   </div>
                 </div>
@@ -1101,6 +1138,27 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
                 </div>
               </div>
 
+              {(excludedFuelSummary.pendingCount > 0 || excludedFuelSummary.rejectedCount > 0) && (
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-[11px] text-slate-700 flex items-center gap-2">
+                  <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>
+                    Excluded from payroll:{' '}
+                    {excludedFuelSummary.pendingCount > 0 && (
+                      <strong className="text-amber-800">
+                        {excludedFuelSummary.pendingCount} Pending ({excludedFuelSummary.pendingKm} km)
+                      </strong>
+                    )}
+                    {excludedFuelSummary.pendingCount > 0 && excludedFuelSummary.rejectedCount > 0 && ' • '}
+                    {excludedFuelSummary.rejectedCount > 0 && (
+                      <strong className="text-rose-700">
+                        {excludedFuelSummary.rejectedCount} Rejected ({excludedFuelSummary.rejectedKm} km)
+                      </strong>
+                    )}
+                    . Only HR-approved fuel claims are payable.
+                  </span>
+                </div>
+              )}
+
               {/* Duplicate Reimbursement Warning Banner */}
               {duplicateReimbursementInfo?.alreadyReimbursedInOther && (
                 <div className="p-3 bg-amber-100/70 rounded-xl border border-amber-300 flex items-start gap-2.5 text-xs text-amber-950">
@@ -1126,7 +1184,7 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
                 <div className="flex items-center gap-1.5 text-[11px] text-emerald-800 bg-emerald-50 px-2.5 py-1.5 rounded-lg border border-emerald-200">
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                   <span>
-                    <strong>{totalFuelKmInMonth} km</strong> logged across {fuelAttendanceRecords.length} trip{fuelAttendanceRecords.length !== 1 ? 's' : ''} automatically added as a reimbursement line item below: <strong>{currencySymbol}{formatCurrency(Math.round(totalFuelKmInMonth * (parseFloat(String(reimbursementRatePerKm)) || 0) * 100) / 100)}</strong> ({currencySymbol}{reimbursementRatePerKm}/km).
+                    <strong>{totalFuelKmInMonth} km</strong> HR-approved across {fuelAttendanceRecords.length} trip{fuelAttendanceRecords.length !== 1 ? 's' : ''} automatically added as a reimbursement line item below: <strong>{currencySymbol}{formatCurrency(Math.round(totalFuelKmInMonth * (parseFloat(String(reimbursementRatePerKm)) || 0) * 100) / 100)}</strong> ({currencySymbol}{reimbursementRatePerKm}/km).
                   </span>
                 </div>
               )}
@@ -1156,7 +1214,7 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
 
                 {totalFuelKmInMonth === 0 && (
                   <span className="text-[11px] text-slate-400 italic">
-                    No mileage submissions found in attendance records for this month.
+                    No HR-approved fuel claims found in attendance records for this month.
                   </span>
                 )}
               </div>
@@ -1181,7 +1239,7 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
                       {fuelAttendanceRecords.map(rec => {
                         const km = rec.fuelExpense?.totalKmDriven || 0;
                         const dayCost = Math.round(km * (parseFloat(String(reimbursementRatePerKm)) || 0) * 100) / 100;
-                        const status = rec.fuelExpense?.approvalStatus || 'APPROVED';
+                        const status = rec.fuelExpense?.approvalStatus || 'PENDING';
                         return (
                           <tr key={rec.id} className="hover:bg-amber-100/30">
                             <td className="py-1.5 font-mono text-slate-700">{rec.date}</td>

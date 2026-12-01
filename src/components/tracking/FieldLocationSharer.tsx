@@ -21,10 +21,17 @@ export const FieldLocationSharer: React.FC = () => {
 
   const watchIdRef = useRef<number | null>(null);
 
-  // Check browser geolocation & battery support
+  // Check browser geolocation permission & battery support
   useEffect(() => {
     if (typeof window === 'undefined' || !navigator.geolocation) {
       setPermissionState('unsupported');
+    } else if (navigator.permissions?.query) {
+      navigator.permissions.query({ name: 'geolocation' as PermissionName }).then((status) => {
+        setPermissionState(status.state as 'prompt' | 'granted' | 'denied');
+        status.onchange = () => {
+          setPermissionState(status.state as 'prompt' | 'granted' | 'denied');
+        };
+      }).catch(() => {});
     }
 
     // Try reading device battery level if supported
@@ -40,10 +47,22 @@ export const FieldLocationSharer: React.FC = () => {
     }
   }, []);
 
+  // Automatically halt GPS tracking if employee is unmarked as Field Worker
+  useEffect(() => {
+    if (!isFieldStaff && isSharing) {
+      if (watchIdRef.current !== null && navigator.geolocation) {
+        navigator.geolocation.clearWatch(watchIdRef.current);
+        watchIdRef.current = null;
+      }
+      setIsSharing(false);
+      liveLocationService.setLocationSharingActive(false);
+    }
+  }, [isFieldStaff, isSharing]);
+
   // Stop watching and notify when unmounting
   useEffect(() => {
     return () => {
-      if (watchIdRef.current !== null) {
+      if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
         navigator.geolocation.clearWatch(watchIdRef.current);
         watchIdRef.current = null;
       }

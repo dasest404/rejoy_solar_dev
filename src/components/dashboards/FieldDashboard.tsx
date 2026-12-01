@@ -2,7 +2,6 @@ import React, { useMemo, useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
-import { FieldLocationSharer } from '../tracking/FieldLocationSharer';
 import { TodayAttendanceCard } from '../hrms/TodayAttendanceCard';
 import {
   Navigation,
@@ -117,9 +116,6 @@ export const FieldDashboard: React.FC = () => {
 
       {/* Today's Attendance Card */}
       <TodayAttendanceCard />
-
-      {/* Field Worker GPS Live Telemetry Broadcaster */}
-      <FieldLocationSharer />
 
       {/* Today's Work Orders / Field Visits */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">

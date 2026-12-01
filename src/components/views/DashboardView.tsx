@@ -8,20 +8,29 @@ import { ServiceDashboard } from '../dashboards/ServiceDashboard';
 import { FinanceDashboard } from '../dashboards/FinanceDashboard';
 import { HrDashboard } from '../dashboards/HrDashboard';
 import { CustomerPortalView } from './CustomerPortalView';
+import { FieldLocationSharer } from '../tracking/FieldLocationSharer';
 
 export const DashboardView: React.FC = () => {
-  const { currentRole } = useAuth();
+  const { currentRole, isCustomer } = useAuth();
 
+  if (isCustomer || currentRole === 'Customer') {
+    return <CustomerPortalView />;
+  }
+
+  let dashboardContent: React.ReactNode;
   switch (currentRole) {
     case 'Admin':
-      return <AdminDashboard />;
+      dashboardContent = <AdminDashboard />;
+      break;
 
     case 'Sales Manager':
     case 'Sales Executive':
-      return <SalesDashboard />;
+      dashboardContent = <SalesDashboard />;
+      break;
 
     case 'Project Manager':
-      return <ProjectDashboard />;
+      dashboardContent = <ProjectDashboard />;
+      break;
 
     case 'Site Survey Engineer':
     case 'Site Inspector':
@@ -29,22 +38,31 @@ export const DashboardView: React.FC = () => {
     case 'Structure Team':
     case 'Installation Team':
     case 'Electrical Team':
-      return <FieldDashboard />;
+      dashboardContent = <FieldDashboard />;
+      break;
 
     case 'Service Manager':
     case 'Technician':
-      return <ServiceDashboard />;
+      dashboardContent = <ServiceDashboard />;
+      break;
 
     case 'Accountant':
-      return <FinanceDashboard />;
+      dashboardContent = <FinanceDashboard />;
+      break;
 
     case 'HR Manager':
-      return <HrDashboard />;
-
-    case 'Customer':
-      return <CustomerPortalView />;
+      dashboardContent = <HrDashboard />;
+      break;
 
     default:
-      return <AdminDashboard />;
+      dashboardContent = <AdminDashboard />;
+      break;
   }
+
+  return (
+    <div className="space-y-6">
+      <FieldLocationSharer />
+      {dashboardContent}
+    </div>
+  );
 };
