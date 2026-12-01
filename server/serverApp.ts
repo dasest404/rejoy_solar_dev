@@ -209,10 +209,12 @@ async function createServerApp(httpServer?: http.Server) {
   });
 
   // Centralized timing constants
+  const STALE_SIGNAL_MS = 45 * 1000; // 45s threshold before marking GPS signal stale
   const PRESENCE_TIMEOUT_MS = 120 * 1000; // 120s (2 minutes) timeout for presence with clock-skew tolerance
 
   interface WorkforceRecord {
     userId: string;
+    employeeId?: string;
     employeeCode?: string;
     name?: string;
     email?: string;
@@ -229,6 +231,9 @@ async function createServerApp(httpServer?: http.Server) {
     isOnline: boolean;
     isSharingLocation: boolean;
     hasLocation: boolean;
+    isFieldWorker?: boolean;
+    signalState?: 'live' | 'stale' | 'offline';
+    secondsSinceSeen?: number;
     status: 'online' | 'moving' | 'idle' | 'offline';
   }
 
@@ -347,21 +352,50 @@ async function createServerApp(httpServer?: http.Server) {
     workforceState.forEach((rec) => {
       if (rec.isOnline) {
         const lastSeen = rec.lastSeenAt ? new Date(rec.lastSeenAt).getTime() : 0;
-        if (now - lastSeen > PRESENCE_TIMEOUT_MS) {
+        const elapsed = now - lastSeen;
+        if (elapsed > PRESENCE_TIMEOUT_MS) {
           rec.isOnline = false;
           rec.isSharingLocation = false;
           rec.status = 'offline';
+          rec.signalState = 'offline';
+          rec.secondsSinceSeen = Math.round(elapsed / 1000);
           changed = true;
+          dbManager.setWorkforceOffline(rec.userId, rec.email).catch(() => {});
           broadcastWorkforceEvent('presence.updated', {
             userId: rec.userId,
+            employeeId: rec.employeeId || rec.userId,
             employeeCode: rec.employeeCode,
             name: rec.name,
             email: rec.email,
             role: rec.role,
+            isFieldWorker: true,
             isOnline: false,
             lastSeenAt: rec.lastSeenAt,
             isSharingLocation: false,
+            signalState: 'offline',
             status: 'offline'
+          });
+        } else if (elapsed > STALE_SIGNAL_MS && rec.signalState !== 'stale') {
+          rec.signalState = 'stale';
+          rec.secondsSinceSeen = Math.round(elapsed / 1000);
+          changed = true;
+          broadcastWorkforceEvent('presence.updated', {
+            userId: rec.userId,
+            employeeId: rec.employeeId || rec.userId,
+            employeeCode: rec.employeeCode,
+            name: rec.name,
+            email: rec.email,
+            role: rec.role,
+            isFieldWorker: true,
+            isOnline: true,
+            lastSeenAt: rec.lastSeenAt,
+            isSharingLocation: rec.isSharingLocation,
+            signalState: 'stale',
+            latitude: rec.latitude,
+            longitude: rec.longitude,
+            accuracy: rec.accuracy,
+            speed: rec.speed,
+            status: rec.status
           });
         }
       }
@@ -510,6 +544,39 @@ async function createServerApp(httpServer?: http.Server) {
     });
   });
 
+  // Recent GPS coordinate history for an employee
+  app.get('/api/workforce/history/:employeeId', async (req, res) => {
+    const actor = await authenticateStaffSession(req, res);
+    if (!actor) return;
+
+    try {
+      const targetId = String(req.params.employeeId || '').trim();
+      const limit = Number(req.query.limit || 50);
+      const history = await dbManager.getWorkforceLocationHistory(targetId, limit);
+      res.json({ success: true, count: history.length, history });
+    } catch (err: any) {
+      const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503 || err?.name === 'DbConnectionError';
+      res.status(isUnavailable ? 503 : 500).json({
+        success: false,
+        error: err?.message || 'Failed to load workforce location history.'
+      });
+    }
+  });
+
+  function pruneWorkforceStateAliases(canonicalId: string, verified: { authUid?: string; email?: string; employeeCode?: string }) {
+    const emailLower = (verified.email || '').trim().toLowerCase();
+    const codeUpper = (verified.employeeCode || '').trim().toUpperCase();
+    for (const [key, rec] of workforceState.entries()) {
+      if (key === canonicalId) continue;
+      const matchesAuth = verified.authUid && key === verified.authUid;
+      const matchesEmail = emailLower && rec.email && rec.email.trim().toLowerCase() === emailLower;
+      const matchesCode = codeUpper && rec.employeeCode && rec.employeeCode.trim().toUpperCase() === codeUpper;
+      if (matchesAuth || matchesEmail || matchesCode) {
+        workforceState.delete(key);
+      }
+    }
+  }
+
   // Presence Heartbeat Endpoint: Field worker broadcasts heartbeat every 20 seconds
   app.post(['/api/presence/heartbeat', '/api/presence'], async (req, res) => {
     const actor = await authenticateStaffSession(req, res);
@@ -533,15 +600,18 @@ async function createServerApp(httpServer?: http.Server) {
       }
 
       const targetId = verified.id;
+      pruneWorkforceStateAliases(targetId, verified);
       const existing = findExistingWorkforceRecord(targetId, verified.email, verified.employeeCode);
       const timestamp = new Date().toISOString();
 
       const updated: WorkforceRecord = {
         userId: targetId,
+        employeeId: verified.id,
         employeeCode: verified.employeeCode || targetId,
         name: verified.name,
         email: verified.email,
         role: verified.role,
+        isFieldWorker: true,
         latitude: existing?.latitude,
         longitude: existing?.longitude,
         accuracy: existing?.accuracy,
@@ -553,6 +623,8 @@ async function createServerApp(httpServer?: http.Server) {
         lastSeenAt: timestamp,
         isOnline: true,
         isSharingLocation: typeof isSharingLocation === 'boolean' ? isSharingLocation : (existing?.isSharingLocation ?? false),
+        signalState: 'live',
+        secondsSinceSeen: 0,
         hasLocation: Boolean(existing?.hasLocation && typeof existing?.latitude === 'number' && typeof existing?.longitude === 'number'),
         status:
           existing?.hasLocation && typeof existing?.latitude === 'number' && typeof existing?.longitude === 'number'
@@ -577,6 +649,7 @@ async function createServerApp(httpServer?: http.Server) {
       // Broadcast presence update with authoritative MySQL metadata
       const presencePayload = {
         userId: targetId,
+        employeeId: verified.id,
         employeeCode: updated.employeeCode,
         name: updated.name,
         email: updated.email,
@@ -585,6 +658,7 @@ async function createServerApp(httpServer?: http.Server) {
         isOnline: true,
         lastSeenAt: timestamp,
         isSharingLocation: updated.isSharingLocation,
+        signalState: 'live' as const,
         latitude: updated.latitude,
         longitude: updated.longitude,
         status: updated.status,
@@ -601,12 +675,15 @@ async function createServerApp(httpServer?: http.Server) {
         online: true,
         isOnline: true,
         userId: targetId,
+        employeeId: verified.id,
+        isSharingLocation: updated.isSharingLocation,
         timestamp,
         record: updated
       });
     } catch (err: any) {
+      const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503 || err?.name === 'DbConnectionError';
       console.error('[Heartbeat Error]:', err);
-      res.status(500).json({ success: false, error: err?.message || 'Error processing heartbeat' });
+      res.status(isUnavailable ? 503 : 500).json({ success: false, error: err?.message || 'Error processing heartbeat' });
     }
   });
 
@@ -617,32 +694,39 @@ async function createServerApp(httpServer?: http.Server) {
 
     try {
       const targetId = actor.id;
-      const existing = findExistingWorkforceRecord(targetId, actor.email, actor.employeeId);
+      const verified = await dbManager.resolveVerifiedFieldStaff(targetId, actor.email, actor.employeeId).catch(() => null);
+      const canonicalId = verified ? verified.id : targetId;
+      const existing = findExistingWorkforceRecord(canonicalId, actor.email, actor.employeeId);
       const timestamp = new Date().toISOString();
 
       if (existing) {
         existing.isOnline = false;
         existing.isSharingLocation = false;
         existing.status = 'offline';
+        existing.signalState = 'offline';
         existing.lastSeenAt = timestamp;
         workforceState.set(existing.userId, existing);
         persistWorkforceState();
       }
 
-      await dbManager.setWorkforceOffline(targetId, actor.email).catch((dbErr) => {
+      await dbManager.setWorkforceOffline(canonicalId, actor.email).catch((dbErr) => {
         console.warn('[Presence] MySQL setWorkforceOffline error:', dbErr);
       });
 
-      if (existing) {
+      const offlineTarget = existing || verified;
+      if (offlineTarget) {
         await broadcastWorkforceEvent('presence.updated', {
-          userId: existing.userId,
-          employeeCode: existing.employeeCode,
-          name: existing.name,
-          email: existing.email,
-          role: existing.role,
+          userId: canonicalId,
+          employeeId: canonicalId,
+          employeeCode: existing?.employeeCode || verified?.employeeCode || canonicalId,
+          name: offlineTarget.name,
+          email: offlineTarget.email,
+          role: offlineTarget.role,
+          isFieldWorker: true,
           isOnline: false,
           lastSeenAt: timestamp,
           isSharingLocation: false,
+          signalState: 'offline',
           status: 'offline'
         });
       }
@@ -670,10 +754,23 @@ async function createServerApp(httpServer?: http.Server) {
         batteryLevel
       } = req.body || {};
 
-      if (typeof latitude !== 'number' || typeof longitude !== 'number' || isNaN(latitude) || isNaN(longitude)) {
+      const numLat = Number(latitude);
+      const numLng = Number(longitude);
+      if (
+        latitude === null ||
+        latitude === undefined ||
+        longitude === null ||
+        longitude === undefined ||
+        !Number.isFinite(numLat) ||
+        !Number.isFinite(numLng) ||
+        numLat < -90 ||
+        numLat > 90 ||
+        numLng < -180 ||
+        numLng > 180
+      ) {
         res.status(400).json({
           success: false,
-          error: 'Missing or invalid location fields: latitude, longitude.'
+          error: 'Invalid or missing location coordinates (latitude [-90..90], longitude [-180..180]).'
         });
         return;
       }
@@ -687,46 +784,58 @@ async function createServerApp(httpServer?: http.Server) {
         return;
       }
 
+      pruneWorkforceStateAliases(verified.id, verified);
+
       const nowIso = timestamp || new Date().toISOString();
-      const numLat = Number(latitude);
-      const numLng = Number(longitude);
-      const numSpeed = speed !== undefined ? Number(speed) : undefined;
+      const numSpeed = speed !== undefined && Number.isFinite(Number(speed)) ? Number(speed) : undefined;
+      const numAccuracy = accuracy !== undefined && Number.isFinite(Number(accuracy)) ? Number(accuracy) : undefined;
+      const numHeading = heading !== undefined && Number.isFinite(Number(heading)) ? Number(heading) : undefined;
+      const numBattery = batteryLevel !== undefined && Number.isFinite(Number(batteryLevel)) ? Number(batteryLevel) : undefined;
       const isMoving = numSpeed !== undefined && numSpeed > 3;
 
       const payload = {
         userId: verified.id,
-        employeeCode: verified.employeeCode,
+        employeeId: verified.id,
+        employeeCode: verified.employeeCode || verified.id,
         name: verified.name,
+        email: verified.email,
         role: verified.role,
         isFieldWorker: true,
+        isSharingLocation: true,
+        signalState: 'live' as const,
+        status: (isMoving ? 'moving' : 'idle') as 'moving' | 'idle',
         latitude: numLat,
         longitude: numLng,
-        accuracy: accuracy !== undefined ? Number(accuracy) : undefined,
-        heading: heading !== undefined ? Number(heading) : undefined,
+        accuracy: numAccuracy,
+        heading: numHeading,
         speed: numSpeed,
         timestamp: nowIso,
         activity: activity ? String(activity) : isMoving ? 'In Transit / Moving' : 'On Site / Active',
-        batteryLevel: batteryLevel !== undefined ? Number(batteryLevel) : undefined
+        batteryLevel: numBattery
       };
 
       const existing = findExistingWorkforceRecord(verified.id, verified.email, verified.employeeCode);
       const updatedRecord: WorkforceRecord = {
         userId: verified.id,
+        employeeId: verified.id,
         employeeCode: verified.employeeCode || verified.id,
         name: verified.name,
         email: verified.email,
         role: verified.role,
+        isFieldWorker: true,
         latitude: numLat,
         longitude: numLng,
-        accuracy: payload.accuracy,
-        heading: payload.heading,
+        accuracy: numAccuracy,
+        heading: numHeading,
         speed: numSpeed,
-        batteryLevel: payload.batteryLevel ?? existing?.batteryLevel,
+        batteryLevel: numBattery ?? existing?.batteryLevel,
         activity: payload.activity,
         updatedAt: nowIso,
         lastSeenAt: nowIso,
         isOnline: true,
         isSharingLocation: true,
+        signalState: 'live',
+        secondsSinceSeen: 0,
         hasLocation: true,
         status: isMoving ? 'moving' : 'idle'
       };
@@ -742,10 +851,10 @@ async function createServerApp(httpServer?: http.Server) {
         role: verified.role,
         latitude: numLat,
         longitude: numLng,
-        accuracy: payload.accuracy,
-        heading: payload.heading,
+        accuracy: numAccuracy,
+        heading: numHeading,
         speed: numSpeed,
-        batteryLevel: payload.batteryLevel,
+        batteryLevel: numBattery,
         activity: payload.activity
       });
 
@@ -758,8 +867,9 @@ async function createServerApp(httpServer?: http.Server) {
         payload
       });
     } catch (err: any) {
+      const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503 || err?.name === 'DbConnectionError';
       console.error('[Location Update] Error:', err);
-      res.status(500).json({
+      res.status(isUnavailable ? 503 : 500).json({
         success: false,
         error: err?.message || 'Error processing location update'
       });

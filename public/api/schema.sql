@@ -751,10 +751,12 @@ CREATE TABLE IF NOT EXISTS `solar_system_settings` (
 -- --------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `solar_workforce_locations` (
   `user_id` VARCHAR(64) PRIMARY KEY,
+  `employee_id` VARCHAR(64) DEFAULT '',
   `employee_code` VARCHAR(64) DEFAULT '',
   `name` VARCHAR(255) DEFAULT '',
   `email` VARCHAR(191) DEFAULT '',
   `role` VARCHAR(64) DEFAULT '',
+  `is_field_worker` TINYINT(1) DEFAULT 1,
   `latitude` DECIMAL(10,7) DEFAULT NULL,
   `longitude` DECIMAL(10,7) DEFAULT NULL,
   `accuracy` DECIMAL(8,2) DEFAULT NULL,
@@ -766,7 +768,34 @@ CREATE TABLE IF NOT EXISTS `solar_workforce_locations` (
   `is_sharing_location` TINYINT(1) DEFAULT 0,
   `status` VARCHAR(32) DEFAULT 'offline',
   `last_seen_at` DATETIME DEFAULT NULL,
-  `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+  `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_wf_employee_id` (`employee_id`),
+  INDEX `idx_wf_email` (`email`),
+  INDEX `idx_wf_code` (`employee_code`),
+  INDEX `idx_wf_last_seen` (`last_seen_at`),
+  INDEX `idx_wf_sharing` (`is_sharing_location`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- --------------------------------------------------------
+-- Table structure for table `solar_workforce_location_history`
+-- --------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `solar_workforce_location_history` (
+  `id` BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  `employee_id` VARCHAR(64) NOT NULL,
+  `user_id` VARCHAR(64) NOT NULL,
+  `employee_code` VARCHAR(64) DEFAULT '',
+  `latitude` DECIMAL(10,7) NOT NULL,
+  `longitude` DECIMAL(10,7) NOT NULL,
+  `accuracy` DECIMAL(8,2) DEFAULT NULL,
+  `heading` DECIMAL(8,2) DEFAULT NULL,
+  `speed` DECIMAL(8,2) DEFAULT NULL,
+  `battery_level` INT DEFAULT NULL,
+  `activity` VARCHAR(128) DEFAULT '',
+  `is_sharing_location` TINYINT(1) DEFAULT 1,
+  `recorded_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_wfh_emp_recorded` (`employee_id`, `recorded_at`),
+  INDEX `idx_wfh_user_recorded` (`user_id`, `recorded_at`),
+  INDEX `idx_wfh_recorded` (`recorded_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ==========================================================

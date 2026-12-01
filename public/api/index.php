@@ -135,7 +135,11 @@ function loadEnvConfig() {
         'pass' => getenv('DB_PASS') ?: ($env['DB_PASS'] ?? ';Fl:$tn/9C&d'),
         'name' => getenv('DB_NAME') ?: ($env['DB_NAME'] ?? 'u238683373_rejoy_solar'),
         'emailEncryptionKey' => getenv('EMAIL_ENCRYPTION_KEY') ?: ($env['EMAIL_ENCRYPTION_KEY'] ?? ''),
-        'sessionSecret' => getenv('SESSION_SECRET') ?: ($env['SESSION_SECRET'] ?? '')
+        'sessionSecret' => getenv('SESSION_SECRET') ?: ($env['SESSION_SECRET'] ?? ''),
+        'pusherAppId' => getenv('PUSHER_APP_ID') ?: ($env['PUSHER_APP_ID'] ?? ''),
+        'pusherKey' => getenv('PUSHER_APP_KEY') ?: getenv('VITE_PUSHER_APP_KEY') ?: ($env['PUSHER_APP_KEY'] ?? ($env['VITE_PUSHER_APP_KEY'] ?? '')),
+        'pusherSecret' => getenv('PUSHER_SECRET') ?: getenv('PUSHER_APP_SECRET') ?: ($env['PUSHER_SECRET'] ?? ($env['PUSHER_APP_SECRET'] ?? '')),
+        'pusherCluster' => getenv('PUSHER_APP_CLUSTER') ?: getenv('VITE_PUSHER_APP_CLUSTER') ?: ($env['PUSHER_APP_CLUSTER'] ?? ($env['VITE_PUSHER_APP_CLUSTER'] ?? 'ap2'))
     ];
 }
 
@@ -859,6 +863,91 @@ function ensureRequiredTables($pdo) {
         error_log('Notice ensuring solar_leave_requests / solar_leave_balances schema: ' . $e->getMessage());
     }
 
+    // Ensure live workforce tracking tables, columns, and indexes exist
+    try {
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `solar_workforce_locations` (
+              `user_id` VARCHAR(64) PRIMARY KEY,
+              `employee_id` VARCHAR(64) DEFAULT '',
+              `employee_code` VARCHAR(64) DEFAULT '',
+              `name` VARCHAR(255) DEFAULT '',
+              `email` VARCHAR(191) DEFAULT '',
+              `role` VARCHAR(64) DEFAULT '',
+              `is_field_worker` TINYINT(1) DEFAULT 1,
+              `latitude` DECIMAL(10,7) DEFAULT NULL,
+              `longitude` DECIMAL(10,7) DEFAULT NULL,
+              `accuracy` DECIMAL(8,2) DEFAULT NULL,
+              `heading` DECIMAL(8,2) DEFAULT NULL,
+              `speed` DECIMAL(8,2) DEFAULT NULL,
+              `battery_level` INT DEFAULT NULL,
+              `activity` VARCHAR(128) DEFAULT '',
+              `is_online` TINYINT(1) DEFAULT 0,
+              `is_sharing_location` TINYINT(1) DEFAULT 0,
+              `status` VARCHAR(32) DEFAULT 'offline',
+              `last_seen_at` DATETIME DEFAULT NULL,
+              `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              INDEX `idx_wf_employee_id` (`employee_id`),
+              INDEX `idx_wf_email` (`email`),
+              INDEX `idx_wf_code` (`employee_code`),
+              INDEX `idx_wf_last_seen` (`last_seen_at`),
+              INDEX `idx_wf_sharing` (`is_sharing_location`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        ");
+        $wfColsRes = $pdo->query("SHOW COLUMNS FROM `solar_workforce_locations`")->fetchAll(PDO::FETCH_ASSOC);
+        $wfExistingCols = [];
+        foreach ($wfColsRes as $cr) {
+            $wfExistingCols[strtolower($cr['Field'])] = true;
+        }
+        $wfMigrations = [
+            'employee_id' => "VARCHAR(64) DEFAULT '' AFTER `user_id`",
+            'is_field_worker' => "TINYINT(1) DEFAULT 1 AFTER `role`"
+        ];
+        foreach ($wfMigrations as $colName => $colDef) {
+            if (!isset($wfExistingCols[strtolower($colName)])) {
+                try { $pdo->exec("ALTER TABLE `solar_workforce_locations` ADD COLUMN `$colName` $colDef"); } catch (Exception $e) {}
+            }
+        }
+        $wfIdxRes = $pdo->query("SHOW INDEX FROM `solar_workforce_locations`")->fetchAll(PDO::FETCH_ASSOC);
+        $wfExistingIdx = [];
+        foreach ($wfIdxRes as $ir) {
+            $wfExistingIdx[strtolower($ir['Key_name'])] = true;
+        }
+        $wfIndexes = [
+            'idx_wf_employee_id' => '`employee_id`',
+            'idx_wf_email' => '`email`',
+            'idx_wf_code' => '`employee_code`',
+            'idx_wf_last_seen' => '`last_seen_at`',
+            'idx_wf_sharing' => '`is_sharing_location`'
+        ];
+        foreach ($wfIndexes as $idxName => $idxExpr) {
+            if (!isset($wfExistingIdx[strtolower($idxName)])) {
+                try { $pdo->exec("ALTER TABLE `solar_workforce_locations` ADD INDEX `$idxName` ($idxExpr)"); } catch (Exception $e) {}
+            }
+        }
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `solar_workforce_location_history` (
+              `id` BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+              `employee_id` VARCHAR(64) NOT NULL,
+              `user_id` VARCHAR(64) NOT NULL,
+              `employee_code` VARCHAR(64) DEFAULT '',
+              `latitude` DECIMAL(10,7) NOT NULL,
+              `longitude` DECIMAL(10,7) NOT NULL,
+              `accuracy` DECIMAL(8,2) DEFAULT NULL,
+              `heading` DECIMAL(8,2) DEFAULT NULL,
+              `speed` DECIMAL(8,2) DEFAULT NULL,
+              `battery_level` INT DEFAULT NULL,
+              `activity` VARCHAR(128) DEFAULT '',
+              `is_sharing_location` TINYINT(1) DEFAULT 1,
+              `recorded_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+              INDEX `idx_wfh_emp_recorded` (`employee_id`, `recorded_at`),
+              INDEX `idx_wfh_user_recorded` (`user_id`, `recorded_at`),
+              INDEX `idx_wfh_recorded` (`recorded_at`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        ");
+    } catch (Exception $e) {
+        error_log('Notice ensuring solar_workforce_locations / history schema: ' . $e->getMessage());
+    }
+
     require_once __DIR__ . '/accounting.php';
     ensureAccountingTablesPhp($pdo);
 
@@ -1061,9 +1150,7 @@ function validateDbSession($pdo, $sessionToken) {
                 $isDisabledEmp = (isset($emp['login_enabled']) && intval($emp['login_enabled']) === 0)
                     || in_array(strtoupper((string)($emp['status'] ?? 'ACTIVE')), ['DISABLED', 'INACTIVE', 'TERMINATED'], true)
                     || strtoupper((string)($emp['account_status'] ?? 'ACTIVE')) === 'DISABLED';
-                $isFw = (bool)($emp['is_field_worker'] ?? false) || in_array($emp['system_role'] ?? '', [
-                    'Site Survey Engineer', 'Site Inspector', 'Civil Team', 'Structure Team', 'Installation Team', 'Electrical Team', 'Technician'
-                ]);
+                $isFw = parseBoolFlagPhp($emp['is_field_worker'] ?? 0, false);
                 return [
                     'id' => $emp['id'],
                     'userId' => $emp['auth_uid'] ?? $emp['id'],
@@ -6205,9 +6292,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
                         if ($eDisabled) {
                             return ['__disabled' => true];
                         }
-                        $isFw = (bool)($emp['is_field_worker'] ?? false) || in_array($emp['system_role'] ?? '', [
-                            'Site Survey Engineer', 'Site Inspector', 'Civil Team', 'Structure Team', 'Installation Team', 'Electrical Team', 'Technician'
-                        ]);
+                        $isFw = parseBoolFlagPhp($emp['is_field_worker'] ?? 0, false);
                         return [
                             'id' => $emp['id'],
                             'userId' => $emp['auth_uid'] ?? $emp['id'],
@@ -6327,9 +6412,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/login', '/auth/login/']))
                         if (!str_starts_with($ePass, '$2') && !str_starts_with($ePass, '$argon2')) {
                             $ePass = password_hash($password, PASSWORD_BCRYPT, ['cost' => 10]);
                         }
-                        $isFw = (bool)($emp['is_field_worker'] ?? false) || in_array($emp['system_role'] ?? '', [
-                            'Site Survey Engineer', 'Site Inspector', 'Civil Team', 'Structure Team', 'Installation Team', 'Electrical Team', 'Technician'
-                        ]);
+                        $isFw = parseBoolFlagPhp($emp['is_field_worker'] ?? 0, false);
                         $eRole = $emp['system_role'] ?? $emp['assigned_role'] ?? 'Technician';
                         $accountType = in_array(strtoupper(trim($eRole)), ['ADMIN', 'SUPER ADMIN'], true) ? 'ADMIN' : 'EMPLOYEE';
                         $authenticatedUser = [
@@ -9914,51 +9997,13 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
 // 28. WORKFORCE LIVE TRACKING & FIELD PRESENCE ENDPOINTS
 // ==========================================================
 
-// Helper: Check if staff role/flag qualifies for Field Workforce Tracking
+// Helper: Check if staff role/flag qualifies for Field Workforce Tracking (strictly governed by persisted is_field_worker flag)
 function isEligibleFieldWorkerPhp($role, $isFieldFlag = false, $dept = '') {
-    if (!empty($isFieldFlag) && strval($isFieldFlag) !== '0' && strtolower(strval($isFieldFlag)) !== 'false') {
-        return true;
-    }
     $normRole = strtolower(trim((string)$role));
-    $normDept = strtolower(trim((string)$dept));
-    if (empty($normRole)) return false;
-
-    if (
-        $normRole === 'customer' ||
-        $normRole === 'admin' ||
-        $normRole === 'super admin' ||
-        strpos($normRole, 'accountant') !== false ||
-        strpos($normRole, 'finance') !== false ||
-        $normRole === 'hr manager' ||
-        strpos($normRole, 'director') !== false ||
-        strpos($normRole, 'executive assistant') !== false
-    ) {
+    if ($normRole === 'customer' || $normRole === 'client' || strpos($normRole, 'customer') !== false) {
         return false;
     }
-
-    $eligible = [
-        'site survey engineer',
-        'site inspector',
-        'civil team',
-        'civil engineer',
-        'structure team',
-        'structure engineer',
-        'installation team',
-        'installation engineer',
-        'electrical team',
-        'electrical engineer',
-        'project engineer',
-        'technician',
-        'service engineer',
-        'service manager'
-    ];
-    foreach ($eligible as $r) {
-        if (strpos($normRole, $r) !== false) return true;
-    }
-    foreach (['engineering', 'installation', 'electrical', 'civil', 'structure', 'service'] as $d) {
-        if (strpos($normDept, $d) !== false) return true;
-    }
-    return false;
+    return parseBoolFlagPhp($isFieldFlag, false);
 }
 
 // Helper: Load verified active field staff maps from solar_employees/solar_employee & solar_users
@@ -9968,17 +10013,39 @@ function loadVerifiedActiveFieldStaffPhp($pdo) {
     $byCode = [];
     $allKnownIds = [];
     $allKnownEmails = [];
+    $disqualifiedKeys = [];
 
-    $register = function ($rec) use (&$byId, &$byEmail, &$byCode, &$allKnownIds, &$allKnownEmails) {
+    $register = function ($rec, $authoritative = false) use (&$byId, &$byEmail, &$byCode, &$allKnownIds, &$allKnownEmails, &$disqualifiedKeys) {
         $idKey = strtolower(trim((string)($rec['id'] ?? '')));
+        $authUidKey = strtolower(trim((string)($rec['authUid'] ?? '')));
         $emailKey = strtolower(trim((string)($rec['email'] ?? '')));
         $codeKey = strtolower(trim((string)($rec['employeeCode'] ?? '')));
         if ($idKey !== '') $allKnownIds[$idKey] = true;
+        if ($authUidKey !== '') $allKnownIds[$authUidKey] = true;
         if ($emailKey !== '') $allKnownEmails[$emailKey] = true;
-        if (empty($rec['active'])) return;
-        if (!isEligibleFieldWorkerPhp($rec['role'], $rec['isFieldWorker'], $rec['department'])) return;
+
+        $eligible = !empty($rec['active']) && isEligibleFieldWorkerPhp($rec['role'], $rec['isFieldWorker'], $rec['department']);
+        if (!$eligible) {
+            if ($authoritative) {
+                if ($idKey !== '') $disqualifiedKeys[$idKey] = true;
+                if ($authUidKey !== '') $disqualifiedKeys[$authUidKey] = true;
+                if ($emailKey !== '') $disqualifiedKeys[$emailKey] = true;
+                if ($codeKey !== '') $disqualifiedKeys[$codeKey] = true;
+            }
+            return;
+        }
+
+        if (
+            ($idKey !== '' && isset($disqualifiedKeys[$idKey])) ||
+            ($authUidKey !== '' && isset($disqualifiedKeys[$authUidKey])) ||
+            ($emailKey !== '' && isset($disqualifiedKeys[$emailKey])) ||
+            ($codeKey !== '' && isset($disqualifiedKeys[$codeKey]))
+        ) {
+            return;
+        }
 
         if ($idKey !== '' && !isset($byId[$idKey])) $byId[$idKey] = $rec;
+        if ($authUidKey !== '' && !isset($byId[$authUidKey])) $byId[$authUidKey] = $rec;
         if ($emailKey !== '' && !isset($byEmail[$emailKey])) $byEmail[$emailKey] = $rec;
         if ($codeKey !== '' && !isset($byCode[$codeKey])) $byCode[$codeKey] = $rec;
     };
@@ -9992,18 +10059,20 @@ function loadVerifiedActiveFieldStaffPhp($pdo) {
                 $role = (string)($e['system_role'] ?? $e['assigned_role'] ?? $e['designation'] ?? 'Staff');
                 $active = !in_array($status, ['DISABLED', 'INACTIVE', 'TERMINATED'], true)
                     && $acctStatus !== 'DISABLED'
+                    && (!isset($e['login_enabled']) || intval($e['login_enabled']) !== 0)
                     && strtolower(trim($role)) !== 'customer';
                 $register([
                     'id' => (string)($e['id'] ?? ''),
+                    'authUid' => (string)($e['auth_uid'] ?? ''),
                     'employeeCode' => (string)($e['employee_code'] ?? $e['id'] ?? ''),
                     'name' => (string)($e['name'] ?? 'Employee'),
                     'email' => strtolower(trim((string)($e['email'] ?? ''))),
                     'role' => $role,
                     'department' => (string)($e['department'] ?? 'Operations'),
                     'phone' => (string)($e['phone'] ?? ''),
-                    'isFieldWorker' => !empty($e['is_field_worker']),
+                    'isFieldWorker' => parseBoolFlagPhp($e['is_field_worker'] ?? 0, false),
                     'active' => $active
-                ]);
+                ], true);
             }
         } catch (Exception $ex) {}
     }
@@ -10013,19 +10082,20 @@ function loadVerifiedActiveFieldStaffPhp($pdo) {
         foreach ($uRows as $u) {
             $status = strtoupper((string)($u['status'] ?? 'ACTIVE'));
             $role = (string)($u['role'] ?? 'Staff');
-            $active = !in_array($status, ['DISABLED', 'INACTIVE'], true)
+            $active = !in_array($status, ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'], true)
                 && strtolower(trim($role)) !== 'customer';
             $register([
                 'id' => (string)($u['id'] ?? ''),
+                'authUid' => '',
                 'employeeCode' => (string)($u['employee_id'] ?? $u['id'] ?? ''),
                 'name' => (string)($u['name'] ?? 'Staff Member'),
                 'email' => strtolower(trim((string)($u['email'] ?? ''))),
                 'role' => $role,
                 'department' => (string)($u['department'] ?? 'Operations'),
                 'phone' => (string)($u['phone'] ?? ''),
-                'isFieldWorker' => !empty($u['is_field_worker']),
+                'isFieldWorker' => parseBoolFlagPhp($u['is_field_worker'] ?? 0, false),
                 'active' => $active
-            ]);
+            ], false);
         }
     } catch (Exception $ex) {}
 
@@ -10049,109 +10119,196 @@ function resolveVerifiedFieldStaffPhp($pdo, $userId = '', $email = '', $employee
     return null;
 }
 
+function cleanupDuplicateWorkforceRowsPhp($pdo, $verified) {
+    $canonicalId = $verified['id'];
+    $conds = [];
+    $params = [$canonicalId];
+    $conds[] = "`employee_id` = ?";
+    $params[] = $canonicalId;
+    if (!empty($verified['authUid'])) {
+        $conds[] = "`user_id` = ?";
+        $params[] = $verified['authUid'];
+    }
+    if (!empty($verified['email'])) {
+        $conds[] = "LOWER(`email`) = ?";
+        $params[] = strtolower(trim($verified['email']));
+    }
+    if (!empty($verified['employeeCode'])) {
+        $conds[] = "(`employee_code` != '' AND `employee_code` = ?)";
+        $params[] = $verified['employeeCode'];
+    }
+    try {
+        $sql = 'DELETE FROM `solar_workforce_locations` WHERE `user_id` != ? AND (' . implode(' OR ', $conds) . ')';
+        $pdo->prepare($sql)->execute($params);
+    } catch (Exception $e) {}
+}
+
+function triggerPusherPhp($dbConfig, $eventType, $data) {
+    $appId = trim((string)($dbConfig['pusherAppId'] ?? ''));
+    $key = trim((string)($dbConfig['pusherKey'] ?? ''));
+    $secret = trim((string)($dbConfig['pusherSecret'] ?? ''));
+    $cluster = trim((string)($dbConfig['pusherCluster'] ?? 'ap2')) ?: 'ap2';
+    if ($appId === '' || $key === '' || $secret === '' || !function_exists('curl_init')) {
+        return false;
+    }
+    try {
+        $body = json_encode([
+            'name' => $eventType,
+            'channels' => ['my-channel'],
+            'data' => json_encode($data)
+        ]);
+        $path = "/apps/{$appId}/events";
+        $params = [
+            'auth_key' => $key,
+            'auth_timestamp' => (string)time(),
+            'auth_version' => '1.0',
+            'body_md5' => md5($body)
+        ];
+        ksort($params);
+        $queryParts = [];
+        foreach ($params as $k => $v) {
+            $queryParts[] = $k . '=' . $v;
+        }
+        $queryStr = implode('&', $queryParts);
+        $stringToSign = "POST\n{$path}\n{$queryStr}";
+        $signature = hash_hmac('sha256', $stringToSign, $secret);
+        $url = "https://api-{$cluster}.pusher.com{$path}?{$queryStr}&auth_signature={$signature}";
+
+        $ch = curl_init($url);
+        curl_setopt($ch, CURLOPT_POST, true);
+        curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+        curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json']);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_TIMEOUT, 3);
+        curl_exec($ch);
+        $code = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        curl_close($ch);
+        return $code >= 200 && $code < 300;
+    } catch (Exception $e) {
+        return false;
+    }
+}
+
+function fetchWorkforceLocationsListPhp($pdo) {
+    $maps = loadVerifiedActiveFieldStaffPhp($pdo);
+    $sql = "
+        SELECT
+            user_id, employee_id, employee_code, name, email, role, is_field_worker,
+            latitude, longitude, accuracy, heading, speed, battery_level, activity,
+            is_online, is_sharing_location, status,
+            DATE_FORMAT(last_seen_at, '%Y-%m-%dT%H:%i:%s.000Z') as last_seen_at_iso,
+            DATE_FORMAT(updated_at, '%Y-%m-%dT%H:%i:%s.000Z') as updated_at_iso,
+            TIMESTAMPDIFF(SECOND, last_seen_at, NOW()) as seconds_since_seen
+        FROM `solar_workforce_locations`
+        ORDER BY is_sharing_location DESC, is_online DESC, last_seen_at DESC
+    ";
+    $stmt = $pdo->query($sql);
+    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+    $records = [];
+    $nowIso = gmdate('Y-m-d\TH:i:s.000\Z');
+    $seenCanonicalIds = [];
+    $orphanedIds = [];
+
+    foreach ($rows as $r) {
+        $rawId = strtolower(trim((string)($r['user_id'] ?? '')));
+        $rawEmpId = strtolower(trim((string)($r['employee_id'] ?? '')));
+        $rawEmail = strtolower(trim((string)($r['email'] ?? '')));
+        $rawCode = strtolower(trim((string)($r['employee_code'] ?? '')));
+
+        $staff = null;
+        if ($rawEmpId !== '' && isset($maps['byId'][$rawEmpId])) $staff = $maps['byId'][$rawEmpId];
+        elseif ($rawId !== '' && isset($maps['byId'][$rawId])) $staff = $maps['byId'][$rawId];
+        elseif ($rawEmail !== '' && isset($maps['byEmail'][$rawEmail])) $staff = $maps['byEmail'][$rawEmail];
+        elseif ($rawCode !== '' && isset($maps['byCode'][$rawCode])) $staff = $maps['byCode'][$rawCode];
+
+        if (!$staff) {
+            $existsAnywhere = ($rawId !== '' && isset($maps['allKnownIds'][$rawId]))
+                || ($rawEmpId !== '' && isset($maps['allKnownIds'][$rawEmpId]))
+                || ($rawEmail !== '' && isset($maps['allKnownEmails'][$rawEmail]));
+            if (!$existsAnywhere && !empty($r['user_id'])) {
+                $orphanedIds[] = $r['user_id'];
+            }
+            continue;
+        }
+
+        if (isset($seenCanonicalIds[$staff['id']])) continue;
+        $seenCanonicalIds[$staff['id']] = true;
+
+        $sec = ($r['seconds_since_seen'] !== null) ? intval($r['seconds_since_seen']) : 999999;
+        $isOnline = (intval($r['is_online']) === 1) && ($sec >= -30 && $sec <= 120);
+        $isSharing = $isOnline && (intval($r['is_sharing_location']) === 1);
+        $hasCoords = ($r['latitude'] !== null) && ($r['longitude'] !== null) && ($r['latitude'] !== '') && ($r['longitude'] !== '')
+            && is_numeric($r['latitude']) && is_numeric($r['longitude']);
+        $speed = ($r['speed'] !== null) ? floatval($r['speed']) : 0;
+
+        if (!$isOnline) {
+            $status = 'offline';
+            $signalState = 'offline';
+        } else {
+            $signalState = ($sec > 45) ? 'stale' : 'live';
+            if ($hasCoords) {
+                $status = ($speed > 3) ? 'moving' : 'idle';
+            } else {
+                $status = 'online';
+            }
+        }
+
+        $activity = $r['activity'] ?: ($isOnline ? ($hasCoords ? (($speed > 3) ? 'In Transit / Moving' : 'On Site / Active') : ($isSharing ? 'Online • GPS Locking' : 'Online • Standby')) : 'Offline');
+
+        $records[] = [
+            'userId' => $staff['id'],
+            'employeeId' => $staff['id'],
+            'employeeCode' => $staff['employeeCode'] ?: $staff['id'],
+            'name' => $staff['name'],
+            'email' => $staff['email'] ?: '',
+            'role' => $staff['role'],
+            'department' => $staff['department'] ?: 'Operations',
+            'phone' => $staff['phone'] ?: '',
+            'isFieldWorker' => true,
+            'latitude' => $hasCoords ? floatval($r['latitude']) : null,
+            'longitude' => $hasCoords ? floatval($r['longitude']) : null,
+            'accuracy' => ($r['accuracy'] !== null) ? floatval($r['accuracy']) : null,
+            'heading' => ($r['heading'] !== null) ? floatval($r['heading']) : null,
+            'speed' => ($r['speed'] !== null) ? floatval($r['speed']) : null,
+            'batteryLevel' => ($r['battery_level'] !== null) ? intval($r['battery_level']) : null,
+            'activity' => $activity,
+            'isOnline' => $isOnline,
+            'isSharingLocation' => $isSharing,
+            'signalState' => $signalState,
+            'secondsSinceSeen' => $sec,
+            'hasLocation' => $hasCoords,
+            'status' => $status,
+            'lastSeenAt' => $r['last_seen_at_iso'] ?: $nowIso,
+            'updatedAt' => $r['updated_at_iso'] ?: $nowIso,
+            'verified' => true
+        ];
+    }
+
+    if (!empty($orphanedIds)) {
+        $delOrphan = $pdo->prepare('DELETE FROM `solar_workforce_locations` WHERE `user_id` = ?');
+        foreach ($orphanedIds as $oid) {
+            try { $delOrphan->execute([$oid]); } catch (Exception $de) {}
+        }
+    }
+
+    return $records;
+}
+
 // GET /api/workforce/locations - Verified Active Field Workforce Locations (Authenticated Non-Customer Staff Only)
 if ($method === 'GET' && in_array($cleanPath, ['/workforce/locations', '/workforce/status', '/locations', '/workforce/locations/', '/workforce/status/', '/locations/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
 
     $authUser = requireAuthUserPhp($pdo);
-    if (strtolower(trim($authUser['role'] ?? '')) === 'customer') {
+    if (isCustomerUserPhp($authUser)) {
         http_response_code(403);
         echo json_encode(['success' => false, 'error' => 'Customer accounts cannot access workforce tracking.']);
         exit;
     }
 
-    $records = [];
     try {
-        $maps = loadVerifiedActiveFieldStaffPhp($pdo);
-
-        $sql = "
-            SELECT
-                user_id, employee_code, name, email, role,
-                latitude, longitude, accuracy, heading, speed, battery_level, activity,
-                is_online, is_sharing_location, status,
-                DATE_FORMAT(last_seen_at, '%Y-%m-%dT%H:%i:%s.000Z') as last_seen_at_iso,
-                DATE_FORMAT(updated_at, '%Y-%m-%dT%H:%i:%s.000Z') as updated_at_iso,
-                TIMESTAMPDIFF(SECOND, last_seen_at, NOW()) as seconds_since_seen
-            FROM `solar_workforce_locations`
-            ORDER BY last_seen_at DESC
-        ";
-        $stmt = $pdo->query($sql);
-        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-        $nowIso = gmdate('Y-m-d\TH:i:s.000\Z');
-        $seenCanonicalIds = [];
-        $orphanedIds = [];
-
-        foreach ($rows as $r) {
-            $rawId = strtolower(trim((string)($r['user_id'] ?? '')));
-            $rawEmail = strtolower(trim((string)($r['email'] ?? '')));
-            $rawCode = strtolower(trim((string)($r['employee_code'] ?? '')));
-
-            $staff = null;
-            if ($rawId !== '' && isset($maps['byId'][$rawId])) $staff = $maps['byId'][$rawId];
-            elseif ($rawEmail !== '' && isset($maps['byEmail'][$rawEmail])) $staff = $maps['byEmail'][$rawEmail];
-            elseif ($rawCode !== '' && isset($maps['byCode'][$rawCode])) $staff = $maps['byCode'][$rawCode];
-
-            if (!$staff) {
-                $existsAnywhere = ($rawId !== '' && isset($maps['allKnownIds'][$rawId]))
-                    || ($rawEmail !== '' && isset($maps['allKnownEmails'][$rawEmail]));
-                if (!$existsAnywhere && !empty($r['user_id'])) {
-                    $orphanedIds[] = $r['user_id'];
-                }
-                continue;
-            }
-
-            if (isset($seenCanonicalIds[$staff['id']])) continue;
-            $seenCanonicalIds[$staff['id']] = true;
-
-            $sec = ($r['seconds_since_seen'] !== null) ? intval($r['seconds_since_seen']) : 999999;
-            $isOnline = (intval($r['is_online']) === 1) && ($sec >= -30 && $sec <= 120);
-            $hasCoords = ($r['latitude'] !== null) && ($r['longitude'] !== null) && ($r['latitude'] !== '') && ($r['longitude'] !== '');
-            $speed = ($r['speed'] !== null) ? floatval($r['speed']) : 0;
-
-            if (!$isOnline) {
-                $status = 'offline';
-            } elseif ($hasCoords) {
-                $status = ($speed > 3) ? 'moving' : 'idle';
-            } else {
-                $status = 'online';
-            }
-
-            $activity = $r['activity'] ?: ($isOnline ? ($hasCoords ? (($speed > 3) ? 'In Transit / Moving' : 'On Site / Active') : 'Online • Standby') : 'Offline');
-
-            $records[] = [
-                'userId' => $staff['id'],
-                'employeeCode' => $staff['employeeCode'] ?: $staff['id'],
-                'name' => $staff['name'],
-                'email' => $staff['email'] ?: '',
-                'role' => $staff['role'],
-                'department' => $staff['department'] ?: 'Operations',
-                'phone' => $staff['phone'] ?: '',
-                'latitude' => $hasCoords ? floatval($r['latitude']) : null,
-                'longitude' => $hasCoords ? floatval($r['longitude']) : null,
-                'accuracy' => ($r['accuracy'] !== null) ? floatval($r['accuracy']) : null,
-                'heading' => ($r['heading'] !== null) ? floatval($r['heading']) : null,
-                'speed' => ($r['speed'] !== null) ? floatval($r['speed']) : null,
-                'batteryLevel' => ($r['battery_level'] !== null) ? intval($r['battery_level']) : null,
-                'activity' => $activity,
-                'isOnline' => $isOnline,
-                'isSharingLocation' => (bool)intval($r['is_sharing_location']),
-                'hasLocation' => $hasCoords,
-                'status' => $status,
-                'lastSeenAt' => $r['last_seen_at_iso'] ?: $nowIso,
-                'updatedAt' => $r['updated_at_iso'] ?: $nowIso,
-                'verified' => true
-            ];
-        }
-
-        // Automatically prune orphaned rows whose users no longer exist in solar_users / solar_employees
-        if (!empty($orphanedIds)) {
-            $delOrphan = $pdo->prepare('DELETE FROM `solar_workforce_locations` WHERE `user_id` = ?');
-            foreach ($orphanedIds as $oid) {
-                try { $delOrphan->execute([$oid]); } catch (Exception $de) {}
-            }
-        }
+        $records = fetchWorkforceLocationsListPhp($pdo);
     } catch (Exception $e) {
         error_log('Error querying workforce locations in PHP gateway: ' . $e->getMessage());
         http_response_code(500);
@@ -10173,24 +10330,174 @@ if ($method === 'GET' && in_array($cleanPath, ['/workforce/locations', '/workfor
     exit;
 }
 
+// GET /api/workforce/stream - Server-Sent Events (SSE) real-time workforce telemetry stream
+if ($method === 'GET' && in_array($cleanPath, ['/workforce/stream', '/location/stream', '/workforce/stream/', '/location/stream/'])) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+
+    $authUser = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($authUser)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Customer accounts cannot access workforce tracking.']);
+        exit;
+    }
+
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        session_write_close();
+    }
+    ignore_user_abort(false);
+    set_time_limit(35);
+
+    header_remove('Content-Type');
+    header('Content-Type: text/event-stream; charset=UTF-8');
+    header('Cache-Control: no-cache, no-transform');
+    header('Connection: keep-alive');
+    header('X-Accel-Buffering: no');
+    while (ob_get_level() > 0) {
+        ob_end_flush();
+    }
+
+    $sendSse = function ($event, $payload) {
+        echo "event: {$event}\n";
+        echo 'data: ' . json_encode($payload) . "\n\n";
+        @flush();
+    };
+
+    $lastState = [];
+    try {
+        $initial = fetchWorkforceLocationsListPhp($pdo);
+        $sendSse('workforce.snapshot', $initial);
+        foreach ($initial as $rec) {
+            $lastState[$rec['userId']] = $rec;
+        }
+    } catch (Exception $e) {
+        $sendSse('workforce.snapshot', []);
+    }
+
+    $startedAt = time();
+    while (!connection_aborted() && (time() - $startedAt) < 25) {
+        sleep(2);
+        if (connection_aborted()) break;
+        try {
+            $current = fetchWorkforceLocationsListPhp($pdo);
+            foreach ($current as $rec) {
+                $uid = $rec['userId'];
+                $prev = $lastState[$uid] ?? null;
+                $changedCoords = !$prev
+                    || $prev['latitude'] !== $rec['latitude']
+                    || $prev['longitude'] !== $rec['longitude']
+                    || $prev['lastSeenAt'] !== $rec['lastSeenAt'];
+                $changedPresence = !$prev
+                    || $prev['isOnline'] !== $rec['isOnline']
+                    || $prev['isSharingLocation'] !== $rec['isSharingLocation']
+                    || $prev['signalState'] !== $rec['signalState']
+                    || $prev['status'] !== $rec['status'];
+
+                if ($changedCoords && $rec['hasLocation'] && $rec['isOnline']) {
+                    $sendSse('location.updated', [
+                        'userId' => $rec['userId'],
+                        'employeeId' => $rec['employeeId'],
+                        'employeeCode' => $rec['employeeCode'],
+                        'name' => $rec['name'],
+                        'email' => $rec['email'],
+                        'role' => $rec['role'],
+                        'isFieldWorker' => true,
+                        'isSharingLocation' => $rec['isSharingLocation'],
+                        'signalState' => $rec['signalState'],
+                        'latitude' => $rec['latitude'],
+                        'longitude' => $rec['longitude'],
+                        'accuracy' => $rec['accuracy'],
+                        'heading' => $rec['heading'],
+                        'speed' => $rec['speed'],
+                        'batteryLevel' => $rec['batteryLevel'],
+                        'activity' => $rec['activity'],
+                        'timestamp' => $rec['lastSeenAt']
+                    ]);
+                } elseif ($changedPresence) {
+                    $sendSse('presence.updated', [
+                        'userId' => $rec['userId'],
+                        'employeeId' => $rec['employeeId'],
+                        'employeeCode' => $rec['employeeCode'],
+                        'name' => $rec['name'],
+                        'email' => $rec['email'],
+                        'role' => $rec['role'],
+                        'isFieldWorker' => true,
+                        'isOnline' => $rec['isOnline'],
+                        'isSharingLocation' => $rec['isSharingLocation'],
+                        'signalState' => $rec['signalState'],
+                        'latitude' => $rec['latitude'],
+                        'longitude' => $rec['longitude'],
+                        'accuracy' => $rec['accuracy'],
+                        'speed' => $rec['speed'],
+                        'status' => $rec['status'],
+                        'lastSeenAt' => $rec['lastSeenAt']
+                    ]);
+                }
+                $lastState[$uid] = $rec;
+            }
+            echo ": keepalive\n\n";
+            @flush();
+        } catch (Exception $e) {
+            break;
+        }
+    }
+    exit;
+}
+
+// GET /api/workforce/history/:employeeId - Recent historical GPS fixes from solar_workforce_location_history
+if ($method === 'GET' && preg_match('#^/workforce/history/([^/]+)/?$#', $cleanPath, $histMatches)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+
+    $authUser = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($authUser)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Customer accounts cannot access workforce location history.']);
+        exit;
+    }
+
+    $targetId = urldecode(trim($histMatches[1]));
+    $limit = isset($_GET['limit']) ? max(1, min(200, intval($_GET['limit']))) : 50;
+    $stmt = $pdo->prepare("
+        SELECT id, employee_id AS employeeId, user_id AS userId, employee_code AS employeeCode,
+               CAST(latitude AS DOUBLE) AS latitude, CAST(longitude AS DOUBLE) AS longitude,
+               CAST(accuracy AS DOUBLE) AS accuracy, CAST(heading AS DOUBLE) AS heading,
+               CAST(speed AS DOUBLE) AS speed, battery_level AS batteryLevel, activity,
+               is_sharing_location AS isSharingLocation,
+               DATE_FORMAT(recorded_at, '%Y-%m-%dT%H:%i:%s.000Z') AS recordedAt
+        FROM `solar_workforce_location_history`
+        WHERE `employee_id` = ? OR `user_id` = ? OR `employee_code` = ?
+        ORDER BY `recorded_at` DESC, `id` DESC
+        LIMIT {$limit}
+    ");
+    $stmt->execute([$targetId, $targetId, $targetId]);
+    $history = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+    http_response_code(200);
+    echo json_encode(['success' => true, 'count' => count($history), 'history' => $history]);
+    exit;
+}
+
 // POST /api/update-location - Live GPS Update Submission (Verified Active Field Staff Only)
 if ($method === 'POST' && in_array($cleanPath, ['/update-location', '/location/update', '/location', '/update-location/', '/location/update/', '/location/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
 
     $authUser = requireAuthUserPhp($pdo);
-    if (strtolower(trim($authUser['role'] ?? '')) === 'customer') {
+    if (isCustomerUserPhp($authUser)) {
         http_response_code(403);
         echo json_encode(['success' => false, 'error' => 'Customer accounts cannot submit GPS coordinates.']);
         exit;
     }
 
-    $lat = isset($body['latitude']) && is_numeric($body['latitude']) ? floatval($body['latitude']) : null;
-    $lng = isset($body['longitude']) && is_numeric($body['longitude']) ? floatval($body['longitude']) : null;
+    $rawLat = $body['latitude'] ?? null;
+    $rawLng = $body['longitude'] ?? null;
+    $lat = ($rawLat !== null && $rawLat !== '' && is_numeric($rawLat)) ? floatval($rawLat) : null;
+    $lng = ($rawLng !== null && $rawLng !== '' && is_numeric($rawLng)) ? floatval($rawLng) : null;
 
-    if ($lat === null || $lng === null) {
+    if ($lat === null || $lng === null || !is_finite($lat) || !is_finite($lng) || $lat < -90 || $lat > 90 || $lng < -180 || $lng > 180) {
         http_response_code(400);
-        echo json_encode(['success' => false, 'error' => 'Missing required location fields: latitude, longitude.']);
+        echo json_encode(['success' => false, 'error' => 'Invalid or missing location coordinates (latitude [-90..90], longitude [-180..180]).']);
         exit;
     }
 
@@ -10201,26 +10508,30 @@ if ($method === 'POST' && in_array($cleanPath, ['/update-location', '/location/u
         exit;
     }
 
-    $accuracy = isset($body['accuracy']) ? floatval($body['accuracy']) : null;
-    $heading = isset($body['heading']) ? floatval($body['heading']) : null;
-    $speed = isset($body['speed']) ? floatval($body['speed']) : null;
-    $batteryLevel = isset($body['batteryLevel']) ? intval($body['batteryLevel']) : null;
+    $accuracy = (isset($body['accuracy']) && is_numeric($body['accuracy'])) ? floatval($body['accuracy']) : null;
+    $heading = (isset($body['heading']) && is_numeric($body['heading'])) ? floatval($body['heading']) : null;
+    $speed = (isset($body['speed']) && is_numeric($body['speed'])) ? floatval($body['speed']) : null;
+    $batteryLevel = (isset($body['batteryLevel']) && is_numeric($body['batteryLevel'])) ? intval($body['batteryLevel']) : null;
     $isMoving = ($speed !== null && $speed > 3);
-    $activity = trim($body['activity'] ?? ($isMoving ? 'In Transit / Moving' : 'On Site / Active'));
+    $activity = trim((string)($body['activity'] ?? ($isMoving ? 'In Transit / Moving' : 'On Site / Active')));
     $status = $isMoving ? 'moving' : 'idle';
+
+    cleanupDuplicateWorkforceRowsPhp($pdo, $verified);
 
     $stmt = $pdo->prepare("
         INSERT INTO `solar_workforce_locations` (
-            `user_id`, `employee_code`, `name`, `email`, `role`,
+            `user_id`, `employee_id`, `employee_code`, `name`, `email`, `role`, `is_field_worker`,
             `latitude`, `longitude`, `accuracy`, `heading`, `speed`,
             `battery_level`, `activity`, `is_online`, `is_sharing_location`,
             `status`, `last_seen_at`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, NOW())
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, NOW())
         ON DUPLICATE KEY UPDATE
+            `employee_id` = VALUES(`employee_id`),
             `employee_code` = VALUES(`employee_code`),
             `name` = VALUES(`name`),
             `email` = VALUES(`email`),
             `role` = VALUES(`role`),
+            `is_field_worker` = 1,
             `latitude` = VALUES(`latitude`),
             `longitude` = VALUES(`longitude`),
             `accuracy` = VALUES(`accuracy`),
@@ -10236,6 +10547,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/update-location', '/location/u
 
     $stmt->execute([
         $verified['id'],
+        $verified['id'],
         $verified['employeeCode'] ?: null,
         $verified['name'] ?: null,
         $verified['email'] ?: null,
@@ -10250,25 +10562,60 @@ if ($method === 'POST' && in_array($cleanPath, ['/update-location', '/location/u
         $status
     ]);
 
+    try {
+        $histStmt = $pdo->prepare("
+            INSERT INTO `solar_workforce_location_history` (
+                `employee_id`, `user_id`, `employee_code`,
+                `latitude`, `longitude`, `accuracy`, `heading`, `speed`,
+                `battery_level`, `activity`, `is_sharing_location`, `recorded_at`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NOW())
+        ");
+        $histStmt->execute([
+            $verified['id'],
+            $verified['id'],
+            $verified['employeeCode'] ?: '',
+            $lat,
+            $lng,
+            $accuracy,
+            $heading,
+            $speed,
+            $batteryLevel,
+            $activity
+        ]);
+    } catch (Exception $he) {
+        error_log('Notice inserting location history: ' . $he->getMessage());
+    }
+
+    $nowIso = gmdate('Y-m-d\TH:i:s.000\Z');
+    $payload = [
+        'userId' => $verified['id'],
+        'employeeId' => $verified['id'],
+        'employeeCode' => $verified['employeeCode'] ?: $verified['id'],
+        'name' => $verified['name'],
+        'email' => $verified['email'],
+        'role' => $verified['role'],
+        'isFieldWorker' => true,
+        'isSharingLocation' => true,
+        'signalState' => 'live',
+        'latitude' => $lat,
+        'longitude' => $lng,
+        'accuracy' => $accuracy,
+        'heading' => $heading,
+        'speed' => $speed,
+        'batteryLevel' => $batteryLevel,
+        'activity' => $activity,
+        'status' => $status,
+        'timestamp' => $nowIso
+    ];
+
+    $pushed = triggerPusherPhp($dbConfig, 'location.updated', $payload);
+
     http_response_code(200);
     echo json_encode([
         'success' => true,
         'broadcasted' => true,
-        'payload' => [
-            'userId' => $verified['id'],
-            'employeeCode' => $verified['employeeCode'],
-            'name' => $verified['name'],
-            'role' => $verified['role'],
-            'latitude' => $lat,
-            'longitude' => $lng,
-            'accuracy' => $accuracy,
-            'heading' => $heading,
-            'speed' => $speed,
-            'batteryLevel' => $batteryLevel,
-            'activity' => $activity,
-            'status' => $status,
-            'timestamp' => gmdate('Y-m-d\TH:i:s.000\Z')
-        ]
+        'pusherTriggered' => $pushed,
+        'payload' => $payload
     ]);
     exit;
 }
@@ -10279,7 +10626,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/presence/heartbeat', '/presenc
     ensureRequiredTables($pdo);
 
     $authUser = requireAuthUserPhp($pdo);
-    if (strtolower(trim($authUser['role'] ?? '')) === 'customer') {
+    if (isCustomerUserPhp($authUser)) {
         http_response_code(403);
         echo json_encode(['success' => false, 'error' => 'Customer accounts cannot register field presence.']);
         exit;
@@ -10299,17 +10646,20 @@ if ($method === 'POST' && in_array($cleanPath, ['/presence/heartbeat', '/presenc
     }
 
     $isSharing = isset($body['isSharingLocation']) ? (bool)$body['isSharingLocation'] : false;
+    cleanupDuplicateWorkforceRowsPhp($pdo, $verified);
 
     $stmt = $pdo->prepare("
         INSERT INTO `solar_workforce_locations` (
-            `user_id`, `employee_code`, `name`, `email`, `role`,
+            `user_id`, `employee_id`, `employee_code`, `name`, `email`, `role`, `is_field_worker`,
             `is_online`, `is_sharing_location`, `status`, `last_seen_at`
-        ) VALUES (?, ?, ?, ?, ?, 1, ?, 'online', NOW())
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, 'online', NOW())
         ON DUPLICATE KEY UPDATE
+            `employee_id` = VALUES(`employee_id`),
             `employee_code` = VALUES(`employee_code`),
             `name` = VALUES(`name`),
             `email` = VALUES(`email`),
             `role` = VALUES(`role`),
+            `is_field_worker` = 1,
             `is_online` = 1,
             `is_sharing_location` = VALUES(`is_sharing_location`),
             `status` = CASE
@@ -10323,11 +10673,27 @@ if ($method === 'POST' && in_array($cleanPath, ['/presence/heartbeat', '/presenc
 
     $stmt->execute([
         $verified['id'],
+        $verified['id'],
         $verified['employeeCode'] ?: null,
         $verified['name'] ?: null,
         $verified['email'] ?: null,
         $verified['role'] ?: null,
         $isSharing ? 1 : 0
+    ]);
+
+    $nowIso = gmdate('Y-m-d\TH:i:s.000\Z');
+    triggerPusherPhp($dbConfig, 'presence.updated', [
+        'userId' => $verified['id'],
+        'employeeId' => $verified['id'],
+        'employeeCode' => $verified['employeeCode'] ?: $verified['id'],
+        'name' => $verified['name'],
+        'email' => $verified['email'],
+        'role' => $verified['role'],
+        'isFieldWorker' => true,
+        'isOnline' => true,
+        'isSharingLocation' => $isSharing,
+        'signalState' => 'live',
+        'lastSeenAt' => $nowIso
     ]);
 
     http_response_code(200);
@@ -10336,8 +10702,10 @@ if ($method === 'POST' && in_array($cleanPath, ['/presence/heartbeat', '/presenc
         'tracked' => true,
         'online' => true,
         'isOnline' => true,
+        'isSharingLocation' => $isSharing,
         'userId' => $verified['id'],
-        'timestamp' => gmdate('Y-m-d\TH:i:s.000\Z')
+        'employeeId' => $verified['id'],
+        'timestamp' => $nowIso
     ]);
     exit;
 }
@@ -10351,14 +10719,32 @@ if ($method === 'POST' && in_array($cleanPath, ['/presence/offline', '/presence/
     if ($authUser) {
         $targetId = $authUser['id'] ?? '';
         $targetEmail = strtolower(trim((string)($authUser['email'] ?? '')));
+        $verified = resolveVerifiedFieldStaffPhp($pdo, $targetId, $targetEmail, $authUser['employeeId'] ?? '');
+        $canonId = $verified ? $verified['id'] : $targetId;
         try {
             $stmt = $pdo->prepare("
                 UPDATE `solar_workforce_locations`
                 SET `is_online` = 0, `is_sharing_location` = 0, `status` = 'offline', `last_seen_at` = NOW()
-                WHERE `user_id` = ? OR LOWER(`email`) = ?
+                WHERE `user_id` = ? OR `employee_id` = ? OR LOWER(`email`) = ?
             ");
-            $stmt->execute([$targetId, $targetEmail]);
+            $stmt->execute([$canonId, $canonId, $targetEmail]);
         } catch (Exception $e) {}
+        if ($verified) {
+            triggerPusherPhp($dbConfig, 'presence.updated', [
+                'userId' => $verified['id'],
+                'employeeId' => $verified['id'],
+                'employeeCode' => $verified['employeeCode'] ?: $verified['id'],
+                'name' => $verified['name'],
+                'email' => $verified['email'],
+                'role' => $verified['role'],
+                'isFieldWorker' => true,
+                'isOnline' => false,
+                'isSharingLocation' => false,
+                'signalState' => 'offline',
+                'status' => 'offline',
+                'lastSeenAt' => gmdate('Y-m-d\TH:i:s.000\Z')
+            ]);
+        }
     }
 
     http_response_code(200);
@@ -10373,8 +10759,8 @@ if ($method === 'POST' && in_array($cleanPath, ['/presence/offline', '/presence/
 
 // GET /api/pusher/config & status
 if ($method === 'GET' && in_array($cleanPath, ['/pusher/config', '/pusher/config/'])) {
-    $key = getenv('PUSHER_APP_KEY') ?: getenv('VITE_PUSHER_APP_KEY') ?: null;
-    $cluster = getenv('PUSHER_APP_CLUSTER') ?: getenv('VITE_PUSHER_APP_CLUSTER') ?: 'ap2';
+    $key = trim((string)($dbConfig['pusherKey'] ?? '')) ?: null;
+    $cluster = trim((string)($dbConfig['pusherCluster'] ?? '')) ?: 'ap2';
     if ($key) {
         http_response_code(200);
         echo json_encode([
@@ -10399,13 +10785,16 @@ if ($method === 'GET' && in_array($cleanPath, ['/pusher/config', '/pusher/config
 }
 
 if ($method === 'GET' && in_array($cleanPath, ['/pusher/status', '/pusher/status/'])) {
-    $key = getenv('PUSHER_APP_KEY') ?: getenv('VITE_PUSHER_APP_KEY') ?: null;
-    $cluster = getenv('PUSHER_APP_CLUSTER') ?: getenv('VITE_PUSHER_APP_CLUSTER') ?: 'ap2';
+    $appId = trim((string)($dbConfig['pusherAppId'] ?? ''));
+    $key = trim((string)($dbConfig['pusherKey'] ?? ''));
+    $secret = trim((string)($dbConfig['pusherSecret'] ?? ''));
+    $cluster = trim((string)($dbConfig['pusherCluster'] ?? '')) ?: 'ap2';
+    $serverConfigured = ($appId !== '' && $key !== '' && $secret !== '');
     http_response_code(200);
     echo json_encode([
-        'serverConfigured' => false,
-        'publicKeyConfigured' => (bool)$key,
-        'clusterConfigured' => (bool)$cluster,
+        'serverConfigured' => $serverConfigured,
+        'publicKeyConfigured' => ($key !== ''),
+        'clusterConfigured' => ($cluster !== ''),
         'cluster' => $cluster ?: null,
         'channel' => 'my-channel',
         'locationEvent' => 'location.updated',

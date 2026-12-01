@@ -370,7 +370,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setLoading(true);
     try {
       if (currentUser?.id) {
-        liveLocationService.sendOffline(currentUser.id, currentUser.email, currentUser.employeeId).catch(() => {});
+        await liveLocationService.stopDeviceSharing(currentUser, 'logout').catch(() => {});
       }
       liveLocationService.setTrackingEnabled(false);
       storageService.clearInMemoryData();

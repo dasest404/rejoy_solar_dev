@@ -15,8 +15,11 @@ export type PusherConnectionState =
   | RealtimeTransportState;
 
 // Centralized timing constants for presence & heartbeat
+export const STALE_SIGNAL_MS = 45 * 1000; // 45 seconds without GPS/heartbeat before marking signal stale
 export const PRESENCE_TIMEOUT_MS = 120 * 1000; // 120 seconds timeout with clock skew tolerance
 export const HEARTBEAT_INTERVAL_MS = 20 * 1000; // 20 seconds heartbeat interval
+
+export type SignalState = 'live' | 'stale' | 'offline';
 
 export interface LocationCoordinates {
   latitude: number;
@@ -25,9 +28,15 @@ export interface LocationCoordinates {
 
 export interface LocationUpdatePayload {
   userId: string;
+  employeeId?: string;
   employeeCode?: string;
   name?: string;
+  email?: string;
   role?: string;
+  isFieldWorker?: boolean;
+  isSharingLocation?: boolean;
+  signalState?: SignalState;
+  status?: WorkforceLiveStatus;
   latitude: number;
   longitude: number;
   accuracy?: number; // in meters
@@ -40,23 +49,29 @@ export interface LocationUpdatePayload {
 
 export interface PresenceUpdatePayload {
   userId: string;
+  employeeId?: string;
   alternateUserId?: string;
   employeeCode?: string;
   name?: string;
   email?: string;
   role?: string;
+  isFieldWorker?: boolean;
   isOnline: boolean;
   lastSeenAt: string;
   isSharingLocation?: boolean;
+  signalState?: SignalState;
   latitude?: number;
   longitude?: number;
   accuracy?: number;
   speed?: number;
+  batteryLevel?: number;
+  activity?: string;
   status?: WorkforceLiveStatus;
 }
 
 export interface LiveEmployeeLocation {
   userId: string;
+  employeeId?: string;
   employeeCode?: string;
   name: string;
   email?: string;
@@ -69,6 +84,8 @@ export interface LiveEmployeeLocation {
   // Real Presence & Location Sharing State
   isOnline: boolean;
   isSharingLocation: boolean;
+  signalState?: SignalState;
+  secondsSinceSeen?: number;
   lastSeenAt?: string;
 
   // Real GPS Coordinates (undefined when no real location broadcasted)

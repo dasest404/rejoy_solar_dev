@@ -860,6 +860,82 @@ class MySqlDatabaseManager {
         console.warn('[MySQL Migration] Notice ensuring vendor sales invoice tables:', err.message);
       }
 
+      // Ensure live workforce tracking tables, columns, and indexes exist
+      try {
+        await this.pool.query(`
+          CREATE TABLE IF NOT EXISTS \`solar_workforce_locations\` (
+            \`user_id\` VARCHAR(64) PRIMARY KEY,
+            \`employee_id\` VARCHAR(64) DEFAULT '',
+            \`employee_code\` VARCHAR(64) DEFAULT '',
+            \`name\` VARCHAR(255) DEFAULT '',
+            \`email\` VARCHAR(191) DEFAULT '',
+            \`role\` VARCHAR(64) DEFAULT '',
+            \`is_field_worker\` TINYINT(1) DEFAULT 1,
+            \`latitude\` DECIMAL(10,7) DEFAULT NULL,
+            \`longitude\` DECIMAL(10,7) DEFAULT NULL,
+            \`accuracy\` DECIMAL(8,2) DEFAULT NULL,
+            \`heading\` DECIMAL(8,2) DEFAULT NULL,
+            \`speed\` DECIMAL(8,2) DEFAULT NULL,
+            \`battery_level\` INT DEFAULT NULL,
+            \`activity\` VARCHAR(128) DEFAULT '',
+            \`is_online\` TINYINT(1) DEFAULT 0,
+            \`is_sharing_location\` TINYINT(1) DEFAULT 0,
+            \`status\` VARCHAR(32) DEFAULT 'offline',
+            \`last_seen_at\` DATETIME DEFAULT NULL,
+            \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            INDEX \`idx_wf_employee_id\` (\`employee_id\`),
+            INDEX \`idx_wf_email\` (\`email\`),
+            INDEX \`idx_wf_code\` (\`employee_code\`),
+            INDEX \`idx_wf_last_seen\` (\`last_seen_at\`),
+            INDEX \`idx_wf_sharing\` (\`is_sharing_location\`)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        `);
+        const [wfCols]: any = await this.pool.query("SHOW COLUMNS FROM `solar_workforce_locations`");
+        const existingWfCols = new Set<string>((wfCols as any[]).map(c => String(c.Field).toLowerCase()));
+        if (!existingWfCols.has('employee_id')) {
+          await this.pool.query("ALTER TABLE `solar_workforce_locations` ADD COLUMN `employee_id` VARCHAR(64) DEFAULT '' AFTER `user_id`").catch(() => {});
+        }
+        if (!existingWfCols.has('is_field_worker')) {
+          await this.pool.query("ALTER TABLE `solar_workforce_locations` ADD COLUMN `is_field_worker` TINYINT(1) DEFAULT 1 AFTER `role`").catch(() => {});
+        }
+        const [wfIdx]: any = await this.pool.query("SHOW INDEX FROM `solar_workforce_locations`");
+        const existingWfIdx = new Set<string>((wfIdx as any[]).map(i => String(i.Key_name).toLowerCase()));
+        const idxDefs: Array<[string, string]> = [
+          ['idx_wf_employee_id', '`employee_id`'],
+          ['idx_wf_email', '`email`'],
+          ['idx_wf_code', '`employee_code`'],
+          ['idx_wf_last_seen', '`last_seen_at`'],
+          ['idx_wf_sharing', '`is_sharing_location`']
+        ];
+        for (const [idxName, idxExpr] of idxDefs) {
+          if (!existingWfIdx.has(idxName)) {
+            await this.pool.query(`ALTER TABLE \`solar_workforce_locations\` ADD INDEX \`${idxName}\` (${idxExpr})`).catch(() => {});
+          }
+        }
+        await this.pool.query(`
+          CREATE TABLE IF NOT EXISTS \`solar_workforce_location_history\` (
+            \`id\` BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+            \`employee_id\` VARCHAR(64) NOT NULL,
+            \`user_id\` VARCHAR(64) NOT NULL,
+            \`employee_code\` VARCHAR(64) DEFAULT '',
+            \`latitude\` DECIMAL(10,7) NOT NULL,
+            \`longitude\` DECIMAL(10,7) NOT NULL,
+            \`accuracy\` DECIMAL(8,2) DEFAULT NULL,
+            \`heading\` DECIMAL(8,2) DEFAULT NULL,
+            \`speed\` DECIMAL(8,2) DEFAULT NULL,
+            \`battery_level\` INT DEFAULT NULL,
+            \`activity\` VARCHAR(128) DEFAULT '',
+            \`is_sharing_location\` TINYINT(1) DEFAULT 1,
+            \`recorded_at\` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            INDEX \`idx_wfh_emp_recorded\` (\`employee_id\`, \`recorded_at\`),
+            INDEX \`idx_wfh_user_recorded\` (\`user_id\`, \`recorded_at\`),
+            INDEX \`idx_wfh_recorded\` (\`recorded_at\`)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        `);
+      } catch (err: any) {
+        console.warn('[MySQL Migration] Notice ensuring workforce location tables:', err.message);
+      }
+
       await this.ensureHashedPasswords();
       await authService.initAuthSchema(this.pool);
       await accountingService.ensureAccountingSchema(this.pool);
@@ -11101,6 +11177,7 @@ class MySqlDatabaseManager {
 
     const register = (rec: {
       id: string;
+      authUid?: string;
       employeeCode: string;
       name: string;
       email: string;
@@ -11111,15 +11188,18 @@ class MySqlDatabaseManager {
       active: boolean;
     }, authoritative: boolean = false) => {
       const idKey = rec.id.trim().toLowerCase();
+      const authUidKey = String(rec.authUid || '').trim().toLowerCase();
       const emailKey = rec.email.trim().toLowerCase();
       const codeKey = rec.employeeCode.trim().toLowerCase();
       if (idKey) allKnownIds.add(idKey);
+      if (authUidKey) allKnownIds.add(authUidKey);
       if (emailKey) allKnownEmails.add(emailKey);
 
       const eligible = rec.active && this.isEligibleFieldWorkerRole(rec.role, rec.isFieldWorker, rec.department);
       if (!eligible) {
         if (authoritative) {
           if (idKey) disqualifiedKeys.add(idKey);
+          if (authUidKey) disqualifiedKeys.add(authUidKey);
           if (emailKey) disqualifiedKeys.add(emailKey);
           if (codeKey) disqualifiedKeys.add(codeKey);
         }
@@ -11128,6 +11208,7 @@ class MySqlDatabaseManager {
 
       if (
         (idKey && disqualifiedKeys.has(idKey)) ||
+        (authUidKey && disqualifiedKeys.has(authUidKey)) ||
         (emailKey && disqualifiedKeys.has(emailKey)) ||
         (codeKey && disqualifiedKeys.has(codeKey))
       ) {
@@ -11135,6 +11216,7 @@ class MySqlDatabaseManager {
       }
 
       if (idKey && !byId.has(idKey)) byId.set(idKey, rec);
+      if (authUidKey && !byId.has(authUidKey)) byId.set(authUidKey, rec);
       if (emailKey && !byEmail.has(emailKey)) byEmail.set(emailKey, rec);
       if (codeKey && !byCode.has(codeKey)) byCode.set(codeKey, rec);
     };
@@ -11147,14 +11229,17 @@ class MySqlDatabaseManager {
             const status = String(e.status || 'ACTIVE').toUpperCase();
             const acctStatus = String(e.account_status || 'ACTIVE').toUpperCase();
             const role = String(e.system_role || e.assigned_role || e.designation || 'Staff');
+            const loginEnabled = e.login_enabled === undefined || e.login_enabled === null ? true : Number(e.login_enabled) !== 0;
             const active =
               status !== 'DISABLED' &&
               status !== 'INACTIVE' &&
               status !== 'TERMINATED' &&
               acctStatus !== 'DISABLED' &&
+              loginEnabled &&
               role.toLowerCase() !== 'customer';
             register({
               id: String(e.id || ''),
+              authUid: String(e.auth_uid || ''),
               employeeCode: String(e.employee_code || e.id || ''),
               name: String(e.name || 'Employee'),
               email: String(e.email || '').trim().toLowerCase(),
@@ -11166,8 +11251,11 @@ class MySqlDatabaseManager {
             }, true);
           }
         }
-      } catch {
-        // Table may not exist in older schemas
+      } catch (err: any) {
+        if (err?.code === 'ER_NO_SUCH_TABLE' || err?.errno === 1146) {
+          continue;
+        }
+        throw new DbConnectionError(err?.message || 'MySQL error reading field employees');
       }
     }
 
@@ -11180,9 +11268,12 @@ class MySqlDatabaseManager {
           const active =
             status !== 'DISABLED' &&
             status !== 'INACTIVE' &&
+            status !== 'TERMINATED' &&
+            status !== 'SUSPENDED' &&
             role.toLowerCase() !== 'customer';
           register({
             id: String(u.id || ''),
+            authUid: '',
             employeeCode: String(u.employee_id || u.id || ''),
             name: String(u.name || 'Staff Member'),
             email: String(u.email || '').trim().toLowerCase(),
@@ -11191,11 +11282,13 @@ class MySqlDatabaseManager {
             phone: String(u.phone || ''),
             isFieldWorker: Boolean(u.is_field_worker),
             active
-          });
+          }, false);
         }
       }
-    } catch {
-      // Ignore if unavailable
+    } catch (err: any) {
+      if (err?.code !== 'ER_NO_SUCH_TABLE' && err?.errno !== 1146) {
+        throw new DbConnectionError(err?.message || 'MySQL error reading solar_users');
+      }
     }
 
     return { byId, byEmail, byCode, allKnownIds, allKnownEmails };
@@ -11203,6 +11296,7 @@ class MySqlDatabaseManager {
 
   public async resolveVerifiedFieldStaff(userId?: string, email?: string, employeeCode?: string): Promise<{
     id: string;
+    authUid?: string;
     employeeCode: string;
     name: string;
     email: string;
@@ -11224,6 +11318,32 @@ class MySqlDatabaseManager {
     );
   }
 
+  private async cleanupDuplicateWorkforceRows(verified: {
+    id: string;
+    authUid?: string;
+    email?: string;
+    employeeCode?: string;
+  }): Promise<void> {
+    if (!this.pool) return;
+    const conds: string[] = ['`employee_id` = ?'];
+    const params: any[] = [verified.id, verified.id];
+    if (verified.authUid) {
+      conds.push('`user_id` = ?');
+      params.push(verified.authUid);
+    }
+    if (verified.email) {
+      conds.push('LOWER(`email`) = ?');
+      params.push(verified.email.trim().toLowerCase());
+    }
+    if (verified.employeeCode) {
+      conds.push("(`employee_code` != '' AND `employee_code` = ?)");
+      params.push(verified.employeeCode);
+    }
+    await this.pool
+      .query(`DELETE FROM \`solar_workforce_locations\` WHERE \`user_id\` != ? AND (${conds.join(' OR ')})`, params)
+      .catch(() => {});
+  }
+
   public async getWorkforceLocations(): Promise<any[]> {
     this.assertDbConnected();
 
@@ -11232,6 +11352,7 @@ class MySqlDatabaseManager {
     const query = `
       SELECT
         w.user_id AS userId,
+        w.employee_id AS employeeId,
         w.employee_code AS employeeCode,
         w.name AS name,
         w.email AS email,
@@ -11247,12 +11368,13 @@ class MySqlDatabaseManager {
           WHEN w.last_seen_at IS NOT NULL AND w.last_seen_at >= DATE_SUB(NOW(), INTERVAL 120 SECOND) AND w.is_online = 1 THEN 1
           ELSE 0
         END AS isOnline,
+        TIMESTAMPDIFF(SECOND, w.last_seen_at, NOW()) AS secondsSinceSeen,
         w.is_sharing_location AS isSharingLocation,
         w.status AS status,
         DATE_FORMAT(w.last_seen_at, '%Y-%m-%dT%H:%i:%s.000Z') AS lastSeenAt,
         DATE_FORMAT(w.updated_at, '%Y-%m-%dT%H:%i:%s.000Z') AS updatedAt
       FROM \`solar_workforce_locations\` w
-      ORDER BY isOnline DESC, w.last_seen_at DESC
+      ORDER BY w.is_sharing_location DESC, isOnline DESC, w.last_seen_at DESC
     `;
 
     const [rows]: any = await this.pool!.query(query);
@@ -11262,19 +11384,21 @@ class MySqlDatabaseManager {
 
     for (const r of (Array.isArray(rows) ? rows : [])) {
       const rawId = String(r.userId || '').trim().toLowerCase();
+      const rawEmpId = String(r.employeeId || '').trim().toLowerCase();
       const rawEmail = String(r.email || '').trim().toLowerCase();
       const rawCode = String(r.employeeCode || '').trim().toLowerCase();
 
       const staff =
+        (rawEmpId && byId.get(rawEmpId)) ||
         (rawId && byId.get(rawId)) ||
         (rawEmail && byEmail.get(rawEmail)) ||
         (rawCode && byCode.get(rawCode)) ||
         null;
 
       if (!staff) {
-        // Check if this user doesn't exist in solar_users or solar_employees at all (or is non-field/disabled)
         const existsAnywhere =
           (rawId && allKnownIds.has(rawId)) ||
+          (rawEmpId && allKnownIds.has(rawEmpId)) ||
           (rawEmail && allKnownEmails.has(rawEmail));
         if (!existsAnywhere && r.userId) {
           orphanedUserIds.push(String(r.userId));
@@ -11287,24 +11411,32 @@ class MySqlDatabaseManager {
       }
       seenCanonicalIds.add(staff.id);
 
-      const isOnline = Boolean(r.isOnline);
-      const hasCoords =
-        typeof r.latitude === 'number' &&
-        typeof r.longitude === 'number' &&
-        !isNaN(r.latitude) &&
-        !isNaN(r.longitude);
-      const speed = typeof r.speed === 'number' ? r.speed : 0;
+      const secondsSinceSeen =
+        r.secondsSinceSeen !== null && r.secondsSinceSeen !== undefined ? Number(r.secondsSinceSeen) : 999999;
+      const isOnline = Boolean(r.isOnline) && secondsSinceSeen >= -30 && secondsSinceSeen <= 120;
+      const isSharingLocation = isOnline && Boolean(r.isSharingLocation);
+      const numLat = r.latitude !== null && r.latitude !== undefined ? Number(r.latitude) : NaN;
+      const numLng = r.longitude !== null && r.longitude !== undefined ? Number(r.longitude) : NaN;
+      const hasCoords = Number.isFinite(numLat) && Number.isFinite(numLng);
+      const speed = r.speed !== null && r.speed !== undefined && Number.isFinite(Number(r.speed)) ? Number(r.speed) : 0;
+
       let effectiveStatus: string = 'offline';
+      let signalState: 'live' | 'stale' | 'offline' = 'offline';
       if (!isOnline) {
         effectiveStatus = 'offline';
-      } else if (hasCoords) {
-        effectiveStatus = speed > 3 ? 'moving' : 'idle';
+        signalState = 'offline';
       } else {
-        effectiveStatus = 'online';
+        signalState = secondsSinceSeen > 45 ? 'stale' : 'live';
+        if (hasCoords) {
+          effectiveStatus = speed > 3 ? 'moving' : 'idle';
+        } else {
+          effectiveStatus = 'online';
+        }
       }
 
       verifiedRecords.push({
         userId: staff.id,
+        employeeId: staff.id,
         employeeCode: staff.employeeCode || staff.id,
         name: staff.name,
         email: staff.email || '',
@@ -11312,17 +11444,27 @@ class MySqlDatabaseManager {
         department: staff.department || 'Operations',
         phone: staff.phone || '',
         isFieldWorker: true,
-        latitude: hasCoords ? r.latitude : undefined,
-        longitude: hasCoords ? r.longitude : undefined,
-        accuracy: typeof r.accuracy === 'number' ? r.accuracy : undefined,
-        heading: typeof r.heading === 'number' ? r.heading : undefined,
-        speed: typeof r.speed === 'number' ? r.speed : undefined,
+        latitude: hasCoords ? numLat : undefined,
+        longitude: hasCoords ? numLng : undefined,
+        accuracy: r.accuracy !== null && r.accuracy !== undefined && Number.isFinite(Number(r.accuracy)) ? Number(r.accuracy) : undefined,
+        heading: r.heading !== null && r.heading !== undefined && Number.isFinite(Number(r.heading)) ? Number(r.heading) : undefined,
+        speed: r.speed !== null && r.speed !== undefined && Number.isFinite(Number(r.speed)) ? Number(r.speed) : undefined,
         batteryLevel: r.batteryLevel !== null && r.batteryLevel !== undefined ? Number(r.batteryLevel) : undefined,
         activity:
           r.activity ||
-          (isOnline ? (hasCoords ? (speed > 3 ? 'In Transit / Moving' : 'On Site / Active') : 'Online • Standby') : 'Offline'),
+          (isOnline
+            ? hasCoords
+              ? speed > 3
+                ? 'In Transit / Moving'
+                : 'On Site / Active'
+              : isSharingLocation
+              ? 'Online • GPS Locking'
+              : 'Online • Standby'
+            : 'Offline'),
         isOnline,
-        isSharingLocation: Boolean(r.isSharingLocation),
+        isSharingLocation,
+        signalState,
+        secondsSinceSeen,
         hasLocation: hasCoords,
         status: effectiveStatus,
         lastSeenAt: r.lastSeenAt || new Date().toISOString(),
@@ -11331,7 +11473,6 @@ class MySqlDatabaseManager {
       });
     }
 
-    // Automatically prune orphaned rows from solar_workforce_locations that no longer exist in solar_users/solar_employees
     if (orphanedUserIds.length > 0) {
       for (const orphanId of orphanedUserIds) {
         await this.pool!.query('DELETE FROM `solar_workforce_locations` WHERE `user_id` = ?', [orphanId]).catch(() => {});
@@ -11339,6 +11480,27 @@ class MySqlDatabaseManager {
     }
 
     return verifiedRecords;
+  }
+
+  public async getWorkforceLocationHistory(employeeOrUserId: string, limit: number = 50): Promise<any[]> {
+    this.assertDbConnected();
+    const cleanId = String(employeeOrUserId || '').trim();
+    if (!cleanId) return [];
+    const safeLimit = Math.max(1, Math.min(200, Math.floor(Number(limit) || 50)));
+    const [rows]: any = await this.pool!.query(
+      `SELECT id, employee_id AS employeeId, user_id AS userId, employee_code AS employeeCode,
+              CAST(latitude AS DOUBLE) AS latitude, CAST(longitude AS DOUBLE) AS longitude,
+              CAST(accuracy AS DOUBLE) AS accuracy, CAST(heading AS DOUBLE) AS heading,
+              CAST(speed AS DOUBLE) AS speed, battery_level AS batteryLevel, activity,
+              is_sharing_location AS isSharingLocation,
+              DATE_FORMAT(recorded_at, '%Y-%m-%dT%H:%i:%s.000Z') AS recordedAt
+       FROM \`solar_workforce_location_history\`
+       WHERE \`employee_id\` = ? OR \`user_id\` = ? OR \`employee_code\` = ?
+       ORDER BY \`recorded_at\` DESC, \`id\` DESC
+       LIMIT ${safeLimit}`,
+      [cleanId, cleanId, cleanId]
+    );
+    return Array.isArray(rows) ? rows : [];
   }
 
   public async saveWorkforceLocation(data: {
@@ -11359,30 +11521,41 @@ class MySqlDatabaseManager {
     if (!userId) return false;
     this.assertDbConnected();
 
+    const lat = Number(data.latitude);
+    const lng = Number(data.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+      return false;
+    }
+
     const verified = await this.resolveVerifiedFieldStaff(userId, data.email, data.employeeCode);
     if (!verified) {
       return false;
     }
 
-    const lat = Number(data.latitude);
-    const lng = Number(data.longitude);
-    const speed = data.speed !== undefined ? Number(data.speed) : null;
+    await this.cleanupDuplicateWorkforceRows(verified);
+
+    const speed = data.speed !== undefined && Number.isFinite(Number(data.speed)) ? Number(data.speed) : null;
+    const accuracy = data.accuracy !== undefined && Number.isFinite(Number(data.accuracy)) ? Number(data.accuracy) : null;
+    const heading = data.heading !== undefined && Number.isFinite(Number(data.heading)) ? Number(data.heading) : null;
+    const batteryLevel = data.batteryLevel !== undefined && Number.isFinite(Number(data.batteryLevel)) ? Number(data.batteryLevel) : null;
     const isMoving = speed !== null && speed > 3;
     const status = isMoving ? 'moving' : 'idle';
     const activity = data.activity || (isMoving ? 'In Transit / Moving' : 'On Site / Active');
 
     const sql = `
       INSERT INTO \`solar_workforce_locations\` (
-        \`user_id\`, \`employee_code\`, \`name\`, \`email\`, \`role\`,
+        \`user_id\`, \`employee_id\`, \`employee_code\`, \`name\`, \`email\`, \`role\`, \`is_field_worker\`,
         \`latitude\`, \`longitude\`, \`accuracy\`, \`heading\`, \`speed\`,
         \`battery_level\`, \`activity\`, \`is_online\`, \`is_sharing_location\`,
         \`status\`, \`last_seen_at\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, NOW())
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, NOW())
       ON DUPLICATE KEY UPDATE
+        \`employee_id\` = VALUES(\`employee_id\`),
         \`employee_code\` = VALUES(\`employee_code\`),
         \`name\` = VALUES(\`name\`),
         \`email\` = VALUES(\`email\`),
         \`role\` = VALUES(\`role\`),
+        \`is_field_worker\` = 1,
         \`latitude\` = VALUES(\`latitude\`),
         \`longitude\` = VALUES(\`longitude\`),
         \`accuracy\` = VALUES(\`accuracy\`),
@@ -11398,19 +11571,43 @@ class MySqlDatabaseManager {
 
     await this.pool!.query(sql, [
       verified.id,
+      verified.id,
       verified.employeeCode || null,
       verified.name || null,
       verified.email || null,
       verified.role || null,
       lat,
       lng,
-      data.accuracy !== undefined ? Number(data.accuracy) : null,
-      data.heading !== undefined ? Number(data.heading) : null,
+      accuracy,
+      heading,
       speed,
-      data.batteryLevel !== undefined ? Number(data.batteryLevel) : null,
+      batteryLevel,
       activity,
       status
     ]);
+
+    await this.pool!
+      .query(
+        `INSERT INTO \`solar_workforce_location_history\` (
+          \`employee_id\`, \`user_id\`, \`employee_code\`,
+          \`latitude\`, \`longitude\`, \`accuracy\`, \`heading\`, \`speed\`,
+          \`battery_level\`, \`activity\`, \`is_sharing_location\`, \`recorded_at\`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NOW())`,
+        [
+          verified.id,
+          verified.id,
+          verified.employeeCode || '',
+          lat,
+          lng,
+          accuracy,
+          heading,
+          speed,
+          batteryLevel,
+          activity
+        ]
+      )
+      .catch(() => {});
+
     return true;
   }
 
@@ -11431,17 +11628,21 @@ class MySqlDatabaseManager {
       return false;
     }
 
+    await this.cleanupDuplicateWorkforceRows(verified);
+
     const isSharing = Boolean(data.isSharingLocation);
     const sql = `
       INSERT INTO \`solar_workforce_locations\` (
-        \`user_id\`, \`employee_code\`, \`name\`, \`email\`, \`role\`,
+        \`user_id\`, \`employee_id\`, \`employee_code\`, \`name\`, \`email\`, \`role\`, \`is_field_worker\`,
         \`is_online\`, \`is_sharing_location\`, \`status\`, \`last_seen_at\`
-      ) VALUES (?, ?, ?, ?, ?, 1, ?, 'online', NOW())
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, 'online', NOW())
       ON DUPLICATE KEY UPDATE
+        \`employee_id\` = VALUES(\`employee_id\`),
         \`employee_code\` = VALUES(\`employee_code\`),
         \`name\` = VALUES(\`name\`),
         \`email\` = VALUES(\`email\`),
         \`role\` = VALUES(\`role\`),
+        \`is_field_worker\` = 1,
         \`is_online\` = 1,
         \`is_sharing_location\` = VALUES(\`is_sharing_location\`),
         \`status\` = CASE
@@ -11454,6 +11655,7 @@ class MySqlDatabaseManager {
     `;
 
     await this.pool!.query(sql, [
+      verified.id,
       verified.id,
       verified.employeeCode || null,
       verified.name || null,
@@ -11470,10 +11672,27 @@ class MySqlDatabaseManager {
     if (!cleanId && !cleanEmail) return false;
     this.assertDbConnected();
 
+    const verified = await this.resolveVerifiedFieldStaff(cleanId, cleanEmail).catch(() => null);
+    const canonId = verified ? verified.id : cleanId;
+    const conds: string[] = [];
+    const params: any[] = [];
+    if (canonId) {
+      conds.push('`user_id` = ?', '`employee_id` = ?');
+      params.push(canonId, canonId);
+    }
+    if (cleanId && cleanId !== canonId) {
+      conds.push('`user_id` = ?');
+      params.push(cleanId);
+    }
+    if (cleanEmail) {
+      conds.push('LOWER(`email`) = ?');
+      params.push(cleanEmail);
+    }
+    if (conds.length === 0) return false;
+
     await this.pool!.query(
-      'UPDATE `solar_workforce_locations` SET `is_online` = 0, `is_sharing_location` = 0, `status` = \'offline\' WHERE `user_id` = ?' +
-        (cleanEmail ? ' OR LOWER(`email`) = ?' : ''),
-      cleanEmail ? [cleanId, cleanEmail] : [cleanId]
+      `UPDATE \`solar_workforce_locations\` SET \`is_online\` = 0, \`is_sharing_location\` = 0, \`status\` = 'offline', \`last_seen_at\` = NOW() WHERE ${conds.join(' OR ')}`,
+      params
     );
     return true;
   }

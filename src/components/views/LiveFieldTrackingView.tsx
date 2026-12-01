@@ -143,14 +143,18 @@ export const LiveFieldTrackingView: React.FC = () => {
     setTimeout(() => setIsRefreshing(false), 500);
   };
 
-  // Live counters: Online reflects presence heartbeat; moving/idle reflect GPS speed
+  // Live counters: Online reflects presence heartbeat; sharing/stale/offline reflect real-time telemetry state
   const stats = useMemo(() => {
     const total = locations.length;
     const online = locations.filter((l) => l.isOnline).length;
+    const sharing = locations.filter(
+      (l) => l.isOnline && l.isSharingLocation && l.signalState !== 'stale'
+    ).length;
+    const stale = locations.filter((l) => l.isOnline && l.signalState === 'stale').length;
     const moving = locations.filter((l) => l.isOnline && l.status === 'moving').length;
     const idle = locations.filter((l) => l.isOnline && l.status === 'idle').length;
     const offline = locations.filter((l) => !l.isOnline).length;
-    return { total, online, moving, idle, offline };
+    return { total, online, sharing, stale, moving, idle, offline };
   }, [locations]);
 
   // Pusher connection status badge configuration
@@ -220,29 +224,33 @@ export const LiveFieldTrackingView: React.FC = () => {
             <span>LIVE FIELD WORKFORCE TRACKING</span>
           </h1>
           <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-            Real-time Pusher GPS dispatch & telemetry for Site Survey, Installation, Electrical, Civil & Service Engineers.
+            Real-time Pusher/SSE GPS dispatch & telemetry for verified field staff ({stats.total} tracked • synced {lastHeartbeat}).
           </p>
         </div>
 
         {/* Live Counters Banner & Controls */}
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs">
-            <span className="w-2 h-2 rounded-full bg-emerald-500" />
-            <span className="text-emerald-800 font-bold">{stats.online} Online</span>
+            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+            <span className="text-emerald-800 font-bold">{stats.sharing} Sharing</span>
           </div>
 
+          {stats.stale > 0 && (
+            <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-xs">
+              <span className="w-2 h-2 rounded-full bg-amber-500" />
+              <span className="text-amber-800 font-bold">{stats.stale} Stale</span>
+            </div>
+          )}
+
           <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs">
-            <span className="text-emerald-700 font-medium">🚗</span>
             <span className="text-emerald-900 font-bold">{stats.moving} Moving</span>
           </div>
 
           <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-200 text-xs">
-            <span className="text-amber-700 font-medium">🟡</span>
             <span className="text-amber-900 font-bold">{stats.idle} Idle</span>
           </div>
 
           <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-50 border border-slate-200 text-xs">
-            <span className="text-slate-500 font-medium">⚫</span>
             <span className="text-slate-700 font-bold">{stats.offline} Offline</span>
           </div>
 

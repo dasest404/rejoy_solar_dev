@@ -17,16 +17,16 @@ export function useWorkforcePresence(currentUser: UserProfile | null, isAuthenti
     // Authenticated internal staff (e.g., Admins) can observe live workforce locations
     liveLocationService.setTrackingEnabled(true);
 
-    // Only emit workforce presence/heartbeat telemetry if this user is an eligible field worker
     const canEmitFieldPresence = liveLocationService.isEligibleFieldWorker(
       currentUser.role,
       currentUser.department,
       Boolean(currentUser.isFieldWorker)
     );
     if (!canEmitFieldPresence) {
-      return () => {
-        liveLocationService.setTrackingEnabled(false);
-      };
+      if (liveLocationService.isLocationSharingActive()) {
+        liveLocationService.stopDeviceSharing(currentUser, 'disqualified');
+      }
+      return;
     }
 
     const userId = currentUser.id;
@@ -67,6 +67,7 @@ export function useWorkforcePresence(currentUser: UserProfile | null, isAuthenti
 
     // 3. Handle browser close/tab navigation using beforeunload & pagehide
     const handleUnload = () => {
+      liveLocationService.stopDeviceSharing(currentUserRef.current, 'unload');
       liveLocationService.sendOffline(userId, email, employeeCode);
     };
 
@@ -77,9 +78,8 @@ export function useWorkforcePresence(currentUser: UserProfile | null, isAuthenti
       clearInterval(intervalTimer);
       window.removeEventListener('beforeunload', handleUnload);
       window.removeEventListener('pagehide', handleUnload);
-      liveLocationService.setTrackingEnabled(false);
-      // NOTE: Do NOT send offline in React effect cleanup, as component re-renders or navigation
-      // must not prematurely knock the user offline. Explicit offline is handled by logout or beforeunload.
+      // Do NOT reset trackingEnabled or stop GPS sharing on minor profile updates/navigation;
+      // disable/offline is handled explicitly by logout, disqualification, or unload.
     };
-  }, [isAuthenticated, currentUser?.id, currentUser?.role, currentUser?.department, currentUser?.isFieldWorker]);
+  }, [isAuthenticated, currentUser?.id, currentUser?.role, currentUser?.isFieldWorker]);
 }

@@ -1,16 +1,45 @@
 import { storageService } from './storage';
 import { safeStorage, safeSessionStorage } from './safeStorage';
-import { pusherService } from './pusherService';
+import { pusherService, BroadcastResult } from './pusherService';
 import { apiClient } from './apiClient';
 import {
   LiveEmployeeLocation,
-  ELIGIBLE_FIELD_ROLES,
   LocationUpdatePayload,
   PresenceUpdatePayload,
-  PRESENCE_TIMEOUT_MS
+  PRESENCE_TIMEOUT_MS,
+  STALE_SIGNAL_MS,
+  SignalState
 } from '../types/tracking';
 
 const REAL_LOCATIONS_STORAGE_KEY = 'solarpulse_real_employee_locations_v1';
+const PERIODIC_GPS_PUSH_MS = 10 * 1000;
+
+export interface SharerUserMeta {
+  id: string;
+  employeeId?: string;
+  name?: string;
+  email?: string;
+  role?: string;
+  isFieldWorker?: boolean;
+}
+
+export interface SharerState {
+  isSharing: boolean;
+  userId: string | null;
+  permissionState: 'prompt' | 'granted' | 'denied' | 'unsupported';
+  errorMessage: string | null;
+  sessionExpired: boolean;
+  lastCoords: {
+    lat: number;
+    lng: number;
+    accuracy: number;
+    speed: number;
+    time: string;
+    synced: boolean;
+  } | null;
+  batteryLevel?: number;
+  lastSyncedAt: string | null;
+}
 
 // Haversine formula to calculate accurate distance between coordinates (in km)
 export function calculateDistanceKm(
@@ -19,7 +48,7 @@ export function calculateDistanceKm(
   lat2: number,
   lon2: number
 ): number {
-  const R = 6371; // Earth's radius in km
+  const R = 6371;
   const dLat = ((lat2 - lat1) * Math.PI) / 180;
   const dLon = ((lon2 - lon1) * Math.PI) / 180;
   const a =
@@ -33,13 +62,12 @@ export function calculateDistanceKm(
   return Math.round(distance * 10) / 10;
 }
 
-// Convert relative timestamp to human readable format ("Just now", "8 sec ago", etc.)
 export function formatRelativeTime(isoDate?: string): string {
   if (!isoDate) return 'No updates';
   try {
     const diffMs = Date.now() - new Date(isoDate).getTime();
     if (isNaN(diffMs)) return 'Recently';
-    const diffSec = Math.floor(diffMs / 1000);
+    const diffSec = Math.max(0, Math.floor(diffMs / 1000));
     if (diffSec < 5) return 'Just now';
     if (diffSec < 60) return `${diffSec} sec ago`;
     const diffMin = Math.floor(diffSec / 60);
@@ -55,18 +83,37 @@ export function formatRelativeTime(isoDate?: string): string {
 
 class LiveLocationService {
   private employeeLocations: Map<string, LiveEmployeeLocation> = new Map();
-  // Alias map to resolve by email, employeeCode, or authUid to the primary verified employee id
   private alternateIdMap: Map<string, string> = new Map();
   private serverVerifiedIds: Set<string> = new Set();
   private listeners: Set<(locations: LiveEmployeeLocation[]) => void> = new Set();
   private errorListeners: Set<(error: string | null) => void> = new Set();
+  private sharerListeners: Set<(state: SharerState) => void> = new Set();
   private lastFetchError: string | null = null;
   private unsubscribeLocationPusher: (() => void) | null = null;
   private unsubscribePresencePusher: (() => void) | null = null;
-  private staleCheckTimer: any = null;
-  private pollTimer: any = null;
-  private trackingEnabled: boolean = false;
-  private isLocationSharing: boolean = false;
+  private unsubscribeSnapshotPusher: (() => void) | null = null;
+  private staleCheckTimer: ReturnType<typeof setInterval> | null = null;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
+  private trackingEnabled = false;
+  private isLocationSharing = false;
+  private lastImmediateFetchAt = 0;
+
+  // Persistent device GPS sharing state (survives route/view navigation inside the ERP)
+  private sharerWatchId: number | null = null;
+  private sharerIntervalTimer: ReturnType<typeof setInterval> | null = null;
+  private sharerUser: SharerUserMeta | null = null;
+  private lastRawPosition: GeolocationPosition | null = null;
+  private lastSentGpsAt = 0;
+  private sharerState: SharerState = {
+    isSharing: false,
+    userId: null,
+    permissionState: 'prompt',
+    errorMessage: null,
+    sessionExpired: false,
+    lastCoords: null,
+    batteryLevel: undefined,
+    lastSyncedAt: null
+  };
 
   private handleStorageUpdated = () => {
     if (this.trackingEnabled) {
@@ -97,26 +144,330 @@ class LiveLocationService {
   };
 
   constructor() {
-    // Purge any legacy persisted location caches from browser storage
     try {
       safeStorage.removeItem(REAL_LOCATIONS_STORAGE_KEY);
       safeSessionStorage.removeItem(REAL_LOCATIONS_STORAGE_KEY);
     } catch {}
 
-    // 1. Listen to real-time location stream from Pusher
     this.unsubscribeLocationPusher = pusherService.onLocationUpdate((payload) => {
       this.handleIncomingLocation(payload);
     });
 
-    // 2. Listen to real-time presence stream from Pusher
     this.unsubscribePresencePusher = pusherService.onPresenceUpdate((payload) => {
       this.handleIncomingPresence(payload);
     });
 
-    // 3. Re-sync field worker roster whenever employees/users/projects change in storageService
+    this.unsubscribeSnapshotPusher = pusherService.onSnapshot((records) => {
+      this.reconcileServerSnapshot(records);
+    });
+
     if (typeof window !== 'undefined') {
       window.addEventListener('solarpulse_storage_updated', this.handleStorageUpdated);
       window.addEventListener('solarpulse_employees_updated', this.handleEmployeesUpdated);
+      this.probeEnvironmentCapabilities();
+    }
+  }
+
+  private probeEnvironmentCapabilities(): void {
+    if (typeof navigator === 'undefined') return;
+    if (!navigator.geolocation) {
+      this.updateSharerState({ permissionState: 'unsupported' });
+    } else if (navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: 'geolocation' as PermissionName })
+        .then((status) => {
+          this.updateSharerState({ permissionState: status.state as 'prompt' | 'granted' | 'denied' });
+          status.onchange = () => {
+            this.updateSharerState({ permissionState: status.state as 'prompt' | 'granted' | 'denied' });
+          };
+        })
+        .catch(() => {});
+    }
+
+    if ('getBattery' in navigator) {
+      (navigator as any)
+        .getBattery?.()
+        .then((bat: any) => {
+          if (bat) {
+            this.updateSharerState({ batteryLevel: Math.round(bat.level * 100) });
+            bat.addEventListener('levelchange', () => {
+              this.updateSharerState({ batteryLevel: Math.round(bat.level * 100) });
+            });
+          }
+        })
+        .catch(() => {});
+    }
+  }
+
+  private updateSharerState(partial: Partial<SharerState>): void {
+    this.sharerState = { ...this.sharerState, ...partial };
+    this.sharerListeners.forEach((cb) => {
+      try {
+        cb(this.sharerState);
+      } catch (e) {
+        console.error('[Workforce] Error in sharer subscriber:', e);
+      }
+    });
+  }
+
+  public getSharerState(): SharerState {
+    return this.sharerState;
+  }
+
+  public subscribeSharerState(callback: (state: SharerState) => void): () => void {
+    this.sharerListeners.add(callback);
+    callback(this.sharerState);
+    return () => {
+      this.sharerListeners.delete(callback);
+    };
+  }
+
+  private async transmitPositionToBackend(position: GeolocationPosition, user: SharerUserMeta): Promise<void> {
+    const { latitude, longitude, accuracy, speed, heading } = position.coords;
+    if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return;
+
+    const speedKmh = speed !== null && !isNaN(speed) ? Math.round(speed * 3.6) : 0;
+    const roundedAcc = accuracy !== null && !isNaN(accuracy) ? Math.round(accuracy) : 0;
+
+    this.lastRawPosition = position;
+    this.lastSentGpsAt = Date.now();
+    this.updateSharerState({
+      permissionState: 'granted',
+      lastCoords: {
+        lat: parseFloat(latitude.toFixed(6)),
+        lng: parseFloat(longitude.toFixed(6)),
+        accuracy: roundedAcc,
+        speed: speedKmh,
+        time: new Date().toLocaleTimeString(),
+        synced: this.sharerState.lastCoords?.synced ?? false
+      }
+    });
+
+    const result = await this.updateEmployeeLocationDetailed(user.id, {
+      latitude,
+      longitude,
+      accuracy: accuracy ?? undefined,
+      speed: speed !== null && !isNaN(speed) ? speedKmh : undefined,
+      heading: heading !== null && !isNaN(heading) ? heading : undefined,
+      batteryLevel: this.sharerState.batteryLevel,
+      employeeCode: user.employeeId,
+      name: user.name,
+      email: user.email,
+      role: user.role
+    });
+
+    if (result.ok) {
+      this.updateSharerState({
+        errorMessage: null,
+        sessionExpired: false,
+        lastSyncedAt: new Date().toISOString(),
+        lastCoords: {
+          lat: parseFloat(latitude.toFixed(6)),
+          lng: parseFloat(longitude.toFixed(6)),
+          accuracy: roundedAcc,
+          speed: speedKmh,
+          time: new Date().toLocaleTimeString(),
+          synced: true
+        }
+      });
+      return;
+    }
+
+    if (result.status === 401) {
+      await this.stopDeviceSharing(user, 'session_expired');
+      this.updateSharerState({
+        sessionExpired: true,
+        errorMessage: 'Session expired — please log in again to resume live location sharing.'
+      });
+      return;
+    }
+
+    if (result.status === 403) {
+      await this.stopDeviceSharing(user, 'disqualified');
+      this.updateSharerState({
+        errorMessage: result.error || 'Field Worker location sharing permission is not enabled for this account.'
+      });
+      return;
+    }
+
+    // Transient network or 5xx error: keep watching & retry on next tick
+    this.updateSharerState({
+      errorMessage: `Unable to sync GPS to server (${result.error || 'Network error'}) — retrying automatically...`,
+      lastCoords: {
+        lat: parseFloat(latitude.toFixed(6)),
+        lng: parseFloat(longitude.toFixed(6)),
+        accuracy: roundedAcc,
+        speed: speedKmh,
+        time: new Date().toLocaleTimeString(),
+        synced: false
+      }
+    });
+  }
+
+  /**
+   * Starts persistent geolocation watching + 10s periodic server updates.
+   * Survives ERP view/route changes until explicitly paused, disqualified, or logged out.
+   */
+  public startDeviceSharing(user: SharerUserMeta): void {
+    if (!user?.id) return;
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      this.updateSharerState({
+        permissionState: 'unsupported',
+        isSharing: false,
+        errorMessage: 'Geolocation is not supported in this browser/device.'
+      });
+      return;
+    }
+
+    // Prevent duplicate watchers if already sharing for the same user
+    if (this.sharerWatchId !== null && this.sharerUser?.id === user.id && this.sharerState.isSharing) {
+      return;
+    }
+
+    this.clearDeviceTimers();
+    this.sharerUser = { ...user };
+    this.isLocationSharing = true;
+    this.updateSharerState({
+      isSharing: true,
+      userId: user.id,
+      errorMessage: null,
+      sessionExpired: false
+    });
+
+    // Immediately inform backend that sharing started
+    pusherService
+      .sendHeartbeatDetailed({
+        userId: user.id,
+        employeeCode: user.employeeId,
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        isSharingLocation: true
+      })
+      .then((res) => {
+        if (!res.ok && res.status === 401) {
+          this.stopDeviceSharing(user, 'session_expired');
+          this.updateSharerState({
+            sessionExpired: true,
+            errorMessage: 'Session expired — please log in again to share your location.'
+          });
+        }
+      });
+
+    const onSuccess = (position: GeolocationPosition) => {
+      if (!this.sharerState.isSharing || !this.sharerUser) return;
+      this.transmitPositionToBackend(position, this.sharerUser);
+    };
+
+    const onError = (error: GeolocationPositionError) => {
+      if (!this.sharerUser) return;
+      if (error.code === error.PERMISSION_DENIED) {
+        this.clearDeviceTimers();
+        this.isLocationSharing = false;
+        this.updateSharerState({
+          permissionState: 'denied',
+          isSharing: false,
+          errorMessage: 'Location permission denied. Please allow GPS access in your browser site settings.'
+        });
+        this.sendHeartbeat({
+          userId: this.sharerUser.id,
+          employeeCode: this.sharerUser.employeeId,
+          name: this.sharerUser.name,
+          email: this.sharerUser.email,
+          role: this.sharerUser.role,
+          isSharingLocation: false
+        });
+      } else if (error.code === error.POSITION_UNAVAILABLE) {
+        this.updateSharerState({
+          errorMessage: 'Acquiring GPS fix... (Device is searching for satellite or Wi-Fi signal)'
+        });
+      } else if (error.code === error.TIMEOUT) {
+        this.updateSharerState({
+          errorMessage: 'GPS signal timed out; retrying satellite lock automatically...'
+        });
+      }
+    };
+
+    // Request an immediate fix as well as continuous updates
+    navigator.geolocation.getCurrentPosition(onSuccess, onError, {
+      enableHighAccuracy: true,
+      timeout: 12000,
+      maximumAge: 5000
+    });
+
+    this.sharerWatchId = navigator.geolocation.watchPosition(onSuccess, onError, {
+      enableHighAccuracy: true,
+      timeout: 15000,
+      maximumAge: 5000
+    });
+
+    // Ensure regular periodic transmissions every 10s even while stationary
+    this.sharerIntervalTimer = setInterval(() => {
+      if (!this.sharerState.isSharing || !this.sharerUser) return;
+      const elapsedSinceSend = Date.now() - this.lastSentGpsAt;
+      if (elapsedSinceSend < PERIODIC_GPS_PUSH_MS - 1500) return;
+
+      if (typeof navigator !== 'undefined' && navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            if (this.sharerState.isSharing && this.sharerUser) {
+              this.transmitPositionToBackend(pos, this.sharerUser);
+            }
+          },
+          () => {
+            // If fresh GPS read temporarily fails while stationary, push last valid GPS fix if < 45s old
+            if (
+              this.lastRawPosition &&
+              this.sharerState.isSharing &&
+              this.sharerUser &&
+              Date.now() - this.lastRawPosition.timestamp < STALE_SIGNAL_MS
+            ) {
+              this.transmitPositionToBackend(this.lastRawPosition, this.sharerUser);
+            }
+          },
+          { enableHighAccuracy: true, timeout: 8000, maximumAge: 8000 }
+        );
+      }
+    }, PERIODIC_GPS_PUSH_MS);
+  }
+
+  private clearDeviceTimers(): void {
+    if (this.sharerWatchId !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
+      navigator.geolocation.clearWatch(this.sharerWatchId);
+      this.sharerWatchId = null;
+    }
+    if (this.sharerIntervalTimer) {
+      clearInterval(this.sharerIntervalTimer);
+      this.sharerIntervalTimer = null;
+    }
+  }
+
+  public async stopDeviceSharing(
+    user?: SharerUserMeta | null,
+    reason: 'manual' | 'logout' | 'disqualified' | 'unload' | 'session_expired' = 'manual'
+  ): Promise<void> {
+    const activeUser = user || this.sharerUser;
+    this.clearDeviceTimers();
+    this.isLocationSharing = false;
+    this.lastRawPosition = null;
+    this.updateSharerState({
+      isSharing: false,
+      errorMessage: reason === 'manual' ? null : this.sharerState.errorMessage
+    });
+
+    if (!activeUser?.id || reason === 'session_expired') return;
+
+    if (reason === 'logout' || reason === 'unload') {
+      await this.sendOffline(activeUser.id, activeUser.email, activeUser.employeeId).catch(() => {});
+    } else {
+      await this.sendHeartbeat({
+        userId: activeUser.id,
+        employeeCode: activeUser.employeeId,
+        name: activeUser.name,
+        email: activeUser.email,
+        role: activeUser.role,
+        isSharingLocation: false
+      }).catch(() => {});
     }
   }
 
@@ -144,10 +495,6 @@ class LiveLocationService {
     };
   }
 
-  /**
-   * Enable or disable workforce location/presence polling based on authenticated staff session.
-   * Prevents unauthenticated /login or customer sessions from polling /api/workforce/locations.
-   */
   public setTrackingEnabled(enabled: boolean): void {
     if (this.trackingEnabled === enabled) {
       if (enabled && typeof window !== 'undefined') {
@@ -160,7 +507,10 @@ class LiveLocationService {
     this.trackingEnabled = enabled;
 
     if (!enabled) {
+      this.clearDeviceTimers();
       this.isLocationSharing = false;
+      this.sharerUser = null;
+      this.updateSharerState({ isSharing: false, userId: null });
       this.serverVerifiedIds.clear();
       this.setFetchError(null);
       if (this.staleCheckTimer) {
@@ -187,10 +537,8 @@ class LiveLocationService {
         }, 15000);
       }
 
-      // Perform initial load from server once authenticated
       this.fetchServerLocations();
 
-      // Recurring background polling every 8s ensures admin console and map auto-sync with MySQL
       if (!this.pollTimer) {
         this.pollTimer = setInterval(() => {
           this.fetchServerLocations();
@@ -199,7 +547,6 @@ class LiveLocationService {
     }
   }
 
-  // Check whether an employee is marked as a field worker based strictly on persisted MySQL flag
   isEligibleFieldWorker(role: string, _department?: string, isFieldWorkerFlag?: boolean): boolean {
     const normalizedRole = (role || '').toLowerCase().trim();
     if (normalizedRole === 'customer' || normalizedRole === 'client' || normalizedRole.includes('customer')) {
@@ -210,6 +557,7 @@ class LiveLocationService {
 
   public setLocationSharingActive(active: boolean) {
     this.isLocationSharing = active;
+    this.updateSharerState({ isSharing: active });
   }
 
   public isLocationSharingActive(): boolean {
@@ -221,7 +569,6 @@ class LiveLocationService {
       const rawEmployees = [...storageService.getEmployees()];
       const rawUsers = storageService.getUsers();
 
-      // Build quick map of users to cross-check disabled status & isFieldWorker flag
       const userByIdOrEmail = new Map<string, any>();
       rawUsers.forEach((u: any) => {
         if (u.id) userByIdOrEmail.set(String(u.id).toLowerCase(), u);
@@ -270,7 +617,6 @@ class LiveLocationService {
         });
       });
 
-      // Include any active eligible field users in solar_users not already covered in solar_employees
       rawUsers.forEach((u: any) => {
         if (!u || !u.id) return;
         const idKey = String(u.id).toLowerCase();
@@ -313,9 +659,6 @@ class LiveLocationService {
     }
   }
 
-  /**
-   * Resolves any user identifier (emp-id, email, code, auth uid) to canonical verified employee ID
-   */
   public resolveCanonicalId(rawId: string, email?: string, employeeCode?: string, alternateUserId?: string): string {
     const cleanId = rawId ? rawId.trim().toLowerCase() : '';
     const cleanAlt = alternateUserId ? alternateUserId.trim().toLowerCase() : '';
@@ -324,17 +667,14 @@ class LiveLocationService {
 
     if (!cleanId && !cleanEmail && !cleanCode && !cleanAlt) return rawId || '';
 
-    // Direct match in active verified locations
     if (rawId && this.employeeLocations.has(rawId)) return rawId;
     if (alternateUserId && this.employeeLocations.has(alternateUserId)) return alternateUserId;
 
-    // Check alias maps
     if (cleanId && this.alternateIdMap.has(cleanId)) return this.alternateIdMap.get(cleanId)!;
     if (cleanAlt && this.alternateIdMap.has(cleanAlt)) return this.alternateIdMap.get(cleanAlt)!;
     if (cleanEmail && this.alternateIdMap.has(cleanEmail)) return this.alternateIdMap.get(cleanEmail)!;
     if (cleanCode && this.alternateIdMap.has(cleanCode)) return this.alternateIdMap.get(cleanCode)!;
 
-    // Search active locations in memory by email or employeeCode
     for (const [id, emp] of this.employeeLocations.entries()) {
       if (cleanEmail && emp.email && emp.email.trim().toLowerCase() === cleanEmail) {
         if (cleanId) this.alternateIdMap.set(cleanId, id);
@@ -348,16 +688,17 @@ class LiveLocationService {
       }
     }
 
-    // Search verified active field staff from MySQL bootstrap
     const verifiedFieldStaff = this.getVerifiedActiveFieldEmployees();
     for (const emp of verifiedFieldStaff) {
       const empId = emp.id;
       const matchEmail = cleanEmail && emp.email && emp.email.trim().toLowerCase() === cleanEmail;
       const matchCode = cleanCode && emp.employeeCode && emp.employeeCode.trim().toLowerCase() === cleanCode;
-      const matchAuth = (cleanId && emp.authUid && emp.authUid.trim().toLowerCase() === cleanId) ||
-                        (cleanAlt && emp.authUid && emp.authUid.trim().toLowerCase() === cleanAlt);
-      const matchId = (cleanId && emp.id && emp.id.trim().toLowerCase() === cleanId) ||
-                      (cleanAlt && emp.id && emp.id.trim().toLowerCase() === cleanAlt);
+      const matchAuth =
+        (cleanId && emp.authUid && emp.authUid.trim().toLowerCase() === cleanId) ||
+        (cleanAlt && emp.authUid && emp.authUid.trim().toLowerCase() === cleanAlt);
+      const matchId =
+        (cleanId && emp.id && emp.id.trim().toLowerCase() === cleanId) ||
+        (cleanAlt && emp.id && emp.id.trim().toLowerCase() === cleanAlt);
 
       if (matchEmail || matchCode || matchAuth || matchId) {
         if (cleanId) this.alternateIdMap.set(cleanId, empId);
@@ -387,7 +728,6 @@ class LiveLocationService {
       if (emp.authUid) this.alternateIdMap.set(String(emp.authUid).toLowerCase(), emp.id);
     });
 
-    // Collect IDs explicitly disqualified (inactive/disabled/terminated or marked non-field-worker)
     const disqualifiedIds = new Set<string>();
     try {
       storageService.getEmployees().forEach((emp: any) => {
@@ -398,7 +738,6 @@ class LiveLocationService {
       });
     } catch {}
 
-    // Prune any disqualified, deleted, or unverified non-field workers from memory
     for (const key of Array.from(this.employeeLocations.keys())) {
       const shouldRemove =
         disqualifiedIds.has(key) ||
@@ -410,7 +749,6 @@ class LiveLocationService {
       }
     }
 
-    // Initialize verified active field staff from MySQL bootstrap metadata
     allFieldEmployees.forEach((emp) => {
       const assignedProject = allProjects.find(
         (p) =>
@@ -419,11 +757,18 @@ class LiveLocationService {
       );
 
       const cached = this.employeeLocations.get(emp.id);
-      const hasRealCoordinates = Boolean(cached?.latitude && cached?.longitude && !isNaN(cached.latitude) && !isNaN(cached.longitude));
+      const hasRealCoordinates = Boolean(
+        cached &&
+          typeof cached.latitude === 'number' &&
+          typeof cached.longitude === 'number' &&
+          Number.isFinite(cached.latitude) &&
+          Number.isFinite(cached.longitude)
+      );
       const isOnline = cached?.isOnline ?? false;
 
       const record: LiveEmployeeLocation = {
         userId: emp.id,
+        employeeId: emp.id,
         employeeCode: emp.employeeCode || emp.id,
         name: emp.name,
         email: emp.email,
@@ -435,26 +780,32 @@ class LiveLocationService {
 
         isOnline,
         isSharingLocation: cached?.isSharingLocation ?? false,
+        signalState: cached?.signalState || (isOnline ? 'live' : 'offline'),
+        secondsSinceSeen: cached?.secondsSinceSeen,
         lastSeenAt: cached?.lastSeenAt,
 
-        latitude: hasRealCoordinates ? cached.latitude : undefined,
-        longitude: hasRealCoordinates ? cached.longitude : undefined,
-        hasLocation: Boolean(hasRealCoordinates),
+        latitude: hasRealCoordinates ? cached!.latitude : undefined,
+        longitude: hasRealCoordinates ? cached!.longitude : undefined,
+        hasLocation: hasRealCoordinates,
 
-        accuracy: hasRealCoordinates ? cached.accuracy : undefined,
-        heading: hasRealCoordinates ? cached.heading : undefined,
-        speed: hasRealCoordinates ? cached.speed : undefined,
+        accuracy: hasRealCoordinates ? cached!.accuracy : undefined,
+        heading: hasRealCoordinates ? cached!.heading : undefined,
+        speed: hasRealCoordinates ? cached!.speed : undefined,
         updatedAt: cached?.updatedAt || new Date().toISOString(),
 
         status: !isOnline
           ? 'offline'
           : hasRealCoordinates
-          ? ((cached?.speed || 0) > 3 ? 'moving' : 'idle')
+          ? (cached?.speed || 0) > 3
+            ? 'moving'
+            : 'idle'
           : 'online',
 
         batteryLevel: cached?.batteryLevel,
         currentActivity: !hasRealCoordinates
-          ? (isOnline ? 'Online • Location Standby' : 'Location unavailable')
+          ? isOnline
+            ? 'Online • Location Standby'
+            : 'Location unavailable'
           : cached?.currentActivity || 'Field Operations',
         lastLocationAddress: cached?.lastLocationAddress
       };
@@ -488,9 +839,166 @@ class LiveLocationService {
     this.notifyListeners();
   }
 
-  /**
-   * Admin Initial Load: Fetch latest known locations & presence from central server (MySQL joined)
-   */
+  private reconcileServerSnapshot(serverList: any[]): void {
+    if (!this.trackingEnabled || !Array.isArray(serverList)) return;
+
+    this.setFetchError(null);
+    const now = Date.now();
+    const verifiedFieldEmployees = this.getVerifiedActiveFieldEmployees();
+    const verifiedLocalIds = new Set(verifiedFieldEmployees.map((e) => e.id));
+    const nextServerVerifiedIds = new Set<string>();
+
+    this.initializeFieldWorkers();
+
+    serverList.forEach((srv: any) => {
+      if (!srv || !srv.userId || srv.verified === false) return;
+      const role = srv.role || '';
+      const dept = srv.department || '';
+      const isFieldFlag = srv.isFieldWorker !== undefined ? Boolean(srv.isFieldWorker) : true;
+      if (!this.isEligibleFieldWorker(role, dept, isFieldFlag)) {
+        return;
+      }
+
+      const targetId = this.resolveCanonicalId(
+        srv.employeeId || srv.userId,
+        srv.email,
+        srv.employeeCode,
+        srv.userId
+      );
+      nextServerVerifiedIds.add(targetId);
+
+      const existing = this.employeeLocations.get(targetId);
+      const hasCoords =
+        typeof srv.latitude === 'number' &&
+        typeof srv.longitude === 'number' &&
+        Number.isFinite(srv.latitude) &&
+        Number.isFinite(srv.longitude);
+      const lastSeenMs = srv.lastSeenAt ? new Date(srv.lastSeenAt).getTime() : 0;
+      const existingLastSeenMs = existing?.lastSeenAt ? new Date(existing.lastSeenAt).getTime() : 0;
+
+      if (existing && existing.isOnline && srv.lastSeenAt && lastSeenMs < existingLastSeenMs && !srv.isOnline) {
+        return;
+      }
+
+      const isOnline =
+        typeof srv.isOnline === 'boolean'
+          ? Boolean(srv.isOnline)
+          : lastSeenMs > 0 && Math.abs(now - lastSeenMs) <= PRESENCE_TIMEOUT_MS;
+      const effectiveLastSeen = srv.lastSeenAt || existing?.lastSeenAt || new Date().toISOString();
+      const computedElapsed = lastSeenMs > 0 ? Math.max(0, Math.round((now - lastSeenMs) / 1000)) : undefined;
+      const secondsSinceSeen =
+        typeof srv.secondsSinceSeen === 'number' ? srv.secondsSinceSeen : computedElapsed;
+      const signalState: SignalState = !isOnline
+        ? 'offline'
+        : srv.signalState === 'stale' || (lastSeenMs > 0 && now - lastSeenMs > STALE_SIGNAL_MS)
+        ? 'stale'
+        : 'live';
+
+      if (existing) {
+        existing.employeeId = srv.employeeId || targetId;
+        existing.isOnline = isOnline;
+        existing.signalState = signalState;
+        existing.secondsSinceSeen = secondsSinceSeen;
+        existing.lastSeenAt = effectiveLastSeen;
+        if (typeof srv.isSharingLocation === 'boolean') {
+          existing.isSharingLocation = isOnline && srv.isSharingLocation;
+        }
+        if (srv.name) existing.name = srv.name;
+        if (srv.role) existing.role = srv.role;
+        if (srv.employeeCode) existing.employeeCode = srv.employeeCode;
+        if (srv.email) existing.email = srv.email;
+        if (srv.department) existing.department = srv.department;
+        if (srv.phone) existing.phone = srv.phone;
+
+        if (hasCoords) {
+          existing.latitude = srv.latitude;
+          existing.longitude = srv.longitude;
+          existing.hasLocation = true;
+          existing.accuracy = srv.accuracy ?? existing.accuracy;
+          existing.heading = srv.heading ?? existing.heading;
+          existing.speed = srv.speed ?? existing.speed;
+          existing.batteryLevel = srv.batteryLevel ?? existing.batteryLevel;
+          existing.currentActivity = srv.activity || existing.currentActivity;
+          existing.updatedAt = srv.updatedAt || effectiveLastSeen;
+
+          if (existing.assignedSiteCoordinates) {
+            existing.distanceToSiteKm = calculateDistanceKm(
+              srv.latitude,
+              srv.longitude,
+              existing.assignedSiteCoordinates.latitude,
+              existing.assignedSiteCoordinates.longitude
+            );
+          }
+        }
+
+        existing.status = !isOnline
+          ? 'offline'
+          : existing.hasLocation && typeof existing.latitude === 'number'
+          ? (existing.speed || 0) > 3
+            ? 'moving'
+            : 'idle'
+          : 'online';
+
+        if (!existing.hasLocation && isOnline) {
+          existing.currentActivity = existing.isSharingLocation ? 'Online • Awaiting GPS fix' : 'Online • Standby';
+        }
+
+        this.employeeLocations.set(targetId, { ...existing });
+      } else {
+        const newRecord: LiveEmployeeLocation = {
+          userId: targetId,
+          employeeId: srv.employeeId || targetId,
+          employeeCode: srv.employeeCode || targetId,
+          name: srv.name || 'Field Engineer',
+          email: srv.email,
+          role: srv.role || 'Field Engineer',
+          phone: srv.phone || '',
+          department: srv.department || 'Operations',
+          isOnline,
+          isSharingLocation: isOnline && Boolean(srv.isSharingLocation ?? hasCoords),
+          signalState,
+          secondsSinceSeen,
+          lastSeenAt: effectiveLastSeen,
+          latitude: hasCoords ? srv.latitude : undefined,
+          longitude: hasCoords ? srv.longitude : undefined,
+          hasLocation: hasCoords,
+          accuracy: srv.accuracy,
+          heading: srv.heading,
+          speed: srv.speed,
+          batteryLevel: srv.batteryLevel,
+          currentActivity: !isOnline
+            ? 'Offline'
+            : hasCoords
+            ? srv.speed && srv.speed > 3
+              ? 'In Transit / Moving'
+              : 'On Site / Active'
+            : srv.isSharingLocation
+            ? 'Online • Awaiting GPS fix'
+            : 'Online • Standby',
+          updatedAt: srv.updatedAt || effectiveLastSeen,
+          status: !isOnline ? 'offline' : hasCoords ? ((srv.speed || 0) > 3 ? 'moving' : 'idle') : 'online'
+        };
+        this.employeeLocations.set(targetId, newRecord);
+        this.alternateIdMap.set(targetId.toLowerCase(), targetId);
+        if (srv.userId && srv.userId !== targetId) {
+          this.alternateIdMap.set(String(srv.userId).toLowerCase(), targetId);
+        }
+        if (srv.email) this.alternateIdMap.set(String(srv.email).trim().toLowerCase(), targetId);
+        if (srv.employeeCode) this.alternateIdMap.set(String(srv.employeeCode).toLowerCase(), targetId);
+      }
+    });
+
+    this.serverVerifiedIds = nextServerVerifiedIds;
+
+    for (const key of Array.from(this.employeeLocations.keys())) {
+      if (!nextServerVerifiedIds.has(key) && !verifiedLocalIds.has(key)) {
+        this.employeeLocations.delete(key);
+      }
+    }
+
+    this.notifyListeners();
+  }
+
   async fetchServerLocations(): Promise<void> {
     if (!this.trackingEnabled) return;
     try {
@@ -514,136 +1022,7 @@ class LiveLocationService {
         return;
       }
 
-      this.setFetchError(null);
-      const now = Date.now();
-      const verifiedFieldEmployees = this.getVerifiedActiveFieldEmployees();
-      const verifiedLocalIds = new Set(verifiedFieldEmployees.map((e) => e.id));
-      const nextServerVerifiedIds = new Set<string>();
-
-      // Re-index aliases against verified active staff before reconciling server response
-      this.initializeFieldWorkers();
-
-      data.locations.forEach((srv: any) => {
-        if (!srv || !srv.userId || srv.verified === false) return;
-        const role = srv.role || '';
-        const dept = srv.department || '';
-        const isFieldFlag = Boolean(srv.isFieldWorker);
-        if (!this.isEligibleFieldWorker(role, dept, isFieldFlag)) {
-          return;
-        }
-
-        const targetId = this.resolveCanonicalId(srv.userId, srv.email, srv.employeeCode);
-        nextServerVerifiedIds.add(targetId);
-
-        const existing = this.employeeLocations.get(targetId);
-        const hasCoords = typeof srv.latitude === 'number' && typeof srv.longitude === 'number';
-        const lastSeenMs = srv.lastSeenAt ? new Date(srv.lastSeenAt).getTime() : 0;
-        const existingLastSeenMs = existing?.lastSeenAt ? new Date(existing.lastSeenAt).getTime() : 0;
-
-        // Guard against older server snapshot clobbering newer local presence fix
-        if (existing && existing.isOnline && srv.lastSeenAt && lastSeenMs < existingLastSeenMs && !srv.isOnline) {
-          return;
-        }
-
-        const isOnline = Boolean(srv.isOnline) || (lastSeenMs > 0 && Math.abs(now - lastSeenMs) < PRESENCE_TIMEOUT_MS);
-        const effectiveLastSeen = srv.lastSeenAt || existing?.lastSeenAt || new Date().toISOString();
-
-        if (existing) {
-          existing.isOnline = isOnline;
-          existing.lastSeenAt = effectiveLastSeen;
-          if (typeof srv.isSharingLocation === 'boolean') {
-            existing.isSharingLocation = srv.isSharingLocation;
-          }
-          // Authoritative MySQL staff fields always win
-          if (srv.name) existing.name = srv.name;
-          if (srv.role) existing.role = srv.role;
-          if (srv.employeeCode) existing.employeeCode = srv.employeeCode;
-          if (srv.email) existing.email = srv.email;
-          if (srv.department) existing.department = srv.department;
-          if (srv.phone) existing.phone = srv.phone;
-
-          if (hasCoords) {
-            existing.latitude = srv.latitude;
-            existing.longitude = srv.longitude;
-            existing.hasLocation = true;
-            existing.accuracy = srv.accuracy;
-            existing.heading = srv.heading;
-            existing.speed = srv.speed;
-            existing.batteryLevel = srv.batteryLevel ?? existing.batteryLevel;
-            existing.currentActivity = srv.activity || existing.currentActivity;
-            existing.updatedAt = srv.updatedAt || effectiveLastSeen;
-
-            if (existing.assignedSiteCoordinates) {
-              existing.distanceToSiteKm = calculateDistanceKm(
-                srv.latitude,
-                srv.longitude,
-                existing.assignedSiteCoordinates.latitude,
-                existing.assignedSiteCoordinates.longitude
-              );
-            }
-          }
-
-          existing.status = !isOnline
-            ? 'offline'
-            : existing.hasLocation && typeof existing.latitude === 'number'
-            ? ((existing.speed || 0) > 3 ? 'moving' : 'idle')
-            : 'online';
-
-          if (!existing.hasLocation && isOnline) {
-            existing.currentActivity = existing.isSharingLocation
-              ? 'Online • Awaiting GPS fix'
-              : 'Online • Standby';
-          }
-
-          this.employeeLocations.set(targetId, { ...existing });
-        } else {
-          // Verified by backend SQL JOIN against solar_users / solar_employees
-          const newRecord: LiveEmployeeLocation = {
-            userId: targetId,
-            employeeCode: srv.employeeCode || targetId,
-            name: srv.name,
-            email: srv.email,
-            role: srv.role,
-            phone: srv.phone || '',
-            department: srv.department || 'Operations',
-            isOnline,
-            isSharingLocation: srv.isSharingLocation ?? true,
-            lastSeenAt: effectiveLastSeen,
-            latitude: hasCoords ? srv.latitude : undefined,
-            longitude: hasCoords ? srv.longitude : undefined,
-            hasLocation: hasCoords,
-            accuracy: srv.accuracy,
-            heading: srv.heading,
-            speed: srv.speed,
-            batteryLevel: srv.batteryLevel,
-            currentActivity: !isOnline
-              ? 'Offline'
-              : hasCoords
-              ? (srv.speed && srv.speed > 3 ? 'In Transit / Moving' : 'On Site / Active')
-              : (srv.isSharingLocation ? 'Online • Awaiting GPS fix' : 'Online • Standby'),
-            updatedAt: srv.updatedAt || effectiveLastSeen,
-            status: !isOnline ? 'offline' : hasCoords ? ((srv.speed || 0) > 3 ? 'moving' : 'idle') : 'online'
-          };
-          this.employeeLocations.set(targetId, newRecord);
-          this.alternateIdMap.set(targetId.toLowerCase(), targetId);
-          if (srv.userId && srv.userId !== targetId) {
-            this.alternateIdMap.set(String(srv.userId).toLowerCase(), targetId);
-          }
-          if (srv.email) this.alternateIdMap.set(String(srv.email).trim().toLowerCase(), targetId);
-          if (srv.employeeCode) this.alternateIdMap.set(String(srv.employeeCode).toLowerCase(), targetId);
-        }
-      });
-
-      this.serverVerifiedIds = nextServerVerifiedIds;
-
-      // Remove any stale/deleted entries no longer verified in MySQL
-      for (const key of Array.from(this.employeeLocations.keys())) {
-        if (!nextServerVerifiedIds.has(key) && !verifiedLocalIds.has(key)) {
-          this.employeeLocations.delete(key);
-        }
-      }
-
-      this.notifyListeners();
+      this.reconcileServerSnapshot(data.locations);
     } catch (err: any) {
       const msg = err?.message || 'Network error reaching workforce tracking endpoint';
       console.warn('[Workforce] Could not fetch server locations:', err);
@@ -651,20 +1030,44 @@ class LiveLocationService {
     }
   }
 
-  /**
-   * Process Real-Time GPS Location updates from Pusher / SSE.
-   * Rejects any event whose userId does not resolve to an existing verified active MySQL field worker.
-   */
+  private triggerThrottledServerFetch(): void {
+    const now = Date.now();
+    if (now - this.lastImmediateFetchAt < 2500) return;
+    this.lastImmediateFetchAt = now;
+    this.fetchServerLocations();
+  }
+
   private handleIncomingLocation(payload: LocationUpdatePayload) {
     if (!this.trackingEnabled) return;
-    if (!payload || !payload.userId || typeof payload.latitude !== 'number' || typeof payload.longitude !== 'number') {
+    if (
+      !payload ||
+      !payload.userId ||
+      typeof payload.latitude !== 'number' ||
+      typeof payload.longitude !== 'number' ||
+      !Number.isFinite(payload.latitude) ||
+      !Number.isFinite(payload.longitude)
+    ) {
       return;
     }
 
-    const canonicalId = this.resolveCanonicalId(payload.userId, undefined, payload.employeeCode);
-    const existing = this.employeeLocations.get(canonicalId);
+    const canonicalId = this.resolveCanonicalId(
+      payload.employeeId || payload.userId,
+      payload.email,
+      payload.employeeCode,
+      payload.userId
+    );
+    let existing = this.employeeLocations.get(canonicalId);
     if (!existing) {
-      // Never dynamically create ghost workforce entries from Pusher/SSE broadcasts
+      // Refresh local bootstrap roster first in case storageService synced in background
+      this.initializeFieldWorkers();
+      existing = this.employeeLocations.get(canonicalId);
+    }
+
+    if (!existing) {
+      // Pull authoritative record from MySQL /api/workforce/locations immediately rather than dropping
+      if (payload.isFieldWorker !== false) {
+        this.triggerThrottledServerFetch();
+      }
       return;
     }
 
@@ -674,13 +1077,16 @@ class LiveLocationService {
 
     const updated: LiveEmployeeLocation = {
       ...existing,
+      employeeId: payload.employeeId || existing.employeeId || canonicalId,
       latitude: payload.latitude,
       longitude: payload.longitude,
       hasLocation: true,
       isOnline: true,
-      isSharingLocation: true,
-      accuracy: payload.accuracy,
-      heading: payload.heading,
+      isSharingLocation: payload.isSharingLocation ?? true,
+      signalState: payload.signalState || 'live',
+      secondsSinceSeen: 0,
+      accuracy: payload.accuracy ?? existing.accuracy,
+      heading: payload.heading ?? existing.heading,
       speed: payload.speed,
       batteryLevel: payload.batteryLevel ?? existing.batteryLevel,
       currentActivity: payload.activity || (isMoving ? 'In Transit / Moving' : 'On Site / Active'),
@@ -702,23 +1108,25 @@ class LiveLocationService {
     this.notifyListeners();
   }
 
-  /**
-   * Process Real-Time Presence updates from Pusher / SSE.
-   * Rejects any event whose userId does not resolve to an existing verified active MySQL field worker.
-   */
   private handleIncomingPresence(payload: PresenceUpdatePayload) {
     if (!this.trackingEnabled) return;
     if (!payload || !payload.userId) return;
 
     const canonicalId = this.resolveCanonicalId(
-      payload.userId,
+      payload.employeeId || payload.userId,
       payload.email,
       payload.employeeCode,
-      payload.alternateUserId
+      payload.alternateUserId || payload.userId
     );
-    const existing = this.employeeLocations.get(canonicalId);
+    let existing = this.employeeLocations.get(canonicalId);
     if (!existing) {
-      // Never dynamically create ghost workforce entries from Pusher/SSE presence events
+      this.initializeFieldWorkers();
+      existing = this.employeeLocations.get(canonicalId);
+    }
+    if (!existing) {
+      if (payload.isFieldWorker !== false) {
+        this.triggerThrottledServerFetch();
+      }
       return;
     }
 
@@ -727,18 +1135,25 @@ class LiveLocationService {
     const payloadTime = new Date(timestamp).getTime();
     const existingTime = existing.lastSeenAt ? new Date(existing.lastSeenAt).getTime() : 0;
 
-    // Guard against out-of-order older Pusher events marking a newer online user offline
     if (existing.isOnline && payloadTime < existingTime && !isOnline) {
       return;
     }
 
-    const hasPayloadCoords = typeof payload.latitude === 'number' && typeof payload.longitude === 'number';
+    const hasPayloadCoords =
+      typeof payload.latitude === 'number' &&
+      typeof payload.longitude === 'number' &&
+      Number.isFinite(payload.latitude) &&
+      Number.isFinite(payload.longitude);
 
     existing.isOnline = isOnline;
+    existing.signalState = payload.signalState || (isOnline ? 'live' : 'offline');
+    existing.secondsSinceSeen = isOnline ? (existing.signalState === 'stale' ? 46 : 0) : existing.secondsSinceSeen;
     existing.lastSeenAt = timestamp;
     existing.updatedAt = timestamp;
     if (typeof payload.isSharingLocation === 'boolean') {
-      existing.isSharingLocation = payload.isSharingLocation;
+      existing.isSharingLocation = isOnline && payload.isSharingLocation;
+    } else if (!isOnline) {
+      existing.isSharingLocation = false;
     }
 
     if (hasPayloadCoords) {
@@ -747,31 +1162,31 @@ class LiveLocationService {
       existing.hasLocation = true;
       if (payload.accuracy !== undefined) existing.accuracy = payload.accuracy;
       if (payload.speed !== undefined) existing.speed = payload.speed;
+      if (payload.batteryLevel !== undefined) existing.batteryLevel = payload.batteryLevel;
     }
 
-    const hasCoords = Boolean(existing.hasLocation && typeof existing.latitude === 'number' && typeof existing.longitude === 'number');
+    const hasCoords = Boolean(
+      existing.hasLocation &&
+        typeof existing.latitude === 'number' &&
+        typeof existing.longitude === 'number'
+    );
 
-    // Determine status independently from GPS
     if (!isOnline) {
       existing.status = 'offline';
       existing.currentActivity = 'Offline';
     } else if (hasCoords) {
-      existing.status = (existing.speed && existing.speed > 3) ? 'moving' : 'idle';
-      existing.currentActivity = (existing.speed && existing.speed > 3) ? 'In Transit / Moving' : 'On Site / Active';
+      existing.status = existing.speed && existing.speed > 3 ? 'moving' : 'idle';
+      existing.currentActivity =
+        payload.activity || (existing.speed && existing.speed > 3 ? 'In Transit / Moving' : 'On Site / Active');
     } else {
       existing.status = 'online';
-      existing.currentActivity = existing.isSharingLocation
-        ? 'Online • Awaiting GPS fix'
-        : 'Online • Standby';
+      existing.currentActivity = existing.isSharingLocation ? 'Online • Awaiting GPS fix' : 'Online • Standby';
     }
 
     this.employeeLocations.set(canonicalId, { ...existing });
     this.notifyListeners();
   }
 
-  /**
-   * Periodic stale presence check (strictly checks presence timeout, NOT location loss)
-   */
   private checkStaleLocations() {
     let hasChanges = false;
     const now = Date.now();
@@ -779,11 +1194,19 @@ class LiveLocationService {
     this.employeeLocations.forEach((emp) => {
       if (emp.isOnline) {
         const lastSeenMs = emp.lastSeenAt ? new Date(emp.lastSeenAt).getTime() : 0;
-        if (lastSeenMs > 0 && now - lastSeenMs > PRESENCE_TIMEOUT_MS) {
+        if (lastSeenMs <= 0) return;
+        const elapsed = now - lastSeenMs;
+        if (elapsed > PRESENCE_TIMEOUT_MS) {
           emp.isOnline = false;
           emp.isSharingLocation = false;
           emp.status = 'offline';
-          emp.currentActivity = 'Signal stale (offline)';
+          emp.signalState = 'offline';
+          emp.secondsSinceSeen = Math.round(elapsed / 1000);
+          emp.currentActivity = 'Signal lost (offline)';
+          hasChanges = true;
+        } else if (elapsed > STALE_SIGNAL_MS && emp.signalState !== 'stale') {
+          emp.signalState = 'stale';
+          emp.secondsSinceSeen = Math.round(elapsed / 1000);
           hasChanges = true;
         }
       }
@@ -794,9 +1217,41 @@ class LiveLocationService {
     }
   }
 
-  /**
-   * Called by Field Worker device to broadcast real GPS coordinates
-   */
+  async updateEmployeeLocationDetailed(
+    userId: string,
+    coords: {
+      latitude: number;
+      longitude: number;
+      accuracy?: number;
+      speed?: number;
+      heading?: number;
+      batteryLevel?: number;
+      activity?: string;
+      employeeCode?: string;
+      name?: string;
+      email?: string;
+      role?: string;
+    }
+  ): Promise<BroadcastResult> {
+    const payload: LocationUpdatePayload = {
+      userId,
+      employeeCode: coords.employeeCode,
+      name: coords.name,
+      email: coords.email,
+      role: coords.role,
+      latitude: coords.latitude,
+      longitude: coords.longitude,
+      accuracy: coords.accuracy,
+      speed: coords.speed,
+      heading: coords.heading,
+      batteryLevel: coords.batteryLevel,
+      activity: coords.activity,
+      timestamp: new Date().toISOString()
+    };
+
+    return pusherService.broadcastLocationDetailed(payload);
+  }
+
   async updateEmployeeLocation(
     userId: string,
     coords: {
@@ -809,30 +1264,14 @@ class LiveLocationService {
       activity?: string;
       employeeCode?: string;
       name?: string;
+      email?: string;
       role?: string;
     }
   ): Promise<boolean> {
-    const payload: LocationUpdatePayload = {
-      userId,
-      employeeCode: coords.employeeCode,
-      name: coords.name,
-      role: coords.role,
-      latitude: coords.latitude,
-      longitude: coords.longitude,
-      accuracy: coords.accuracy,
-      speed: coords.speed,
-      heading: coords.heading,
-      batteryLevel: coords.batteryLevel,
-      activity: coords.activity,
-      timestamp: new Date().toISOString()
-    };
-
-    return pusherService.broadcastLocation(payload);
+    const res = await this.updateEmployeeLocationDetailed(userId, coords);
+    return res.ok;
   }
 
-  /**
-   * Called to send heartbeat to backend
-   */
   async sendHeartbeat(data: {
     userId: string;
     employeeCode?: string;
@@ -844,9 +1283,6 @@ class LiveLocationService {
     return pusherService.sendHeartbeat(data);
   }
 
-  /**
-   * Called when stopping location sharing or logging out
-   */
   async sendOffline(userId: string, email?: string, employeeCode?: string): Promise<boolean> {
     return pusherService.sendOffline(userId, email, employeeCode);
   }
@@ -880,6 +1316,7 @@ class LiveLocationService {
   }
 
   destroy() {
+    this.clearDeviceTimers();
     if (this.unsubscribeLocationPusher) {
       this.unsubscribeLocationPusher();
       this.unsubscribeLocationPusher = null;
@@ -887,6 +1324,10 @@ class LiveLocationService {
     if (this.unsubscribePresencePusher) {
       this.unsubscribePresencePusher();
       this.unsubscribePresencePusher = null;
+    }
+    if (this.unsubscribeSnapshotPusher) {
+      this.unsubscribeSnapshotPusher();
+      this.unsubscribeSnapshotPusher = null;
     }
     if (this.staleCheckTimer) {
       clearInterval(this.staleCheckTimer);
@@ -898,10 +1339,12 @@ class LiveLocationService {
     }
     if (typeof window !== 'undefined') {
       window.removeEventListener('solarpulse_storage_updated', this.handleStorageUpdated);
+      window.removeEventListener('solarpulse_employees_updated', this.handleEmployeesUpdated);
     }
     this.trackingEnabled = false;
     this.listeners.clear();
     this.errorListeners.clear();
+    this.sharerListeners.clear();
   }
 }
 

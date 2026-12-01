@@ -92,9 +92,30 @@ export const FieldEmployeeList: React.FC<FieldEmployeeListProps> = ({
     return { total, online, moving, idle, offline, assigned };
   }, [locations]);
 
+  // Sort helper: Live sharing first, then stale, then standby, then offline
+  const sortedLocations = useMemo(() => {
+    const rank = (emp: LiveEmployeeLocation): number => {
+      if (emp.isOnline && emp.isSharingLocation && emp.signalState !== 'stale') {
+        return emp.status === 'moving' ? 0 : 1;
+      }
+      if (emp.isOnline && emp.signalState === 'stale') return 2;
+      if (emp.isOnline) return 3;
+      return emp.hasLocation ? 4 : 5;
+    };
+
+    return [...locations].sort((a, b) => {
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      const ta = a.lastSeenAt ? new Date(a.lastSeenAt).getTime() : 0;
+      const tb = b.lastSeenAt ? new Date(b.lastSeenAt).getTime() : 0;
+      return tb - ta;
+    });
+  }, [locations]);
+
   // Filtered employees list
   const filteredEmployees = useMemo(() => {
-    return locations.filter((emp) => {
+    return sortedLocations.filter((emp) => {
       // Search query
       if (filters.searchQuery.trim()) {
         const q = filters.searchQuery.toLowerCase().trim();
@@ -132,7 +153,7 @@ export const FieldEmployeeList: React.FC<FieldEmployeeListProps> = ({
 
       return true;
     });
-  }, [locations, filters]);
+  }, [sortedLocations, filters]);
 
   const clearFilters = () => {
     onFilterChange({

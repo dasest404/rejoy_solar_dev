@@ -2,9 +2,11 @@ import React, { useMemo, useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
-import { liveLocationService } from '../../services/liveLocationService';
+import { liveLocationService, formatRelativeTime } from '../../services/liveLocationService';
 import { pusherService } from '../../services/pusherService';
 import { LiveEmployeeLocation, PusherConnectionState } from '../../types/tracking';
+import { LiveFieldMap } from '../tracking/LiveFieldMap';
+import { FieldEmployeeDetailsModal } from '../tracking/FieldEmployeeDetailsModal';
 import { getProjectReceivedInflow } from '../finance/accountingUtils';
 import {
   SunMedium,
@@ -82,12 +84,20 @@ export const AdminDashboard: React.FC = () => {
   const [pusherState, setPusherState] = useState<PusherConnectionState>(() =>
     pusherService.getConnectionState()
   );
+  const [selectedWorker, setSelectedWorker] = useState<LiveEmployeeLocation | null>(null);
+  const [isDetailsModalOpen, setIsDetailsModalOpen] = useState(false);
+  const [followSelectedWorker, setFollowSelectedWorker] = useState(false);
+  const [, setTimeTick] = useState(0);
 
   useEffect(() => {
     liveLocationService.setTrackingEnabled(true);
     liveLocationService.fetchServerLocations();
     const unsub = liveLocationService.subscribe((locs) => {
       setLiveLocations(locs);
+      setSelectedWorker((prev) => {
+        if (!prev) return null;
+        return locs.find((l) => l.userId === prev.userId) || null;
+      });
     });
     const unsubErr = liveLocationService.subscribeError((err) => {
       setWorkforceError(err);
@@ -95,10 +105,12 @@ export const AdminDashboard: React.FC = () => {
     const unsubPusher = pusherService.onConnectionChange((state) => {
       setPusherState(state);
     });
+    const tickTimer = setInterval(() => setTimeTick((t) => t + 1), 5000);
     return () => {
       unsub();
       unsubErr();
       unsubPusher();
+      clearInterval(tickTimer);
     };
   }, [refreshTrigger]);
 
@@ -131,11 +143,35 @@ export const AdminDashboard: React.FC = () => {
     };
   }, [pusherState]);
 
+  const sortedLiveLocations = useMemo(() => {
+    const rank = (emp: LiveEmployeeLocation): number => {
+      if (emp.isOnline && emp.isSharingLocation && emp.signalState !== 'stale') {
+        return emp.status === 'moving' ? 0 : 1;
+      }
+      if (emp.isOnline && emp.signalState === 'stale') return 2;
+      if (emp.isOnline) return 3;
+      return emp.hasLocation ? 4 : 5;
+    };
+    return [...liveLocations].sort((a, b) => {
+      const ra = rank(a);
+      const rb = rank(b);
+      if (ra !== rb) return ra - rb;
+      const ta = a.lastSeenAt ? new Date(a.lastSeenAt).getTime() : 0;
+      const tb = b.lastSeenAt ? new Date(b.lastSeenAt).getTime() : 0;
+      return tb - ta;
+    });
+  }, [liveLocations]);
+
   const liveStats = useMemo(() => {
     const online = liveLocations.filter((l) => l.isOnline).length;
+    const sharing = liveLocations.filter(
+      (l) => l.isOnline && l.isSharingLocation && l.signalState !== 'stale'
+    ).length;
+    const stale = liveLocations.filter((l) => l.isOnline && l.signalState === 'stale').length;
+    const offline = liveLocations.filter((l) => !l.isOnline).length;
     const moving = liveLocations.filter((l) => l.isOnline && l.status === 'moving').length;
     const idle = liveLocations.filter((l) => l.isOnline && l.status === 'idle').length;
-    return { online, moving, idle, total: liveLocations.length };
+    return { online, sharing, stale, offline, moving, idle, total: liveLocations.length };
   }, [liveLocations]);
 
   // Pipeline stage breakdown
@@ -310,11 +346,11 @@ export const AdminDashboard: React.FC = () => {
       <div className="bg-white rounded-2xl border border-slate-200/80 shadow-2xs p-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-slate-100">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-amber-500 to-amber-600 text-white flex items-center justify-center shadow-xs">
+            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-amber-500 to-amber-600 text-white flex items-center justify-center shadow-xs shrink-0">
               <Navigation className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <h3 className="text-sm font-black text-slate-900">
                   Realtime Field Workforce Tracking
                 </h3>
@@ -322,23 +358,45 @@ export const AdminDashboard: React.FC = () => {
                   <span className={`w-1.5 h-1.5 rounded-full ${connectionBadge.dotClass}`} />
                   {connectionBadge.label}
                 </span>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
+                  {liveStats.sharing} Live Sharing
+                </span>
+                {liveStats.stale > 0 && (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                    {liveStats.stale} Stale
+                  </span>
+                )}
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
+                  {liveStats.offline} Offline
+                </span>
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Verified MySQL field personnel telemetry for survey, civil, structure, electrical and installation teams.
+                Verified MySQL field personnel telemetry ({liveStats.total} active field workers) with live coordinates and timestamps.
               </p>
             </div>
           </div>
 
-          <button
-            onClick={() => setActiveView('live_tracking')}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-all shadow-xs cursor-pointer self-start sm:self-auto"
-          >
-            <span>Open Tracking Center</span>
-            <ChevronRight className="w-4 h-4" />
-          </button>
+          <div className="flex items-center gap-2 shrink-0 self-start sm:self-auto">
+            <button
+              type="button"
+              onClick={() => liveLocationService.fetchServerLocations()}
+              title="Sync Latest MySQL Locations"
+              className="p-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 rounded-xl transition-colors cursor-pointer"
+            >
+              <RefreshCw className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView('live_tracking')}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl transition-all shadow-xs cursor-pointer"
+            >
+              <span>Open Tracking Center</span>
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
         </div>
 
-        {/* Active Field Workers Horizontal Reel */}
+        {/* Active Field Workers List + Interactive Map */}
         {workforceError ? (
           <div className="mt-4 p-4 rounded-xl bg-rose-50 border border-rose-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-start gap-2.5">
@@ -357,50 +415,129 @@ export const AdminDashboard: React.FC = () => {
               <span>Retry</span>
             </button>
           </div>
-        ) : liveLocations.length === 0 ? (
+        ) : sortedLiveLocations.length === 0 ? (
           <div className="mt-4 p-6 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-center">
             <Users className="w-7 h-7 text-slate-300 mx-auto mb-2" />
             <p className="text-xs font-bold text-slate-700">No verified field workforce records found in MySQL</p>
             <p className="text-[11px] text-slate-500 mt-1 max-w-md mx-auto">
-              Only active field engineers and site technicians present in Employee &amp; User Management appear here. Office-only Admins and deleted accounts are excluded.
+              Only active staff marked as Field Workers in Employee &amp; User Management appear here. Office-only Admins and disabled accounts are excluded.
             </p>
           </div>
         ) : (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 mt-4">
-            {liveLocations.slice(0, 4).map((worker) => (
-              <div
-                key={worker.userId}
-                onClick={() => setActiveView('live_tracking')}
-                className="p-3 rounded-xl bg-slate-50 hover:bg-amber-50/50 border border-slate-200/80 hover:border-amber-300 transition-all cursor-pointer"
-              >
-                <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-xs font-bold text-slate-900 truncate">
-                    {worker.name}
-                  </span>
-                  <span
-                    className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded-md ${
-                      worker.status === 'moving'
-                        ? 'bg-blue-100 text-blue-800'
-                        : worker.status === 'online' || worker.status === 'idle'
-                        ? 'bg-emerald-100 text-emerald-800'
-                        : 'bg-slate-200 text-slate-700'
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 mt-4">
+            {/* Scrollable Field Staff Cards */}
+            <div className="xl:col-span-6 grid grid-cols-1 sm:grid-cols-2 gap-3 max-h-[360px] overflow-y-auto pr-1 content-start">
+              {sortedLiveLocations.map((worker) => {
+                const hasCoords =
+                  worker.hasLocation &&
+                  typeof worker.latitude === 'number' &&
+                  typeof worker.longitude === 'number';
+                const isStale = worker.isOnline && worker.signalState === 'stale';
+                const isSharing = worker.isOnline && worker.isSharingLocation && !isStale;
+                const isSelected = selectedWorker?.userId === worker.userId;
+
+                let statusLabel = 'Offline';
+                let badgeClass = 'bg-slate-200 text-slate-700';
+                if (isStale) {
+                  statusLabel = 'Stale Signal';
+                  badgeClass = 'bg-amber-100 text-amber-800';
+                } else if (isSharing) {
+                  statusLabel = worker.status === 'moving' ? `Moving (${Math.round(worker.speed || 0)} km/h)` : 'Live Sharing';
+                  badgeClass = 'bg-emerald-100 text-emerald-800';
+                } else if (worker.isOnline) {
+                  statusLabel = 'Online • Standby';
+                  badgeClass = 'bg-sky-100 text-sky-800';
+                }
+
+                const lastTime = worker.lastSeenAt || worker.updatedAt;
+
+                return (
+                  <div
+                    key={worker.userId}
+                    onClick={() => setSelectedWorker(worker)}
+                    className={`p-3 rounded-xl border transition-all cursor-pointer ${
+                      isSelected
+                        ? 'bg-amber-50/70 border-amber-400 ring-2 ring-amber-400/30'
+                        : 'bg-slate-50 hover:bg-amber-50/40 border-slate-200/80 hover:border-amber-300'
                     }`}
                   >
-                    {worker.status}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-500 font-medium truncate">
-                  {worker.role}
-                </p>
-                <div className="mt-2 flex items-center justify-between text-[10px] text-slate-400 font-mono">
-                  <span>{worker.assignedProjectTitle || 'Assigned to Field'}</span>
-                  <span>{worker.speed ? `${worker.speed} km/h` : 'Stationary'}</span>
-                </div>
-              </div>
-            ))}
+                    <div className="flex items-start justify-between gap-2 mb-1">
+                      <div className="min-w-0">
+                        <div className="text-xs font-bold text-slate-900 truncate">{worker.name}</div>
+                        <div className="text-[10px] font-mono text-slate-500 truncate">
+                          {worker.employeeCode || worker.userId} • {worker.role}
+                        </div>
+                      </div>
+                      <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded-md shrink-0 ${badgeClass}`}>
+                        {statusLabel}
+                      </span>
+                    </div>
+
+                    <div className="mt-2 px-2 py-1 rounded-lg bg-white border border-slate-200/70 text-[10px] font-mono text-slate-700 flex items-center justify-between gap-1">
+                      <span className="truncate">
+                        {hasCoords
+                          ? `${worker.latitude!.toFixed(5)}°, ${worker.longitude!.toFixed(5)}°`
+                          : 'Awaiting GPS fix'}
+                      </span>
+                      {hasCoords && worker.accuracy !== undefined && (
+                        <span className="text-slate-400 shrink-0">±{Math.round(worker.accuracy)}m</span>
+                      )}
+                    </div>
+
+                    <div className="mt-2 flex items-center justify-between text-[10px] text-slate-500">
+                      <span className="flex items-center gap-1 truncate">
+                        <Clock className="w-3 h-3 shrink-0" />
+                        {lastTime
+                          ? `${formatRelativeTime(lastTime)} (${new Date(lastTime).toLocaleTimeString([], {
+                              hour: '2-digit',
+                              minute: '2-digit',
+                              second: '2-digit'
+                            })})`
+                          : 'No timestamp'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setSelectedWorker(worker);
+                          setIsDetailsModalOpen(true);
+                        }}
+                        className="font-bold text-amber-700 hover:text-amber-800 shrink-0 cursor-pointer"
+                      >
+                        Details →
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Embedded Live Map Preview */}
+            <div className="xl:col-span-6 h-[360px] flex flex-col">
+              <LiveFieldMap
+                locations={sortedLiveLocations}
+                selectedEmployee={selectedWorker}
+                onSelectEmployee={(emp) => setSelectedWorker(emp)}
+                followSelected={followSelectedWorker}
+                onToggleFollow={() => setFollowSelectedWorker((prev) => !prev)}
+                minHeightClass="min-h-[340px]"
+              />
+            </div>
           </div>
         )}
       </div>
+
+      <FieldEmployeeDetailsModal
+        employee={selectedWorker}
+        isOpen={isDetailsModalOpen}
+        onClose={() => setIsDetailsModalOpen(false)}
+        onCenterOnMap={(emp) => {
+          setSelectedWorker(emp);
+          setFollowSelectedWorker(true);
+        }}
+        followSelected={followSelectedWorker}
+        onToggleFollow={() => setFollowSelectedWorker((prev) => !prev)}
+      />
 
       {/* Quick Access to All ERP Modules */}
       <div>
