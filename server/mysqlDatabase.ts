@@ -191,6 +191,9 @@ class MySqlDatabaseManager {
           state: "VARCHAR(128) DEFAULT 'Gujarat'",
           pincode: "VARCHAR(16) DEFAULT '380001'",
           gst_number: "VARCHAR(32) DEFAULT ''",
+          default_gst_rate: "DECIMAL(5,2) DEFAULT NULL",
+          gst_applicable: "TINYINT(1) DEFAULT 1",
+          gst_type: "VARCHAR(32) DEFAULT 'REGULAR'",
           electricity_consumer_no: "VARCHAR(64) DEFAULT ''",
           sanctioned_load_kw: "DECIMAL(10,2) DEFAULT 0.00",
           status: "VARCHAR(32) DEFAULT 'ACTIVE'",
@@ -290,7 +293,9 @@ class MySqlDatabaseManager {
         },
         solar_boms: {
           project_code: "VARCHAR(64) DEFAULT ''",
+          customer_id: "VARCHAR(64) DEFAULT ''",
           customer_name: "VARCHAR(255) DEFAULT ''",
+          linked_invoice_id: "VARCHAR(64) DEFAULT ''",
           warehouse_id: "VARCHAR(64) DEFAULT ''",
           warehouse_name: "VARCHAR(255) DEFAULT ''",
           stock_allocated: "TINYINT(1) DEFAULT 0",
@@ -322,10 +327,17 @@ class MySqlDatabaseManager {
         },
         solar_sales_invoices: {
           invoice_type: "VARCHAR(64) DEFAULT 'TAX_INVOICE'",
+          bom_id: "VARCHAR(64) DEFAULT ''",
           customer_gst: "VARCHAR(64) DEFAULT ''",
           customer_address: "TEXT",
+          customer_state: "VARCHAR(128) DEFAULT ''",
+          customer_electricity_consumer_no: "VARCHAR(64) DEFAULT ''",
+          customer_sanctioned_load_kw: "DECIMAL(10,2) DEFAULT 0.00",
+          supply_type: "VARCHAR(32) DEFAULT 'INTRA_STATE'",
           project_title: "VARCHAR(255) DEFAULT ''",
           payment_terms: "VARCHAR(128) DEFAULT '15 Days Net'",
+          gst_percent: "DECIMAL(5,2) DEFAULT NULL",
+          installation_charge: "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
           deduct_stock: "TINYINT(1) DEFAULT 1",
           stock_deducted: "TINYINT(1) DEFAULT 0",
           cgst_amount: "DECIMAL(14,2) DEFAULT 0.00",
@@ -1110,11 +1122,13 @@ class MySqlDatabaseManager {
   // ==========================================================
   // CRUD: CUSTOMERS
   // ==========================================================
-  public async getCustomers(): Promise<any[]> {
-    if (!this.isConnected) return this.getFallbackItems('customers');
-    this.assertDbConnected();
-    const [rows] = await this.pool!.query('SELECT * FROM `solar_customers` ORDER BY `created_at` DESC');
-    const mapped = (rows as any[]).map(r => ({
+  private mapCustomerRow(r: any): any {
+    const rawDefaultGst = r.default_gst_rate;
+    const defaultGstRate =
+      rawDefaultGst !== null && rawDefaultGst !== undefined && rawDefaultGst !== ''
+        ? Number(rawDefaultGst)
+        : null;
+    return {
       id: r.id,
       customerCode: r.customer_code,
       name: r.name,
@@ -1127,39 +1141,165 @@ class MySqlDatabaseManager {
       state: r.state,
       pincode: r.pincode,
       gstNumber: r.gst_number,
+      defaultGstRate: Number.isFinite(defaultGstRate as number) ? defaultGstRate : null,
+      gstApplicable: r.gst_applicable != null ? Boolean(r.gst_applicable) : true,
+      gstType: r.gst_type || 'REGULAR',
       electricityConsumerNo: r.electricity_consumer_no,
       sanctionedLoadKw: Number(r.sanctioned_load_kw) || 0,
       status: r.status,
       activeProjectId: r.active_project_id,
       createdAt: r.created_at,
       updatedAt: r.updated_at
-    }));
+    };
+  }
+
+  public async getCustomers(): Promise<any[]> {
+    if (!this.isConnected) return this.getFallbackItems('customers');
+    this.assertDbConnected();
+    const [rows] = await this.pool!.query('SELECT * FROM `solar_customers` ORDER BY `created_at` DESC');
+    const mapped = (rows as any[]).map(r => this.mapCustomerRow(r));
     this.setFallbackItems('customers', mapped);
     return mapped;
+  }
+
+  public async searchCustomers(params: { q?: string; page?: number; limit?: number }): Promise<{
+    data: any[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    this.assertDbConnected();
+    const page = Math.max(1, Number(params?.page) || 1);
+    const limit = Math.min(50, Math.max(1, Number(params?.limit) || 20));
+    const offset = (page - 1) * limit;
+    const rawQ = String(params?.q || '').trim();
+    const cleanLower = rawQ.toLowerCase();
+    const digitsOnly = rawQ.replace(/\D/g, '');
+
+    let whereSql = '';
+    const queryParams: any[] = [];
+    if (cleanLower) {
+      const likeTerm = `%${cleanLower}%`;
+      const clauses = [
+        'LOWER(COALESCE(`name`, \'\')) LIKE ?',
+        'LOWER(COALESCE(`company_name`, \'\')) LIKE ?',
+        'LOWER(COALESCE(`customer_code`, \'\')) LIKE ?',
+        'LOWER(COALESCE(`id`, \'\')) LIKE ?',
+        'LOWER(COALESCE(`gst_number`, \'\')) LIKE ?',
+        'LOWER(COALESCE(`phone`, \'\')) LIKE ?'
+      ];
+      queryParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
+      if (digitsOnly.length >= 3) {
+        clauses.push("REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '+', ''), '(', '') LIKE ?");
+        queryParams.push(`%${digitsOnly}%`);
+      }
+      whereSql = `WHERE (${clauses.join(' OR ')})`;
+    }
+
+    const [countRows]: any = await this.pool!.query(
+      `SELECT COUNT(*) AS total FROM \`solar_customers\` ${whereSql}`,
+      queryParams
+    );
+    const total = Number(countRows?.[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    const [rows]: any = await this.pool!.query(
+      `SELECT * FROM \`solar_customers\` ${whereSql} ORDER BY \`created_at\` DESC LIMIT ? OFFSET ?`,
+      [...queryParams, limit, offset]
+    );
+
+    const data = (rows as any[]).map(r => this.mapCustomerRow(r));
+    return {
+      data,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasMore: offset + data.length < total
+      }
+    };
   }
 
   public async saveCustomer(cust: any): Promise<any> {
     this.assertDbConnected();
     const timestamp = new Date().toISOString();
-    const item = { ...cust, updatedAt: timestamp };
+    const id = String(cust.id || `cust-${Date.now()}`).trim();
+    const item = { ...cust, id, updatedAt: timestamp };
     if (!item.createdAt) item.createdAt = timestamp;
 
-    const existing = await this.getExistingRow('solar_customers', item.id);
-    const customerCode = item.customerCode ?? item.customer_code ?? existing?.customer_code ?? item.id;
-    const name = item.name ?? existing?.name ?? '';
-    const companyName = item.companyName ?? item.company_name ?? existing?.company_name ?? '';
+    const existing = await this.getExistingRow('solar_customers', id);
+    const customerCode = item.customerCode ?? item.customer_code ?? existing?.customer_code ?? `CUST-${Date.now().toString().slice(-6)}`;
+    const name = String(item.name ?? existing?.name ?? '').trim();
+    const companyName = String(item.companyName ?? item.company_name ?? existing?.company_name ?? '').trim();
     const customerType = item.customerType ?? item.customer_type ?? existing?.customer_type ?? 'Residential';
-    const phone = item.phone ?? existing?.phone ?? '';
-    const email = item.email ?? existing?.email ?? '';
+    const phone = String(item.phone ?? existing?.phone ?? '').trim();
+    const email = String(item.email ?? existing?.email ?? '').trim();
+    if (!name || !phone) {
+      const err: any = new Error('Customer name and phone number are required.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    // Duplicate prevention against other records in solar_customers
+    const normDigits = phone.replace(/\D/g, '');
+    const normEmail = email.toLowerCase();
+    const gstNumber = String(item.gstNumber ?? item.gst_number ?? existing?.gst_number ?? '').trim().toUpperCase();
+    const normGst = gstNumber.replace(/[\s-]/g, '');
+
+    const [otherRows]: any = await this.pool!.query(
+      'SELECT `id`, `name`, `phone`, `email`, `gst_number` FROM `solar_customers` WHERE `id` <> ?',
+      [id]
+    );
+    for (const row of (otherRows as any[]) || []) {
+      const rowDigits = String(row.phone || '').replace(/\D/g, '');
+      if (
+        normDigits.length >= 7 &&
+        rowDigits.length >= 7 &&
+        (normDigits === rowDigits || normDigits.slice(-10) === rowDigits.slice(-10))
+      ) {
+        const err: any = new Error(`A customer with phone number "${phone}" already exists (${row.name}).`);
+        err.statusCode = 409;
+        err.code = 'DUPLICATE_CUSTOMER_PHONE';
+        throw err;
+      }
+      const rowEmail = String(row.email || '').trim().toLowerCase();
+      if (normEmail && rowEmail && normEmail === rowEmail) {
+        const err: any = new Error(`A customer with email "${email}" already exists (${row.name}).`);
+        err.statusCode = 409;
+        err.code = 'DUPLICATE_CUSTOMER_EMAIL';
+        throw err;
+      }
+      const rowGst = String(row.gst_number || '').trim().toUpperCase().replace(/[\s-]/g, '');
+      if (normGst && rowGst && normGst === rowGst) {
+        const err: any = new Error(`A customer with GSTIN "${gstNumber}" already exists (${row.name}).`);
+        err.statusCode = 409;
+        err.code = 'DUPLICATE_CUSTOMER_GST';
+        throw err;
+      }
+    }
+
     let password = item.password ?? existing?.password ?? `Cust@${Date.now().toString().slice(-6)}`;
     if (password && !password.startsWith('$2a$') && !password.startsWith('$2b$') && !password.startsWith('$2y$')) {
       password = await bcrypt.hash(password, 10);
     }
     const siteAddress = item.siteAddress ?? item.site_address ?? existing?.site_address ?? 'Not specified';
-    const city = item.city ?? existing?.city ?? 'Not specified';
+    const city = item.city ?? existing?.city ?? 'Ahmedabad';
     const state = item.state ?? existing?.state ?? 'Gujarat';
     const pincode = item.pincode ?? existing?.pincode ?? '';
-    const gstNumber = item.gstNumber ?? item.gst_number ?? existing?.gst_number ?? '';
+    const hasDefaultGstKey =
+      Object.prototype.hasOwnProperty.call(item, 'defaultGstRate') ||
+      Object.prototype.hasOwnProperty.call(item, 'default_gst_rate');
+    const rawDefaultGst = hasDefaultGstKey ? (item.defaultGstRate ?? item.default_gst_rate) : existing?.default_gst_rate;
+    const defaultGstRate =
+      rawDefaultGst !== undefined && rawDefaultGst !== null && rawDefaultGst !== ''
+        ? Math.max(0, Math.min(100, Number(rawDefaultGst) || 0))
+        : null;
+    const gstApplicable =
+      item.gstApplicable !== undefined
+        ? (item.gstApplicable ? 1 : 0)
+        : (item.gst_applicable !== undefined
+            ? (Number(item.gst_applicable) ? 1 : 0)
+            : (existing?.gst_applicable !== undefined ? (Number(existing.gst_applicable) ? 1 : 0) : 1));
+    const gstType = String(item.gstType ?? item.gst_type ?? existing?.gst_type ?? 'REGULAR').toUpperCase();
     const electricityConsumerNo = item.electricityConsumerNo ?? item.electricity_consumer_no ?? existing?.electricity_consumer_no ?? '';
     const sanctionedLoadKw = Number(item.sanctionedLoadKw ?? item.sanctioned_load_kw ?? existing?.sanctioned_load_kw) || 0;
     const status = item.status ?? existing?.status ?? 'ACTIVE';
@@ -1169,21 +1309,24 @@ class MySqlDatabaseManager {
       INSERT INTO \`solar_customers\` (
         \`id\`, \`customer_code\`, \`name\`, \`company_name\`, \`customer_type\`,
         \`phone\`, \`email\`, \`password\`, \`site_address\`, \`city\`, \`state\`,
-        \`pincode\`, \`gst_number\`, \`electricity_consumer_no\`, \`sanctioned_load_kw\`,
+        \`pincode\`, \`gst_number\`, \`default_gst_rate\`, \`gst_applicable\`, \`gst_type\`,
+        \`electricity_consumer_no\`, \`sanctioned_load_kw\`,
         \`status\`, \`active_project_id\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         \`name\` = VALUES(\`name\`), \`company_name\` = VALUES(\`company_name\`),
         \`customer_type\` = VALUES(\`customer_type\`), \`phone\` = VALUES(\`phone\`),
         \`email\` = VALUES(\`email\`), \`password\` = VALUES(\`password\`),
         \`site_address\` = VALUES(\`site_address\`), \`city\` = VALUES(\`city\`),
         \`state\` = VALUES(\`state\`), \`pincode\` = VALUES(\`pincode\`),
-        \`gst_number\` = VALUES(\`gst_number\`), \`electricity_consumer_no\` = VALUES(\`electricity_consumer_no\`),
+        \`gst_number\` = VALUES(\`gst_number\`), \`default_gst_rate\` = VALUES(\`default_gst_rate\`),
+        \`gst_applicable\` = VALUES(\`gst_applicable\`), \`gst_type\` = VALUES(\`gst_type\`),
+        \`electricity_consumer_no\` = VALUES(\`electricity_consumer_no\`),
         \`sanctioned_load_kw\` = VALUES(\`sanctioned_load_kw\`), \`status\` = VALUES(\`status\`),
         \`active_project_id\` = VALUES(\`active_project_id\`)
     `;
     await this.pool!.query(sql, [
-      item.id,
+      id,
       customerCode,
       name,
       companyName,
@@ -1196,6 +1339,9 @@ class MySqlDatabaseManager {
       state,
       pincode,
       gstNumber,
+      defaultGstRate,
+      gstApplicable,
+      gstType,
       electricityConsumerNo,
       sanctionedLoadKw,
       status,
@@ -1206,12 +1352,12 @@ class MySqlDatabaseManager {
     if (this.pool && email) {
       try {
         await authService.setCredential(this.pool, {
-          userId: `usr-${item.id}`,
+          userId: `usr-${id}`,
           email,
           password: password,
           role: 'Customer',
           accountType: 'CUSTOMER',
-          linkedEntityId: item.id,
+          linkedEntityId: id,
           status
         });
       } catch (err: any) {
@@ -1219,12 +1365,36 @@ class MySqlDatabaseManager {
       }
     }
 
+    const savedCustomer = {
+      ...item,
+      id,
+      customerCode,
+      name,
+      companyName,
+      customerType,
+      phone,
+      email,
+      siteAddress,
+      city,
+      state,
+      pincode,
+      gstNumber,
+      defaultGstRate,
+      gstApplicable: Boolean(gstApplicable),
+      gstType,
+      electricityConsumerNo,
+      sanctionedLoadKw,
+      status,
+      activeProjectId
+    };
+    delete savedCustomer.password;
+
     const items = this.getFallbackItems('customers');
-    const idx = items.findIndex(c => c.id === item.id);
-    if (idx >= 0) items[idx] = { ...items[idx], ...item };
-    else items.unshift(item);
+    const idx = items.findIndex(c => c.id === id);
+    if (idx >= 0) items[idx] = { ...items[idx], ...savedCustomer };
+    else items.unshift(savedCustomer);
     this.setFallbackItems('customers', items);
-    return item;
+    return savedCustomer;
   }
 
   public async deleteCustomer(id: string): Promise<boolean> {
@@ -6119,40 +6289,82 @@ class MySqlDatabaseManager {
   // ==========================================================
   // CRUD: BILL OF MATERIALS (BOM)
   // ==========================================================
+  private isInstallationChargeBomItem(it: any): boolean {
+    if (!it) return false;
+    const sku = String(it.sku || '').trim().toUpperCase();
+    const name = String(it.productName ?? it.description ?? it.name ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
+    return sku === 'SVC-INSTALL' || name === 'installation charge';
+  }
+
+  private normalizeBomItemsDedupeInstall(rawItems: any[]): any[] {
+    if (!Array.isArray(rawItems)) return [];
+    const result: any[] = [];
+    let seenInstall = false;
+    for (const it of rawItems) {
+      if (this.isInstallationChargeBomItem(it)) {
+        if (seenInstall) continue;
+        seenInstall = true;
+        const unitCost = roundCurrency(Number(it.estimatedUnitCost ?? it.unitPrice ?? it.totalCost ?? 0) || 0);
+        const qty = Number(it.requiredQty ?? it.quantity ?? 1) || 1;
+        result.push({
+          ...it,
+          id: it.id || `bomi-install-${Date.now()}`,
+          productId: it.productId || '',
+          productName: 'Installation Charge',
+          sku: 'SVC-INSTALL',
+          category: it.category || 'General',
+          requiredQty: qty,
+          allocatedQty: Number(it.allocatedQty) || 0,
+          unit: it.unit || 'NOS',
+          estimatedUnitCost: unitCost,
+          totalCost: roundCurrency(qty * unitCost),
+          status: it.status || 'PENDING'
+        });
+      } else {
+        result.push(it);
+      }
+    }
+    return result;
+  }
+
+  private mapBomRow(r: any): any {
+    const cap = Number(r.system_capacity_kw) || 0;
+    const cost = Number(r.total_estimated_cost) || 0;
+    return {
+      id: r.id,
+      bomNumber: r.bom_number,
+      projectId: r.project_id,
+      projectCode: r.project_code || '',
+      projectTitle: r.project_title,
+      customerId: r.customer_id || '',
+      customerName: r.customer_name || '',
+      linkedInvoiceId: r.linked_invoice_id || '',
+      capacityKw: cap,
+      systemCapacityKw: cap,
+      version: r.version || '1.0',
+      status: r.status || 'APPROVED',
+      warehouseId: r.warehouse_id || '',
+      warehouseName: r.warehouse_name || '',
+      stockAllocated: Boolean(r.stock_allocated),
+      ewayBillNumber: r.eway_bill_number || '',
+      ewayBillDate: r.eway_bill_date || '',
+      items: r.items_json ? JSON.parse(r.items_json) : [],
+      totalCost: cost,
+      totalEstimatedCost: cost,
+      createdBy: r.created_by || '',
+      approvedBy: r.approved_by || '',
+      approvedAt: r.approved_at || undefined,
+      notes: r.notes || '',
+      createdAt: r.created_at,
+      updatedAt: r.updated_at || r.created_at
+    };
+  }
+
   public async getBOMs(): Promise<any[]> {
     if (!this.isConnected) return this.getFallbackItems('boms');
     this.assertDbConnected();
     const [rows] = await this.pool!.query('SELECT * FROM `solar_boms` ORDER BY `created_at` DESC');
-    const mapped = (rows as any[]).map(r => {
-      const cap = Number(r.system_capacity_kw) || 0;
-      const cost = Number(r.total_estimated_cost) || 0;
-      return {
-        id: r.id,
-        bomNumber: r.bom_number,
-        projectId: r.project_id,
-        projectCode: r.project_code || '',
-        projectTitle: r.project_title,
-        customerName: r.customer_name || '',
-        capacityKw: cap,
-        systemCapacityKw: cap,
-        version: r.version || '1.0',
-        status: r.status || 'APPROVED',
-        warehouseId: r.warehouse_id || '',
-        warehouseName: r.warehouse_name || '',
-        stockAllocated: Boolean(r.stock_allocated),
-        ewayBillNumber: r.eway_bill_number || '',
-        ewayBillDate: r.eway_bill_date || '',
-        items: r.items_json ? JSON.parse(r.items_json) : [],
-        totalCost: cost,
-        totalEstimatedCost: cost,
-        createdBy: r.created_by || '',
-        approvedBy: r.approved_by || '',
-        approvedAt: r.approved_at || undefined,
-        notes: r.notes || '',
-        createdAt: r.created_at,
-        updatedAt: r.updated_at || r.created_at
-      };
-    });
+    const mapped = (rows as any[]).map(r => this.mapBomRow(r));
     this.setFallbackItems('boms', mapped);
     return mapped;
   }
@@ -6165,7 +6377,19 @@ class MySqlDatabaseManager {
     const projectId = item.projectId ?? item.project_id ?? existing?.project_id ?? '';
     const projectCode = item.projectCode ?? item.project_code ?? existing?.project_code ?? '';
     const projectTitle = item.projectTitle ?? item.project_title ?? item.title ?? existing?.project_title ?? 'Solar Project Installation';
-    const customerName = item.customerName ?? item.customer_name ?? existing?.customer_name ?? '';
+    let customerId = String(item.customerId ?? item.customer_id ?? existing?.customer_id ?? '').trim();
+    let customerName = String(item.customerName ?? item.customer_name ?? existing?.customer_name ?? '').trim();
+    if ((!customerId || !customerName) && projectId) {
+      const [projRows]: any = await this.pool!.query(
+        'SELECT `customer_id`, `customer_name` FROM `solar_projects` WHERE `id` = ? LIMIT 1',
+        [projectId]
+      ).catch(() => [[]]);
+      if (projRows?.[0]) {
+        if (!customerId) customerId = projRows[0].customer_id || '';
+        if (!customerName) customerName = projRows[0].customer_name || '';
+      }
+    }
+    const linkedInvoiceId = String(item.linkedInvoiceId ?? item.linked_invoice_id ?? existing?.linked_invoice_id ?? '').trim();
     const systemCapacityKw = Number(item.capacityKw ?? item.systemCapacityKw ?? item.system_capacity_kw ?? existing?.system_capacity_kw) || 0;
     const version = item.version ?? existing?.version ?? '1.0';
     const status = item.status ?? existing?.status ?? 'APPROVED';
@@ -6175,9 +6399,16 @@ class MySqlDatabaseManager {
     const ewayBillNumber = item.ewayBillNumber ?? item.eway_bill_number ?? existing?.eway_bill_number ?? '';
     const ewayBillDate = item.ewayBillDate ?? item.eway_bill_date ?? existing?.eway_bill_date ?? '';
     const rawItems = item.items ?? (existing?.items_json ? JSON.parse(existing.items_json) : []);
-    const itemsArr = typeof rawItems === 'string' ? JSON.parse(rawItems) : rawItems;
-    const itemsJson = typeof rawItems === 'string' ? rawItems : JSON.stringify(rawItems);
-    const totalEstimatedCost = Number(item.totalCost ?? item.totalEstimatedCost ?? item.total_estimated_cost ?? existing?.total_estimated_cost) || 0;
+    const parsedItems = typeof rawItems === 'string' ? JSON.parse(rawItems) : rawItems;
+    const itemsArr = this.normalizeBomItemsDedupeInstall(parsedItems);
+    const itemsJson = JSON.stringify(itemsArr);
+    const computedCost = roundCurrency(
+      itemsArr.reduce((sum: number, bi: any) => sum + (Number(bi.totalCost) || (Number(bi.requiredQty || 0) * Number(bi.estimatedUnitCost || 0))), 0)
+    );
+    const totalEstimatedCost =
+      itemsArr.length > 0
+        ? computedCost
+        : (Number(item.totalCost ?? item.totalEstimatedCost ?? item.total_estimated_cost ?? existing?.total_estimated_cost) || 0);
     const createdBy = item.createdBy ?? item.created_by ?? existing?.created_by ?? '';
     const approvedBy = item.approvedBy ?? item.approved_by ?? existing?.approved_by ?? '';
     const approvedAt = (item.approvedAt || existing?.approved_at) ? this.toSqlDateTime(item.approvedAt || existing?.approved_at) : null;
@@ -6185,15 +6416,17 @@ class MySqlDatabaseManager {
 
     const sql = `
       INSERT INTO \`solar_boms\` (
-        \`id\`, \`bom_number\`, \`project_id\`, \`project_code\`, \`project_title\`, \`customer_name\`,
+        \`id\`, \`bom_number\`, \`project_id\`, \`project_code\`, \`project_title\`, \`customer_id\`, \`customer_name\`, \`linked_invoice_id\`,
         \`system_capacity_kw\`, \`version\`, \`status\`, \`warehouse_id\`, \`warehouse_name\`,
         \`stock_allocated\`, \`eway_bill_number\`, \`eway_bill_date\`,
         \`items_json\`, \`total_estimated_cost\`, \`created_by\`, \`approved_by\`, \`approved_at\`, \`notes\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         \`bom_number\` = VALUES(\`bom_number\`), \`project_id\` = VALUES(\`project_id\`),
         \`project_code\` = VALUES(\`project_code\`), \`project_title\` = VALUES(\`project_title\`),
-        \`customer_name\` = VALUES(\`customer_name\`), \`system_capacity_kw\` = VALUES(\`system_capacity_kw\`),
+        \`customer_id\` = VALUES(\`customer_id\`), \`customer_name\` = VALUES(\`customer_name\`),
+        \`linked_invoice_id\` = VALUES(\`linked_invoice_id\`),
+        \`system_capacity_kw\` = VALUES(\`system_capacity_kw\`),
         \`version\` = VALUES(\`version\`), \`status\` = VALUES(\`status\`),
         \`warehouse_id\` = VALUES(\`warehouse_id\`), \`warehouse_name\` = VALUES(\`warehouse_name\`),
         \`stock_allocated\` = VALUES(\`stock_allocated\`), \`eway_bill_number\` = VALUES(\`eway_bill_number\`),
@@ -6202,7 +6435,7 @@ class MySqlDatabaseManager {
         \`approved_at\` = VALUES(\`approved_at\`), \`notes\` = VALUES(\`notes\`)
     `;
     await this.pool!.query(sql, [
-      id, bomNumber, projectId, projectCode, projectTitle, customerName,
+      id, bomNumber, projectId, projectCode, projectTitle, customerId, customerName, linkedInvoiceId,
       systemCapacityKw, version, status, warehouseId, warehouseName,
       stockAllocated, ewayBillNumber, ewayBillDate,
       itemsJson, totalEstimatedCost, createdBy, approvedBy, approvedAt, notes
@@ -6215,7 +6448,9 @@ class MySqlDatabaseManager {
       projectId,
       projectCode,
       projectTitle,
+      customerId,
       customerName,
+      linkedInvoiceId,
       capacityKw: systemCapacityKw,
       systemCapacityKw,
       version,
@@ -6270,22 +6505,34 @@ class MySqlDatabaseManager {
       const returnedAmount = Number(r.returned_amount) || 0;
       const refundedAmount = Number(r.refunded_amount) || 0;
       const balanceAmount = Number(r.balance_amount) || 0;
+      const rawGstPercent = r.gst_percent;
+      const gstPercent =
+        rawGstPercent !== null && rawGstPercent !== undefined && rawGstPercent !== ''
+          ? Number(rawGstPercent)
+          : null;
       return {
         id: r.id,
         invoiceNumber: r.invoice_number,
         invoiceType: r.invoice_type || 'TAX_INVOICE',
         projectId: r.project_id || '',
         projectTitle: r.project_title || '',
+        bomId: r.bom_id || '',
         customerId: r.customer_id,
         customerName: r.customer_name,
         customerGst: r.customer_gst || '',
         customerAddress: r.customer_address || '',
+        customerState: r.customer_state || '',
+        customerElectricityConsumerNo: r.customer_electricity_consumer_no || '',
+        customerSanctionedLoadKw: Number(r.customer_sanctioned_load_kw) || 0,
+        supplyType: r.supply_type || 'INTRA_STATE',
         invoiceDate: invDate,
         dueDate,
         paymentTerms: r.payment_terms || '15 Days Net',
         subtotal: Number(r.subtotal) || 0,
+        gstPercent: Number.isFinite(gstPercent as number) ? gstPercent : null,
         gstAmount: Number(r.gst_amount) || 0,
         taxAmount: Number(r.gst_amount) || 0,
+        installationCharge: Number(r.installation_charge) || 0,
         totalAmount,
         grandTotal: totalAmount,
         paymentStatus: r.payment_status || 'ISSUED',
@@ -6320,6 +6567,211 @@ class MySqlDatabaseManager {
     return mapped;
   }
 
+  private async ensureLinkedBomInstallationCharge(opts: {
+    invoiceId: string;
+    invoiceNumber: string;
+    requestedBomId: string;
+    projectId: string;
+    projectTitle: string;
+    customerId: string;
+    customerName: string;
+    warehouseId: string;
+    itemsArr: any[];
+    installationCharge: number;
+    hasExplicitInstallCharge: boolean;
+    actorName: string;
+  }): Promise<any> {
+    const {
+      invoiceId,
+      invoiceNumber,
+      requestedBomId,
+      projectId,
+      projectTitle,
+      customerId,
+      customerName,
+      warehouseId,
+      itemsArr,
+      installationCharge,
+      hasExplicitInstallCharge,
+      actorName
+    } = opts;
+
+    let targetBomRow: any = null;
+    if (requestedBomId) {
+      const [rows]: any = await this.pool!.query('SELECT * FROM `solar_boms` WHERE `id` = ? LIMIT 1', [requestedBomId]).catch(() => [[]]);
+      targetBomRow = rows?.[0] || null;
+    }
+    if (!targetBomRow) {
+      const [rows]: any = await this.pool!.query(
+        'SELECT * FROM `solar_boms` WHERE `linked_invoice_id` = ? ORDER BY `updated_at` DESC LIMIT 1',
+        [invoiceId]
+      ).catch(() => [[]]);
+      targetBomRow = rows?.[0] || null;
+    }
+    if (!targetBomRow && projectId) {
+      const [rows]: any = await this.pool!.query(
+        'SELECT * FROM `solar_boms` WHERE `project_id` = ? ORDER BY `updated_at` DESC, `created_at` DESC LIMIT 1',
+        [projectId]
+      ).catch(() => [[]]);
+      targetBomRow = rows?.[0] || null;
+    }
+
+    if (targetBomRow) {
+      const mapped = this.mapBomRow(targetBomRow);
+      const currentItems = this.normalizeBomItemsDedupeInstall(Array.isArray(mapped.items) ? mapped.items : []);
+      const existingInstallIdx = currentItems.findIndex(bi => this.isInstallationChargeBomItem(bi));
+      const existingInstallItem = existingInstallIdx >= 0 ? currentItems[existingInstallIdx] : null;
+      const effectiveCost = roundCurrency(
+        hasExplicitInstallCharge
+          ? installationCharge
+          : existingInstallItem
+            ? (Number(existingInstallItem.estimatedUnitCost ?? existingInstallItem.totalCost) || 0)
+            : installationCharge
+      );
+      const installBomItem = {
+        id: existingInstallItem?.id || `bomi-install-${invoiceId}`,
+        productId: existingInstallItem?.productId || '',
+        productName: 'Installation Charge',
+        sku: 'SVC-INSTALL',
+        category: existingInstallItem?.category || 'General',
+        requiredQty: 1,
+        allocatedQty: Number(existingInstallItem?.allocatedQty) || 0,
+        unit: existingInstallItem?.unit || 'NOS',
+        estimatedUnitCost: effectiveCost,
+        totalCost: effectiveCost,
+        status: existingInstallItem?.status || 'PENDING'
+      };
+      if (existingInstallIdx >= 0) {
+        currentItems[existingInstallIdx] = installBomItem;
+      } else {
+        currentItems.push(installBomItem);
+      }
+      const totalEstimatedCost = roundCurrency(
+        currentItems.reduce((sum: number, bi: any) => sum + (Number(bi.totalCost) || (Number(bi.requiredQty || 0) * Number(bi.estimatedUnitCost || 0))), 0)
+      );
+      return await this.saveBOM({
+        ...mapped,
+        customerId: mapped.customerId || customerId,
+        customerName: mapped.customerName || customerName,
+        linkedInvoiceId: mapped.linkedInvoiceId || invoiceId,
+        items: currentItems,
+        totalCost: totalEstimatedCost,
+        totalEstimatedCost
+      });
+    }
+
+    // No existing BOM found — create a clean BOM linked to this invoice & customer/project
+    let projectCode = '';
+    let resolvedProjectTitle = projectTitle;
+    let capacityKw = 0;
+    if (projectId) {
+      const [projRows]: any = await this.pool!.query(
+        'SELECT `project_code`, `title`, `capacity_kw` FROM `solar_projects` WHERE `id` = ? LIMIT 1',
+        [projectId]
+      ).catch(() => [[]]);
+      if (projRows?.[0]) {
+        projectCode = projRows[0].project_code || '';
+        if (!resolvedProjectTitle) resolvedProjectTitle = projRows[0].title || '';
+        capacityKw = Number(projRows[0].capacity_kw) || 0;
+      }
+    }
+    if (!resolvedProjectTitle) {
+      resolvedProjectTitle = `${customerName || 'Solar Customer'} (${invoiceNumber})`;
+    }
+
+    let baseBomNumber = `BOM-${invoiceNumber}`;
+    const [dupBomNum]: any = await this.pool!.query(
+      'SELECT `id` FROM `solar_boms` WHERE `bom_number` = ? LIMIT 1',
+      [baseBomNumber]
+    ).catch(() => [[]]);
+    if (dupBomNum?.[0]) {
+      baseBomNumber = `BOM-${invoiceNumber}-${Date.now().toString().slice(-4)}`;
+    }
+
+    const bomItems: any[] = [];
+    let addedInstall = false;
+    (Array.isArray(itemsArr) ? itemsArr : []).forEach((li: any, idx: number) => {
+      if (this.isInstallationChargeBomItem(li)) {
+        if (!addedInstall) {
+          addedInstall = true;
+          const cost = roundCurrency(hasExplicitInstallCharge ? installationCharge : ((Number(li.quantity) || 1) * (Number(li.unitPrice) || 0)));
+          bomItems.push({
+            id: `bomi-install-${invoiceId}`,
+            productId: '',
+            productName: 'Installation Charge',
+            sku: 'SVC-INSTALL',
+            category: 'General',
+            requiredQty: 1,
+            allocatedQty: 0,
+            unit: 'NOS',
+            estimatedUnitCost: cost,
+            totalCost: cost,
+            status: 'PENDING'
+          });
+        }
+        return;
+      }
+      const qty = Number(li.quantity) || 1;
+      const unitCost = roundCurrency(Number(li.unitPrice) || 0);
+      bomItems.push({
+        id: `bomi-${invoiceId}-${idx + 1}`,
+        productId: li.productId || '',
+        productName: li.description || 'Solar Equipment',
+        sku: li.sku || `ITEM-${idx + 1}`,
+        category: li.category || 'General',
+        requiredQty: qty,
+        allocatedQty: 0,
+        unit: li.unit || 'NOS',
+        estimatedUnitCost: unitCost,
+        totalCost: roundCurrency(qty * unitCost),
+        status: 'PENDING'
+      });
+    });
+
+    if (!addedInstall) {
+      const cost = roundCurrency(installationCharge);
+      bomItems.push({
+        id: `bomi-install-${invoiceId}`,
+        productId: '',
+        productName: 'Installation Charge',
+        sku: 'SVC-INSTALL',
+        category: 'General',
+        requiredQty: 1,
+        allocatedQty: 0,
+        unit: 'NOS',
+        estimatedUnitCost: cost,
+        totalCost: cost,
+        status: 'PENDING'
+      });
+    }
+
+    const totalEstimatedCost = roundCurrency(
+      bomItems.reduce((sum: number, bi: any) => sum + (Number(bi.totalCost) || 0), 0)
+    );
+    return await this.saveBOM({
+      id: `bom-inv-${invoiceId}`,
+      bomNumber: baseBomNumber,
+      projectId: projectId || '',
+      projectCode,
+      projectTitle: resolvedProjectTitle,
+      customerId,
+      customerName,
+      linkedInvoiceId: invoiceId,
+      capacityKw,
+      systemCapacityKw: capacityKw,
+      version: '1.0',
+      status: 'APPROVED',
+      warehouseId: warehouseId || '',
+      warehouseName: '',
+      stockAllocated: false,
+      items: bomItems,
+      totalCost: totalEstimatedCost,
+      totalEstimatedCost,
+      createdBy: actorName || 'Accounts Officer',
+      notes: `Auto-synced from Sales Invoice ${invoiceNumber}`
+    });
+  }
+
   public async saveSalesInvoice(item: any, actor?: any): Promise<any> {
     this.assertDbConnected();
     const id = item.id || `inv-${Date.now()}`;
@@ -6328,20 +6780,63 @@ class MySqlDatabaseManager {
     const invoiceType = item.invoiceType ?? item.invoice_type ?? existing?.invoice_type ?? 'TAX_INVOICE';
     const projectId = item.projectId ?? item.project_id ?? existing?.project_id ?? '';
     const projectTitle = item.projectTitle ?? item.project_title ?? existing?.project_title ?? '';
+    let bomId = String(item.bomId ?? item.bom_id ?? existing?.bom_id ?? '').trim();
     const customerId = item.customerId ?? item.customer_id ?? existing?.customer_id ?? '';
     const customerName = item.customerName ?? item.customer_name ?? existing?.customer_name ?? 'Solar Customer';
     const customerGst = item.customerGst ?? item.customer_gst ?? existing?.customer_gst ?? '';
     const customerAddress = item.customerAddress ?? item.customer_address ?? existing?.customer_address ?? '';
+    const customerState = item.customerState ?? item.customer_state ?? existing?.customer_state ?? '';
+    const customerElectricityConsumerNo =
+      item.customerElectricityConsumerNo ?? item.customer_electricity_consumer_no ?? existing?.customer_electricity_consumer_no ?? '';
+    const customerSanctionedLoadKw =
+      Number(item.customerSanctionedLoadKw ?? item.customer_sanctioned_load_kw ?? existing?.customer_sanctioned_load_kw) || 0;
+    const supplyType = String(item.supplyType ?? item.supply_type ?? existing?.supply_type ?? 'INTRA_STATE').toUpperCase();
     const rawInvDate = item.invoiceDate ?? item.invoice_date ?? existing?.invoice_date;
     const invoiceDate = this.toSqlDate(rawInvDate) ?? new Date().toISOString().split('T')[0];
     const rawDueDate = item.dueDate ?? item.due_date ?? existing?.due_date;
     const dueDate = this.toSqlDate(rawDueDate);
     const paymentTerms = item.paymentTerms ?? item.payment_terms ?? existing?.payment_terms ?? '15 Days Net';
     const rawItems = item.items ?? (existing?.items_json ? JSON.parse(existing.items_json) : []);
-    const itemsArr = typeof rawItems === 'string' ? JSON.parse(rawItems) : rawItems;
-    const itemsJson = typeof rawItems === 'string' ? rawItems : JSON.stringify(rawItems);
+    const parsedItemsArr = typeof rawItems === 'string' ? JSON.parse(rawItems) : rawItems;
+
+    // Deduplicate Installation Charge lines in invoice items if more than one was sent
+    const itemsArr: any[] = [];
+    let installLineItem: any = null;
+    for (const li of (Array.isArray(parsedItemsArr) ? parsedItemsArr : [])) {
+      if (this.isInstallationChargeBomItem(li)) {
+        if (!installLineItem) {
+          installLineItem = { ...li, description: 'Installation Charge', sku: li.sku || 'SVC-INSTALL' };
+          itemsArr.push(installLineItem);
+        }
+      } else {
+        itemsArr.push(li);
+      }
+    }
+    const itemsJson = JSON.stringify(itemsArr);
+
     const subtotal = roundCurrency(Number(item.subtotal ?? existing?.subtotal) || 0);
+    const hasGstPercentKey =
+      Object.prototype.hasOwnProperty.call(item, 'gstPercent') ||
+      Object.prototype.hasOwnProperty.call(item, 'gst_percent');
+    const rawGstPercent = hasGstPercentKey ? (item.gstPercent ?? item.gst_percent) : existing?.gst_percent;
+    const gstPercent =
+      rawGstPercent !== undefined && rawGstPercent !== null && rawGstPercent !== ''
+        ? Math.max(0, Math.min(100, Number(rawGstPercent) || 0))
+        : null;
     const gstAmount = roundCurrency(Number(item.taxAmount ?? item.gstAmount ?? item.gst_amount ?? existing?.gst_amount) || 0);
+    const hasExplicitInstallCharge =
+      Object.prototype.hasOwnProperty.call(item, 'installationCharge') ||
+      Object.prototype.hasOwnProperty.call(item, 'installation_charge') ||
+      Boolean(installLineItem);
+    const installFromLine = installLineItem
+      ? roundCurrency(Number(installLineItem.taxableValue ?? ((Number(installLineItem.quantity) || 1) * (Number(installLineItem.unitPrice) || 0))) || 0)
+      : 0;
+    const installationCharge = roundCurrency(
+      Object.prototype.hasOwnProperty.call(item, 'installationCharge') || Object.prototype.hasOwnProperty.call(item, 'installation_charge')
+        ? (Number(item.installationCharge ?? item.installation_charge) || 0)
+        : (installLineItem ? installFromLine : (Number(existing?.installation_charge) || 0))
+    );
+
     const rawTotal = item.totalAmount ?? item.grandTotal ?? item.total_amount;
     const totalAmount = roundCurrency(
       rawTotal !== undefined && rawTotal !== null
@@ -6409,22 +6904,29 @@ class MySqlDatabaseManager {
 
     const sql = `
       INSERT INTO \`solar_sales_invoices\` (
-        \`id\`, \`invoice_number\`, \`invoice_type\`, \`project_id\`, \`project_title\`,
+        \`id\`, \`invoice_number\`, \`invoice_type\`, \`project_id\`, \`project_title\`, \`bom_id\`,
         \`customer_id\`, \`customer_name\`, \`customer_gst\`, \`customer_address\`,
-        \`invoice_date\`, \`due_date\`, \`payment_terms\`, \`items_json\`, \`subtotal\`, \`gst_amount\`,
+        \`customer_state\`, \`customer_electricity_consumer_no\`, \`customer_sanctioned_load_kw\`, \`supply_type\`,
+        \`invoice_date\`, \`due_date\`, \`payment_terms\`, \`items_json\`, \`subtotal\`, \`gst_percent\`, \`gst_amount\`, \`installation_charge\`,
         \`cgst_amount\`, \`sgst_amount\`, \`igst_amount\`,
         \`einvoice_irn\`, \`einvoice_ack_no\`, \`einvoice_ack_date\`, \`einvoice_status\`,
         \`total_amount\`, \`payment_status\`, \`paid_amount\`, \`returned_amount\`, \`refunded_amount\`, \`balance_amount\`, \`bank_account_id\`,
         \`eway_bill_number\`, \`eway_bill_details_json\`, \`warehouse_id\`, \`deduct_stock\`, \`stock_deducted\`, \`notes\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         \`invoice_type\` = VALUES(\`invoice_type\`), \`project_id\` = VALUES(\`project_id\`),
-        \`project_title\` = VALUES(\`project_title\`), \`customer_id\` = VALUES(\`customer_id\`),
+        \`project_title\` = VALUES(\`project_title\`), \`bom_id\` = VALUES(\`bom_id\`),
+        \`customer_id\` = VALUES(\`customer_id\`),
         \`customer_name\` = VALUES(\`customer_name\`), \`customer_gst\` = VALUES(\`customer_gst\`),
-        \`customer_address\` = VALUES(\`customer_address\`), \`invoice_date\` = VALUES(\`invoice_date\`),
+        \`customer_address\` = VALUES(\`customer_address\`), \`customer_state\` = VALUES(\`customer_state\`),
+        \`customer_electricity_consumer_no\` = VALUES(\`customer_electricity_consumer_no\`),
+        \`customer_sanctioned_load_kw\` = VALUES(\`customer_sanctioned_load_kw\`),
+        \`supply_type\` = VALUES(\`supply_type\`), \`invoice_date\` = VALUES(\`invoice_date\`),
         \`due_date\` = VALUES(\`due_date\`), \`payment_terms\` = VALUES(\`payment_terms\`),
         \`items_json\` = VALUES(\`items_json\`), \`subtotal\` = VALUES(\`subtotal\`),
-        \`gst_amount\` = VALUES(\`gst_amount\`), \`cgst_amount\` = VALUES(\`cgst_amount\`),
+        \`gst_percent\` = VALUES(\`gst_percent\`),
+        \`gst_amount\` = VALUES(\`gst_amount\`), \`installation_charge\` = VALUES(\`installation_charge\`),
+        \`cgst_amount\` = VALUES(\`cgst_amount\`),
         \`sgst_amount\` = VALUES(\`sgst_amount\`), \`igst_amount\` = VALUES(\`igst_amount\`),
         \`einvoice_irn\` = VALUES(\`einvoice_irn\`), \`einvoice_ack_no\` = VALUES(\`einvoice_ack_no\`),
         \`einvoice_ack_date\` = VALUES(\`einvoice_ack_date\`), \`einvoice_status\` = VALUES(\`einvoice_status\`),
@@ -6437,14 +6939,40 @@ class MySqlDatabaseManager {
         \`stock_deducted\` = VALUES(\`stock_deducted\`), \`notes\` = VALUES(\`notes\`)
     `;
     await this.pool!.query(sql, [
-      id, invoiceNumber, invoiceType, projectId, projectTitle,
+      id, invoiceNumber, invoiceType, projectId, projectTitle, bomId,
       customerId, customerName, customerGst, customerAddress,
-      invoiceDate, dueDate, paymentTerms, itemsJson, subtotal, gstAmount,
+      customerState, customerElectricityConsumerNo, customerSanctionedLoadKw, supplyType,
+      invoiceDate, dueDate, paymentTerms, itemsJson, subtotal, gstPercent, gstAmount, installationCharge,
       cgstAmount, sgstAmount, igstAmount,
       einvoiceIrn, einvoiceAckNo, einvoiceAckDate, einvoiceStatus,
       totalAmount, baseStatus, storedPaid, returnedAmount, refundedAmount, storedBalance, bankAccountId,
       ewayBillNumber, ewayBillDetailsJson, warehouseId, deductStock, stockDeducted, notes
     ]);
+
+    // Auto-ensure linked BOM has non-duplicate Installation Charge item
+    let linkedBom: any = null;
+    try {
+      linkedBom = await this.ensureLinkedBomInstallationCharge({
+        invoiceId: id,
+        invoiceNumber,
+        requestedBomId: bomId,
+        projectId,
+        projectTitle,
+        customerId,
+        customerName,
+        warehouseId,
+        itemsArr,
+        installationCharge,
+        hasExplicitInstallCharge,
+        actorName: actor?.name || actor?.email || 'Accounts Officer'
+      });
+      if (linkedBom?.id && linkedBom.id !== bomId) {
+        bomId = linkedBom.id;
+        await this.pool!.query('UPDATE `solar_sales_invoices` SET `bom_id` = ? WHERE `id` = ?', [bomId, id]).catch(() => {});
+      }
+    } catch (bomSyncErr: any) {
+      console.warn('[BOM Sync Notice] Could not sync Installation Charge to BOM:', bomSyncErr?.message || bomSyncErr);
+    }
 
     if (existing && existingPaid === 0 && returnedAmount === 0) {
       await this.pool!.query(
@@ -6479,7 +7007,10 @@ class MySqlDatabaseManager {
         actor
       );
       const fresh = (await this.getSalesInvoices()).find(i => i.id === id);
-      if (fresh) return fresh;
+      if (fresh) {
+        if (linkedBom) fresh.linkedBom = linkedBom;
+        return fresh;
+      }
     }
 
     const saved = {
@@ -6489,17 +7020,24 @@ class MySqlDatabaseManager {
       invoiceType,
       projectId,
       projectTitle,
+      bomId,
       customerId,
       customerName,
       customerGst,
       customerAddress,
+      customerState,
+      customerElectricityConsumerNo,
+      customerSanctionedLoadKw,
+      supplyType,
       invoiceDate,
       dueDate: dueDate || '',
       paymentTerms,
       items: itemsArr,
       subtotal,
+      gstPercent,
       taxAmount: gstAmount,
       gstAmount,
+      installationCharge,
       cgstAmount,
       sgstAmount,
       igstAmount,
@@ -6524,6 +7062,7 @@ class MySqlDatabaseManager {
       deductStock: Boolean(deductStock),
       stockDeducted: Boolean(stockDeducted),
       notes,
+      linkedBom: linkedBom || undefined,
       createdAt: item.createdAt || existing?.created_at || new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };

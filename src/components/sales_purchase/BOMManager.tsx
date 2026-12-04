@@ -2,8 +2,12 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
-import { BillOfMaterials, BOMItem } from '../../types/solar';
-import { validateBOM, validateBOMLineItems } from '../../services/validation';
+import { BillOfMaterials, BOMItem, Customer } from '../../types/solar';
+import {
+  validateBOM,
+  validateBOMLineItems,
+  isInstallationChargeBOMItem
+} from '../../services/validation';
 import {
   Layers,
   Plus,
@@ -20,9 +24,12 @@ import {
   Check,
   Truck,
   Loader2,
-  Pencil
+  Pencil,
+  UserPlus
 } from 'lucide-react';
 import { EWayBillModal } from './EWayBillModal';
+import { SearchableCustomerSelect } from '../common/SearchableCustomerSelect';
+import { QuickCustomerModal } from '../common/QuickCustomerModal';
 
 type DraftBOMItem = Omit<BOMItem, 'id'> & { id?: string };
 
@@ -46,6 +53,8 @@ export const BOMManager: React.FC = () => {
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // Form state for create/edit BOM
+  const [formCustomerId, setFormCustomerId] = useState('');
+  const [formCustomerName, setFormCustomerName] = useState('');
   const [formProjectId, setFormProjectId] = useState('');
   const [formWarehouseId, setFormWarehouseId] = useState('');
   const [formVersion, setFormVersion] = useState('v1.0');
@@ -54,6 +63,8 @@ export const BOMManager: React.FC = () => {
   const [formItems, setFormItems] = useState<DraftBOMItem[]>([]);
   const [bomError, setBOMError] = useState<string>('');
   const [lineItemError, setLineItemError] = useState<string>('');
+  const [isQuickCustomerOpen, setIsQuickCustomerOpen] = useState(false);
+  const [quickCustomerPrefill, setQuickCustomerPrefill] = useState('');
 
   // Item currently being added in modal
   const [selectedProductId, setSelectedProductId] = useState('');
@@ -68,9 +79,26 @@ export const BOMManager: React.FC = () => {
 
   // Fetch reactive data
   const boms = useMemo(() => storageService.getBOMs(), [refreshTrigger, localUpdateCounter]);
+  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger, localUpdateCounter]);
   const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, localUpdateCounter]);
   const products = useMemo(() => storageService.getProducts(), [refreshTrigger, localUpdateCounter]);
   const warehouses = useMemo(() => storageService.getWarehouses(), [refreshTrigger, localUpdateCounter]);
+
+  const customerProjects = useMemo(() => {
+    if (!formCustomerId) return projects;
+    return projects.filter(
+      p =>
+        p.customerId === formCustomerId ||
+        (formCustomerName &&
+          (p.customerName || '').trim().toLowerCase() === formCustomerName.trim().toLowerCase())
+    );
+  }, [projects, formCustomerId, formCustomerName]);
+
+  const otherProjects = useMemo(() => {
+    if (!formCustomerId) return [];
+    const matchedIds = new Set(customerProjects.map(p => p.id));
+    return projects.filter(p => !matchedIds.has(p.id));
+  }, [projects, customerProjects, formCustomerId]);
 
   const selectedBOMForView = useMemo(
     () => (viewingBOMId ? boms.find(b => b.id === viewingBOMId) || null : null),
@@ -98,6 +126,8 @@ export const BOMManager: React.FC = () => {
 
   const resetBOMForm = () => {
     setEditingBOM(null);
+    setFormCustomerId('');
+    setFormCustomerName('');
     setFormProjectId('');
     setFormWarehouseId('');
     setFormVersion('v1.0');
@@ -109,6 +139,8 @@ export const BOMManager: React.FC = () => {
     setCustomDescription('');
     setBOMError('');
     setLineItemError('');
+    setIsQuickCustomerOpen(false);
+    setQuickCustomerPrefill('');
   };
 
   const openCreateModal = () => {
@@ -119,6 +151,17 @@ export const BOMManager: React.FC = () => {
   const openEditModal = (bom: BillOfMaterials) => {
     setViewingBOMId(null);
     setEditingBOM(bom);
+    const linkedProj = projects.find(p => p.id === bom.projectId);
+    const matchedCust =
+      customers.find(c => c.id === bom.customerId) ||
+      customers.find(c => c.id === linkedProj?.customerId) ||
+      customers.find(
+        c =>
+          bom.customerName &&
+          (c.name || '').trim().toLowerCase() === bom.customerName.trim().toLowerCase()
+      );
+    setFormCustomerId(matchedCust?.id || bom.customerId || linkedProj?.customerId || '');
+    setFormCustomerName(matchedCust?.name || bom.customerName || linkedProj?.customerName || '');
     setFormProjectId(bom.projectId || '');
     setFormWarehouseId(bom.warehouseId || '');
     setFormVersion(bom.version || 'v1.0');
@@ -130,7 +173,29 @@ export const BOMManager: React.FC = () => {
     setCustomDescription('');
     setBOMError('');
     setLineItemError('');
+    setIsQuickCustomerOpen(false);
+    setQuickCustomerPrefill('');
     setIsFormModalOpen(true);
+  };
+
+  const handleSelectCustomerForBOM = (cust: Customer | null) => {
+    setBOMError('');
+    if (!cust) {
+      setFormCustomerId('');
+      setFormCustomerName('');
+      return;
+    }
+    setFormCustomerId(cust.id);
+    setFormCustomerName(cust.name);
+    const matchingProjects = projects.filter(
+      p =>
+        p.customerId === cust.id ||
+        (p.customerName || '').trim().toLowerCase() === cust.name.trim().toLowerCase()
+    );
+    const currentProjMatches = matchingProjects.some(p => p.id === formProjectId);
+    if (!currentProjMatches) {
+      setFormProjectId(matchingProjects[0]?.id || cust.activeProjectId || '');
+    }
   };
 
   const closeFormModal = () => {
@@ -219,8 +284,8 @@ export const BOMManager: React.FC = () => {
     if (isSaving) return;
     setBOMError('');
 
-    if (!formProjectId) {
-      const msg = 'Please select a project for this BOM.';
+    if (!formProjectId && !formCustomerId && !editingBOM) {
+      const msg = 'Please select a customer or target project for this BOM.';
       setBOMError(msg);
       showToast(msg, 'warning');
       return;
@@ -256,8 +321,9 @@ export const BOMManager: React.FC = () => {
     }
 
     const project = projects.find(p => p.id === formProjectId);
-    if (!project && !editingBOM) {
-      const msg = 'Selected project could not be found.';
+    const selectedCust = customers.find(c => c.id === formCustomerId);
+    if (!project && !selectedCust && !editingBOM) {
+      const msg = 'Selected project or customer could not be found.';
       setBOMError(msg);
       showToast(msg, 'error');
       return;
@@ -281,16 +347,28 @@ export const BOMManager: React.FC = () => {
     const resolvedApprovedAt =
       formStatus === 'APPROVED' && !editingBOM?.approvedAt ? now : editingBOM?.approvedAt;
 
+    const resolvedCustomerId =
+      selectedCust?.id || project?.customerId || formCustomerId || editingBOM?.customerId || '';
+    const resolvedCustomerName =
+      selectedCust?.name || project?.customerName || formCustomerName || editingBOM?.customerName || '';
+
     const payloadBOM: BillOfMaterials = {
       id: editingBOM ? editingBOM.id : `bom-${Date.now()}`,
       bomNumber: editingBOM
         ? editingBOM.bomNumber
         : `BOM-${new Date().getFullYear()}-${String(boms.length + 1).padStart(3, '0')}`,
-      projectId: project ? project.id : formProjectId,
+      projectId: project ? project.id : formProjectId || '',
       projectCode: project ? project.projectCode : editingBOM?.projectCode || '',
-      projectTitle: project ? project.title : editingBOM?.projectTitle || 'Solar Project Installation',
-      customerName: project ? project.customerName : editingBOM?.customerName || '',
-      capacityKw: project ? project.capacityKw || 10 : editingBOM?.capacityKw || 10,
+      projectTitle: project
+        ? project.title
+        : editingBOM?.projectTitle ||
+          (resolvedCustomerName ? `${resolvedCustomerName} — Solar Project BOM` : 'Solar Project Installation'),
+      customerId: resolvedCustomerId,
+      customerName: resolvedCustomerName,
+      linkedInvoiceId: editingBOM?.linkedInvoiceId,
+      capacityKw: project
+        ? project.capacityKw || 10
+        : selectedCust?.sanctionedLoadKw || editingBOM?.capacityKw || 10,
       version: formVersion.trim() || 'v1.0',
       warehouseId: selectedWh?.id ?? (formWarehouseId || editingBOM?.warehouseId || ''),
       warehouseName: selectedWh?.name ?? (editingBOM?.warehouseName || ''),
@@ -748,29 +826,104 @@ export const BOMManager: React.FC = () => {
                 </div>
               )}
 
+              {/* Customer Selection with Inline Quick Add */}
+              <div className="bg-slate-50/80 border border-slate-200 rounded-xl p-3.5 space-y-2">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <label className="block text-xs font-bold text-slate-700">
+                    Customer (Searchable)
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuickCustomerPrefill('');
+                      setIsQuickCustomerOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    + Add New Customer
+                  </button>
+                </div>
+                <SearchableCustomerSelect
+                  id="bom-customer-select"
+                  value={formCustomerId}
+                  customers={customers}
+                  onChange={handleSelectCustomerForBOM}
+                  onOpenAddModal={prefill => {
+                    setQuickCustomerPrefill(prefill || '');
+                    setIsQuickCustomerOpen(true);
+                  }}
+                  placeholder="Search customer by name, company, phone, code, or GSTIN..."
+                />
+              </div>
+
               {/* Project, Version & Status Selection */}
               <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
                 <div className="md:col-span-2">
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Select Target Project *
+                    Select Target Project {formCustomerId ? '' : '*'}
                   </label>
                   <select
-                    required
+                    required={!formCustomerId}
                     value={formProjectId}
-                    onChange={e => setFormProjectId(e.target.value)}
-                    className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
+                    onChange={e => {
+                      const nextPid = e.target.value;
+                      setFormProjectId(nextPid);
+                      const proj = projects.find(p => p.id === nextPid);
+                      if (proj && !formCustomerId) {
+                        const matched =
+                          customers.find(c => c.id === proj.customerId) ||
+                          customers.find(
+                            c =>
+                              proj.customerName &&
+                              c.name.toLowerCase() === proj.customerName.toLowerCase()
+                          );
+                        if (matched) {
+                          setFormCustomerId(matched.id);
+                          setFormCustomerName(matched.name);
+                        }
+                      }
+                    }}
+                    className="w-full px-3 py-2 text-sm bg-white text-slate-900 border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
                   >
-                    <option value="">-- Choose Project --</option>
+                    <option value="">
+                      {formCustomerId
+                        ? '-- Customer Direct BOM / Optional Project --'
+                        : '-- Choose Project --'}
+                    </option>
                     {hasLegacyProjectOption && editingBOM && (
                       <option value={formProjectId}>
                         {editingBOM.projectTitle} ({editingBOM.customerName} - {editingBOM.capacityKw}kW)
                       </option>
                     )}
-                    {projects.map(p => (
-                      <option key={p.id} value={p.id}>
-                        {p.title} ({p.customerName} - {p.capacityKw || 10}kW)
-                      </option>
-                    ))}
+                    {formCustomerId ? (
+                      <>
+                        {customerProjects.length > 0 && (
+                          <optgroup label={`${formCustomerName || 'Customer'} Projects`}>
+                            {customerProjects.map(p => (
+                              <option key={p.id} value={p.id}>
+                                {p.title} ({p.projectCode} - {p.capacityKw || 10}kW)
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                        {otherProjects.length > 0 && (
+                          <optgroup label="Other Projects">
+                            {otherProjects.map(p => (
+                              <option key={p.id} value={p.id}>
+                                {p.title} ({p.customerName} - {p.capacityKw || 10}kW)
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
+                      </>
+                    ) : (
+                      projects.map(p => (
+                        <option key={p.id} value={p.id}>
+                          {p.title} ({p.customerName} - {p.capacityKw || 10}kW)
+                        </option>
+                      ))
+                    )}
                   </select>
                 </div>
 
@@ -783,7 +936,7 @@ export const BOMManager: React.FC = () => {
                     value={formVersion}
                     onChange={e => setFormVersion(e.target.value)}
                     placeholder="e.g. v1.0"
-                    className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
+                    className="w-full px-3 py-2 text-sm bg-white text-slate-900 border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
                   />
                 </div>
 
@@ -794,7 +947,7 @@ export const BOMManager: React.FC = () => {
                   <select
                     value={formStatus}
                     onChange={e => setFormStatus(e.target.value as BillOfMaterials['status'])}
-                    className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
+                    className="w-full px-3 py-2 text-sm bg-white text-slate-900 border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
                   >
                     <option value="DRAFT">DRAFT</option>
                     <option value="APPROVED">APPROVED</option>
@@ -969,8 +1122,13 @@ export const BOMManager: React.FC = () => {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {formItems.map((it, idx) => (
-                        <tr key={it.id || idx} className="hover:bg-slate-50/80">
+                      {formItems.map((it, idx) => {
+                        const isInstallRow = isInstallationChargeBOMItem(it);
+                        return (
+                        <tr
+                          key={it.id || idx}
+                          className={isInstallRow ? 'bg-amber-50/40 hover:bg-amber-50/70' : 'hover:bg-slate-50/80'}
+                        >
                           <td className="p-2">
                             {it.productId ? (
                               <div>
@@ -979,14 +1137,24 @@ export const BOMManager: React.FC = () => {
                               </div>
                             ) : (
                               <div>
-                                <input
-                                  type="text"
-                                  value={it.productName}
-                                  onChange={e =>
-                                    handleUpdateLineItem(idx, { productName: e.target.value })
-                                  }
-                                  className="w-full px-2 py-1 text-xs border border-slate-200 rounded font-medium text-slate-800"
-                                />
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="text"
+                                    value={it.productName}
+                                    readOnly={isInstallRow}
+                                    onChange={e =>
+                                      handleUpdateLineItem(idx, { productName: e.target.value })
+                                    }
+                                    className={`w-full px-2 py-1 text-xs border border-slate-200 rounded font-medium text-slate-800 ${
+                                      isInstallRow ? 'bg-amber-50/60' : 'bg-white'
+                                    }`}
+                                  />
+                                  {isInstallRow && (
+                                    <span className="text-[10px] font-semibold text-amber-800 bg-amber-100 border border-amber-200 px-1.5 py-0.5 rounded whitespace-nowrap">
+                                      Service Charge
+                                    </span>
+                                  )}
+                                </div>
                                 <span className="text-[10px] text-slate-400 font-mono block mt-0.5">
                                   {it.sku}
                                 </span>
@@ -1039,7 +1207,8 @@ export const BOMManager: React.FC = () => {
                             </button>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                       {formItems.length === 0 && (
                         <tr>
                           <td colSpan={6} className="p-4 text-center text-slate-400 italic">
@@ -1299,6 +1468,24 @@ export const BOMManager: React.FC = () => {
         isOpen={Boolean(selectedBOMForEWayBill)}
         onClose={() => setEwayBOMId(null)}
         bom={selectedBOMForEWayBill}
+      />
+
+      {/* Quick Inline Customer Creation Modal */}
+      <QuickCustomerModal
+        isOpen={isQuickCustomerOpen}
+        onClose={() => setIsQuickCustomerOpen(false)}
+        initialQuery={quickCustomerPrefill}
+        showCreateProjectOption={true}
+        defaultCreateProject={true}
+        onCreated={(createdCustomer, createdProject) => {
+          triggerRefresh();
+          setFormCustomerId(createdCustomer.id);
+          setFormCustomerName(createdCustomer.name);
+          if (createdProject?.id) {
+            setFormProjectId(createdProject.id);
+          }
+          showToast(`Customer "${createdCustomer.name}" saved & selected`, 'success');
+        }}
       />
     </div>
   );

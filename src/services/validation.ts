@@ -158,6 +158,18 @@ export function validateCustomer(
     }
   }
 
+  // 5. Default GST Rate check (when provided)
+  if (candidate.defaultGstRate !== undefined && candidate.defaultGstRate !== null) {
+    const rate = Number(candidate.defaultGstRate);
+    if (!Number.isFinite(rate) || rate < 0 || rate > 100) {
+      return {
+        valid: false,
+        field: 'defaultGstRate',
+        message: 'Default GST Rate (%) must be between 0 and 100.'
+      };
+    }
+  }
+
   return { valid: true };
 }
 
@@ -416,15 +428,33 @@ export function validateEmployee(
 /**
  * Validates whether an entire list of BOM line items contains internal duplicates.
  */
+export function isInstallationChargeBOMItem(item: { sku?: string | null; productName?: string | null }): boolean {
+  const sku = normalizeCode(item?.sku);
+  const name = normalizeCaseInsensitive(item?.productName);
+  return sku === 'SVC-INSTALL' || name === 'installation charge' || name === 'installation charges';
+}
+
 export function validateBOMLineItems(
   items: (BOMItem | Omit<BOMItem, 'id'>)[]
 ): ValidationResult {
   const seenProductIds = new Set<string>();
   const seenSkus = new Set<string>();
   const seenNames = new Set<string>();
+  let seenInstallCharge = false;
 
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
+
+    if (isInstallationChargeBOMItem(it)) {
+      if (seenInstallCharge) {
+        return {
+          valid: false,
+          field: 'items',
+          message: 'Duplicate "Installation Charge" line item detected in this Bill of Materials.'
+        };
+      }
+      seenInstallCharge = true;
+    }
 
     if (it.productId) {
       if (seenProductIds.has(it.productId)) {
@@ -474,6 +504,14 @@ export function validateBOMLineItem(
   ignoreIndex?: number
 ): ValidationResult {
   const pool = existingItems.filter((_, idx) => ignoreIndex === undefined || idx !== ignoreIndex);
+
+  if (isInstallationChargeBOMItem(candidate) && pool.some(it => isInstallationChargeBOMItem(it))) {
+    return {
+      valid: false,
+      field: 'productName',
+      message: 'Installation Charge is already included in this Bill of Materials. Edit the existing row instead.'
+    };
+  }
 
   // 1. Check matching productId
   if (candidate.productId) {
@@ -543,50 +581,13 @@ export function validateBOM(
 
   // 2. Check for internal duplicate items inside candidate.items
   if (candidate.items && candidate.items.length > 0) {
-    const seenProductIds = new Set<string>();
-    const seenSkus = new Set<string>();
-    const seenNames = new Set<string>();
-
-    for (let i = 0; i < candidate.items.length; i++) {
-      const it = candidate.items[i];
-
-      // Check product ID
-      if (it.productId) {
-        if (seenProductIds.has(it.productId)) {
-          return {
-            valid: false,
-            field: 'items',
-            message: `Duplicate line item detected: Product "${it.productName}" is listed multiple times in this Bill of Materials.`
-          };
-        }
-        seenProductIds.add(it.productId);
-      }
-
-      // Check SKU
-      const sku = normalizeCode(it.sku);
-      if (sku && !sku.startsWith('CUSTOM-')) {
-        if (seenSkus.has(sku)) {
-          return {
-            valid: false,
-            field: 'items',
-            message: `Duplicate line item detected: Item SKU "${it.sku}" (${it.productName}) is listed multiple times in this Bill of Materials.`
-          };
-        }
-        seenSkus.add(sku);
-      }
-
-      // Check custom name if no product ID or SKU
-      const name = normalizeCaseInsensitive(it.productName);
-      if (name && !it.productId && (!sku || sku.startsWith('CUSTOM-'))) {
-        if (seenNames.has(name)) {
-          return {
-            valid: false,
-            field: 'items',
-            message: `Duplicate line item detected: "${it.productName}" is listed multiple times in this Bill of Materials.`
-          };
-        }
-        seenNames.add(name);
-      }
+    const itemsResult = validateBOMLineItems(candidate.items);
+    if (!itemsResult.valid) {
+      return {
+        valid: false,
+        field: 'items',
+        message: itemsResult.message
+      };
     }
   }
 

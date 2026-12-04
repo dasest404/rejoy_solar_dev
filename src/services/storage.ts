@@ -839,6 +839,116 @@ class StorageService {
     this.set(STORAGE_KEYS.CUSTOMERS, customers, customer);
   }
 
+  async searchCustomersAsync(params: { q?: string; page?: number; limit?: number } = {}): Promise<{
+    data: Customer[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    const res = await apiClient.searchCustomers(params);
+    return {
+      data: (res.data || []) as Customer[],
+      pagination: res.pagination
+    };
+  }
+
+  async saveCustomerAsync(
+    customerData: Partial<Customer> & { name: string; phone: string },
+    options?: { createDefaultProject?: boolean; capacityKw?: number; estimatedValue?: number; createdByName?: string; role?: string }
+  ): Promise<{ customer: Customer; project?: SolarProject }> {
+    const existingCustomers = this.getCustomers();
+    const candidateId = customerData.id || `cust-${Date.now()}`;
+    const existing = existingCustomers.find(c => c.id === candidateId);
+
+    const validation = validateCustomer(customerData, existingCustomers, existing ? existing.id : undefined);
+    assertValid(validation);
+
+    const now = new Date().toISOString();
+    const parsedDefaultGst =
+      customerData.defaultGstRate !== undefined &&
+      customerData.defaultGstRate !== null &&
+      String(customerData.defaultGstRate) !== ''
+        ? Number(customerData.defaultGstRate)
+        : null;
+
+    const payload: Customer = {
+      id: candidateId,
+      customerCode: customerData.customerCode || existing?.customerCode,
+      name: customerData.name.trim(),
+      companyName: (customerData.companyName ?? existing?.companyName ?? customerData.name).trim(),
+      customerType: (customerData.customerType || existing?.customerType || 'Residential') as any,
+      phone: customerData.phone.trim(),
+      email: (customerData.email ?? existing?.email ?? '').trim(),
+      password: customerData.password || (existing ? undefined : `Cust@${Date.now().toString().slice(-6)}`),
+      siteAddress: (customerData.siteAddress ?? existing?.siteAddress ?? '').trim(),
+      city: (customerData.city ?? existing?.city ?? '').trim(),
+      state: (customerData.state ?? existing?.state ?? 'Gujarat').trim(),
+      pincode: (customerData.pincode ?? existing?.pincode ?? '').trim(),
+      gstNumber: (customerData.gstNumber ?? existing?.gstNumber ?? '').trim().toUpperCase(),
+      defaultGstRate: parsedDefaultGst !== null && Number.isFinite(parsedDefaultGst) ? parsedDefaultGst : null,
+      gstApplicable: customerData.gstApplicable !== undefined ? Boolean(customerData.gstApplicable) : (existing?.gstApplicable ?? true),
+      gstType: customerData.gstType || existing?.gstType || 'REGULAR',
+      electricityConsumerNo: (customerData.electricityConsumerNo ?? existing?.electricityConsumerNo ?? '').trim(),
+      sanctionedLoadKw: Number(customerData.sanctionedLoadKw ?? existing?.sanctionedLoadKw ?? 0) || 0,
+      status: customerData.status || existing?.status || 'ACTIVE',
+      activeProjectId: customerData.activeProjectId || existing?.activeProjectId,
+      createdAt: existing?.createdAt || now,
+      updatedAt: now
+    };
+
+    const committedCustomer = (await apiClient.saveCustomer(payload)) as Customer;
+    const savedCustomer: Customer = {
+      ...payload,
+      ...committedCustomer,
+      id: committedCustomer?.id || payload.id
+    };
+
+    const nextCustomers = [...this.getCustomers()];
+    const idx = nextCustomers.findIndex(c => c.id === savedCustomer.id);
+    if (idx >= 0) {
+      nextCustomers[idx] = savedCustomer;
+    } else {
+      nextCustomers.unshift(savedCustomer);
+    }
+    this.memStore.set(STORAGE_KEYS.CUSTOMERS, nextCustomers);
+
+    let createdProject: SolarProject | undefined;
+    if (options?.createDefaultProject && !existing) {
+      const cap = Number(options.capacityKw) || Number(savedCustomer.sanctionedLoadKw) || 5;
+      const val = Number(options.estimatedValue) || cap * 50000;
+      const projectId = `proj-${Date.now()}`;
+      const candidateProject: SolarProject = {
+        id: projectId,
+        projectCode: `SOL-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 900)}`,
+        customerId: savedCustomer.id,
+        customerName: savedCustomer.name,
+        title: `${cap} kW Solar Project - ${savedCustomer.name}`,
+        capacityKw: cap,
+        totalValue: val,
+        status: 'SURVEY',
+        currentStageKey: 'site_survey',
+        completionPercentage: 0,
+        progressPercentage: 0,
+        location: savedCustomer.city || savedCustomer.state || '',
+        assignedUsers: [],
+        siteAddress: savedCustomer.siteAddress || '',
+        city: savedCustomer.city || '',
+        startDate: now.split('T')[0],
+        expectedCompletionDate: new Date(Date.now() + 45 * 86400000).toISOString().split('T')[0],
+        stages: buildStandardWorkflowStages(projectId, cap, 'NEW'),
+        notes: `Created via Quick Customer Modal by ${options.createdByName || 'Accounts Team'} (${options.role || 'Staff'}).`,
+        createdAt: now,
+        updatedAt: now
+      };
+      const committedProj = await apiClient.saveProject(candidateProject).catch(() => null);
+      if (committedProj) {
+        createdProject = committedProj as SolarProject;
+        this.memStore.set(STORAGE_KEYS.PROJECTS, [createdProject, ...this.getProjects().filter(p => p.id !== createdProject!.id)]);
+      }
+    }
+
+    this.notifyStorageUpdated();
+    return { customer: savedCustomer, project: createdProject };
+  }
+
   deleteCustomer(id: string): void {
     const customers = this.getCustomers().filter(c => c.id !== id);
     this.memStore.set(STORAGE_KEYS.CUSTOMERS, customers);
@@ -3917,6 +4027,24 @@ class StorageService {
         ...committedMovements.reverse(),
         ...this.getStockMovements().filter(m => !committedIds.has(m.id))
       ]);
+    }
+
+    // Synchronize auto-created/updated BOM with Installation Charge in memory immediately
+    const linkedBom = (committedInvoice as any)?.linkedBom as BillOfMaterials | undefined;
+    if (linkedBom && linkedBom.id) {
+      const nextBoms = [...this.getBOMs()];
+      const bIdx = nextBoms.findIndex(b => b.id === linkedBom.id);
+      if (bIdx >= 0) {
+        nextBoms[bIdx] = linkedBom;
+      } else {
+        nextBoms.unshift(linkedBom);
+      }
+      this.memStore.set(STORAGE_KEYS.BOMS, nextBoms);
+    } else if (committedInvoice?.bomId) {
+      const bomsFromDb = await apiClient.getBOMs().catch(() => null);
+      if (Array.isArray(bomsFromDb)) {
+        this.memStore.set(STORAGE_KEYS.BOMS, bomsFromDb);
+      }
     }
 
     const nextInvoices = [...this.getSalesInvoices()];

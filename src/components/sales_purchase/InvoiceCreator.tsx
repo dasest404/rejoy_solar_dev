@@ -2,8 +2,11 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
-import { SalesInvoice, InvoiceLineItem, BankAccount } from '../../types/solar';
+import { SalesInvoice, InvoiceLineItem, BankAccount, Customer } from '../../types/solar';
 import { PrintPortal, triggerSafeWindowPrint } from '../common/PrintPortal';
+import { SearchableCustomerSelect } from '../common/SearchableCustomerSelect';
+import { QuickCustomerModal } from '../common/QuickCustomerModal';
+import { determineVendorSupplyType } from '../../utils/gstTaxUtils';
 import { numberToIndianWords } from '../../utils/indianNumberWords';
 import {
   FileText,
@@ -22,7 +25,10 @@ import {
   Mail,
   Pencil,
   CreditCard,
-  Landmark
+  Landmark,
+  UserPlus,
+  Wrench,
+  ShieldCheck
 } from 'lucide-react';
 
 type DraftInvoiceLineItem = Omit<InvoiceLineItem, 'id'> & { id?: string };
@@ -34,10 +40,38 @@ const PRESET_PAYMENT_TERMS = [
   'Advance Milestone'
 ];
 
+const isInstallationLineItem = (item: { sku?: string | null; description?: string | null }): boolean => {
+  const sku = String(item?.sku || '').trim().toUpperCase();
+  const desc = String(item?.description || '').trim().toLowerCase();
+  return sku === 'SVC-INSTALL' || desc === 'installation charge' || desc === 'installation charges';
+};
+
+const getEffectiveGstPercent = (inv: Pick<SalesInvoice, 'gstPercent' | 'subtotal' | 'taxAmount' | 'items'>): number => {
+  if (inv.gstPercent !== undefined && inv.gstPercent !== null && Number.isFinite(Number(inv.gstPercent))) {
+    return Number(inv.gstPercent);
+  }
+  const sub = Number(inv.subtotal || 0);
+  const tax = Number(inv.taxAmount || 0);
+  if (sub > 0 && tax >= 0) {
+    return Number(((tax / sub) * 100).toFixed(2));
+  }
+  if (Array.isArray(inv.items) && inv.items.length > 0) {
+    return Number(inv.items[0].taxRatePercent || 0);
+  }
+  return 0;
+};
+
 export const InvoiceCreator: React.FC = () => {
   const { refreshTrigger, triggerRefresh, showToast, openEmailModal } = useApp();
   const { currentUser, isAdmin, isCustomer, hasPermission } = useAuth();
   const canManageInvoices = !isCustomer && (isAdmin || hasPermission('finance.invoices'));
+  const roleNorm = String(currentUser?.role || '').trim().toUpperCase();
+  const canEditGst =
+    !isCustomer &&
+    (roleNorm === 'ADMIN' ||
+      roleNorm === 'SUPER ADMIN' ||
+      roleNorm === 'ACCOUNTANT' ||
+      roleNorm === 'ACCOUNTS MANAGER');
 
   const [localUpdateCounter, setLocalUpdateCounter] = useState(0);
   const [searchQuery, setSearchQuery] = useState('');
@@ -60,9 +94,18 @@ export const InvoiceCreator: React.FC = () => {
   const [isSaving, setIsSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
+  const [isQuickCustomerOpen, setIsQuickCustomerOpen] = useState(false);
+  const [quickCustomerPrefill, setQuickCustomerPrefill] = useState('');
 
   // Form states
   const [formCustomerId, setFormCustomerId] = useState('');
+  const [formCustomerGst, setFormCustomerGst] = useState('');
+  const [formCustomerState, setFormCustomerState] = useState('');
+  const [formCustomerAddress, setFormCustomerAddress] = useState('');
+  const [formCustomerConsumerNo, setFormCustomerConsumerNo] = useState('');
+  const [formCustomerSanctionedLoad, setFormCustomerSanctionedLoad] = useState<number>(0);
+  const [formSupplyType, setFormSupplyType] = useState<'INTRA_STATE' | 'INTER_STATE'>('INTRA_STATE');
+  const [formManualGstPercent, setFormManualGstPercent] = useState<string>('0');
   const [formProjectId, setFormProjectId] = useState('');
   const [formInvoiceType, setFormInvoiceType] =
     useState<SalesInvoice['invoiceType']>('TAX_INVOICE');
@@ -86,7 +129,7 @@ export const InvoiceCreator: React.FC = () => {
   const [itemHsn, setItemHsn] = useState('85414011');
   const [itemQty, setItemQty] = useState<number>(1);
   const [itemUnitPrice, setItemUnitPrice] = useState<number>(0);
-  const [itemTaxRate, setItemTaxRate] = useState<number>(12);
+  const [itemTaxRate, setItemTaxRate] = useState<number>(0);
 
   useEffect(() => {
     const handleStorageUpdate = () => setLocalUpdateCounter(c => c + 1);
@@ -179,11 +222,36 @@ export const InvoiceCreator: React.FC = () => {
     });
   }, [invoices, searchQuery, statusFilter]);
 
+  const selectedCustomer = useMemo(
+    () => customers.find(c => c.id === formCustomerId) || null,
+    [customers, formCustomerId]
+  );
+
+  const createDefaultInstallLineItem = (taxRate: number): DraftInvoiceLineItem => ({
+    id: `ili-install-${Date.now()}`,
+    sku: 'SVC-INSTALL',
+    description: 'Installation Charge',
+    hsnCode: '9954',
+    quantity: 1,
+    unit: 'LS',
+    unitPrice: 0,
+    taxRatePercent: taxRate,
+    taxAmount: 0,
+    totalAmount: 0
+  });
+
   const resetInvoiceForm = () => {
     const todayStr = new Date().toISOString().slice(0, 10);
     const dueStr = new Date(Date.now() + 15 * 86400000).toISOString().slice(0, 10);
     setEditingInvoice(null);
     setFormCustomerId('');
+    setFormCustomerGst('');
+    setFormCustomerState('');
+    setFormCustomerAddress('');
+    setFormCustomerConsumerNo('');
+    setFormCustomerSanctionedLoad(0);
+    setFormSupplyType('INTRA_STATE');
+    setFormManualGstPercent('0');
     setFormProjectId('');
     setFormInvoiceType('TAX_INVOICE');
     setFormStatus('ISSUED');
@@ -197,14 +265,16 @@ export const InvoiceCreator: React.FC = () => {
     setFormPaymentReference('');
     const primaryBank = bankAccounts.find(b => b.isPrimary) || bankAccounts[0];
     setFormBankAccountId(primaryBank?.id || '');
-    setLineItems([]);
+    setLineItems([createDefaultInstallLineItem(0)]);
     setSelectedProductId('');
     setCustomItemDesc('');
     setItemHsn('85414011');
     setItemQty(1);
     setItemUnitPrice(0);
-    setItemTaxRate(12);
+    setItemTaxRate(0);
     setFormError(null);
+    setIsQuickCustomerOpen(false);
+    setQuickCustomerPrefill('');
   };
 
   const openCreateModal = () => {
@@ -214,9 +284,44 @@ export const InvoiceCreator: React.FC = () => {
 
   const openEditModal = (inv: SalesInvoice) => {
     const fallbackToday = new Date().toISOString().slice(0, 10);
+    const matchedCust = customers.find(c => c.id === inv.customerId) || null;
     setViewingInvoiceId(null);
     setEditingInvoice(inv);
     setFormCustomerId(inv.customerId || '');
+    setFormCustomerGst(inv.customerGst || matchedCust?.gstNumber || '');
+    setFormCustomerState(inv.customerState || matchedCust?.state || '');
+    setFormCustomerAddress(inv.customerAddress || matchedCust?.siteAddress || '');
+    setFormCustomerConsumerNo(
+      inv.customerElectricityConsumerNo || matchedCust?.electricityConsumerNo || ''
+    );
+    setFormCustomerSanctionedLoad(
+      Number(inv.customerSanctionedLoadKw ?? matchedCust?.sanctionedLoadKw ?? 0) || 0
+    );
+
+    const inferredSupplyType: 'INTRA_STATE' | 'INTER_STATE' =
+      inv.supplyType === 'INTER_STATE' ||
+      (Number(inv.igstAmount || 0) > 0 && Number(inv.cgstAmount || 0) <= 0)
+        ? 'INTER_STATE'
+        : 'INTRA_STATE';
+    setFormSupplyType(inferredSupplyType);
+
+    // Deduplicate Installation Charge rows if legacy data had >1
+    const rawItems = Array.isArray(inv.items) ? inv.items : [];
+    let seenInstall = false;
+    const cleanedItems: DraftInvoiceLineItem[] = [];
+    for (const it of rawItems) {
+      if (isInstallationLineItem(it)) {
+        if (seenInstall) continue;
+        seenInstall = true;
+        cleanedItems.push({ ...it, sku: it.sku || 'SVC-INSTALL', description: 'Installation Charge' });
+      } else {
+        cleanedItems.push({ ...it });
+      }
+    }
+
+    const effectiveGst = getEffectiveGstPercent(inv);
+    setFormManualGstPercent(String(effectiveGst));
+    setItemTaxRate(effectiveGst);
     setFormProjectId(inv.projectId || '');
     setFormInvoiceType(inv.invoiceType || 'TAX_INVOICE');
     setFormStatus(inv.status || 'ISSUED');
@@ -225,18 +330,21 @@ export const InvoiceCreator: React.FC = () => {
     setFormPaymentTerms(inv.paymentTerms || '15 Days Net');
     setFormNotes(inv.notes || '');
     setFormDeductStock(Boolean(inv.deductStock));
-    setFormBankAccountId(inv.bankAccountId || bankAccounts.find(b => b.isPrimary)?.id || bankAccounts[0]?.id || '');
+    setFormBankAccountId(
+      inv.bankAccountId || bankAccounts.find(b => b.isPrimary)?.id || bankAccounts[0]?.id || ''
+    );
     setFormInitialPaidAmount(Number(inv.paidAmount || 0));
     setFormPaymentMode('Bank NEFT/RTGS');
     setFormPaymentReference('');
-    setLineItems((inv.items || []).map(it => ({ ...it })));
+    setLineItems(cleanedItems);
     setSelectedProductId('');
     setCustomItemDesc('');
     setItemHsn('85414011');
     setItemQty(1);
     setItemUnitPrice(0);
-    setItemTaxRate(12);
     setFormError(null);
+    setIsQuickCustomerOpen(false);
+    setQuickCustomerPrefill('');
     setIsFormModalOpen(true);
   };
 
@@ -246,7 +354,96 @@ export const InvoiceCreator: React.FC = () => {
     resetInvoiceForm();
   };
 
-  // When a product is selected in line item builder
+  const applyGstRateToAllItems = (rate: number) => {
+    const safeRate = Math.min(100, Math.max(0, Number.isFinite(rate) ? rate : 0));
+    setItemTaxRate(safeRate);
+    setLineItems(prev =>
+      prev.map(it => {
+        const qty = Number(it.quantity) || 0;
+        const price = Number(it.unitPrice) || 0;
+        const baseAmount = qty * price;
+        const taxAmt = Number(((baseAmount * safeRate) / 100).toFixed(2));
+        const totalAmt = Number((baseAmount + taxAmt).toFixed(2));
+        return {
+          ...it,
+          taxRatePercent: safeRate,
+          taxAmount: taxAmt,
+          totalAmount: totalAmt
+        };
+      })
+    );
+  };
+
+  const handleSelectCustomer = (cust: Customer | null) => {
+    setFormError(null);
+    if (!cust) {
+      setFormCustomerId('');
+      setFormCustomerGst('');
+      setFormCustomerState('');
+      setFormCustomerAddress('');
+      setFormCustomerConsumerNo('');
+      setFormCustomerSanctionedLoad(0);
+      setFormSupplyType('INTRA_STATE');
+      return;
+    }
+
+    setFormCustomerId(cust.id);
+    setFormCustomerGst(cust.gstNumber || '');
+    setFormCustomerState(cust.state || '');
+    const fullAddress =
+      [cust.siteAddress, cust.city, cust.state, cust.pincode].filter(Boolean).join(', ') ||
+      cust.siteAddress ||
+      '';
+    setFormCustomerAddress(fullAddress);
+    setFormCustomerConsumerNo(cust.electricityConsumerNo || '');
+    setFormCustomerSanctionedLoad(Number(cust.sanctionedLoadKw || 0) || 0);
+
+    const supplyRes = determineVendorSupplyType({
+      companyGst: settings.companyGst,
+      companyAddress: settings.companyAddress,
+      vendorState: cust.state,
+      vendorGst: cust.gstNumber,
+      vendorAddress: fullAddress
+    });
+    setFormSupplyType(supplyRes.supplyType);
+
+    // Auto-match customer's project if none or mismatched
+    const matchingProj = projects.find(
+      p =>
+        p.customerId === cust.id ||
+        (p.customerName || '').trim().toLowerCase() === cust.name.trim().toLowerCase()
+    );
+    if (!formProjectId || (formProjectId && !projects.some(p => p.id === formProjectId && p.customerId === cust.id))) {
+      setFormProjectId(cust.activeProjectId || matchingProj?.id || '');
+    }
+
+    // Apply customer GST configuration if present (or 0 if EXEMPT / non-GST)
+    let configuredRate: number | null = null;
+    if (cust.gstType === 'EXEMPT' || cust.gstApplicable === false) {
+      configuredRate = 0;
+    } else if (
+      cust.defaultGstRate !== undefined &&
+      cust.defaultGstRate !== null &&
+      Number.isFinite(Number(cust.defaultGstRate))
+    ) {
+      configuredRate = Math.min(100, Math.max(0, Number(cust.defaultGstRate)));
+    }
+
+    if (configuredRate !== null) {
+      setFormManualGstPercent(String(configuredRate));
+      applyGstRateToAllItems(configuredRate);
+    }
+  };
+
+  const handleManualGstInput = (raw: string) => {
+    setFormManualGstPercent(raw);
+    if (raw.trim() === '') return;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed) || parsed < 0 || parsed > 100) return;
+    applyGstRateToAllItems(parsed);
+  };
+
+  // When a product is selected in line item builder — respect current manual GST configuration rather than hardcoding 12%
   const handleProductSelect = (prodId: string) => {
     setSelectedProductId(prodId);
     if (!prodId) return;
@@ -255,11 +452,18 @@ export const InvoiceCreator: React.FC = () => {
       setCustomItemDesc(prod.name);
       setItemHsn(prod.hsnCode || '85414011');
       setItemUnitPrice(prod.sellingPrice || prod.unitPrice || 0);
-      const prodGst =
-        prod.gstRate !== undefined && prod.gstRate !== null && Number.isFinite(Number(prod.gstRate))
-          ? Number(prod.gstRate)
-          : 12;
-      setItemTaxRate(prodGst);
+      if (
+        formManualGstPercent.trim() !== '' &&
+        Number.isFinite(Number(formManualGstPercent))
+      ) {
+        setItemTaxRate(Number(formManualGstPercent));
+      } else if (
+        prod.gstRate !== undefined &&
+        prod.gstRate !== null &&
+        Number.isFinite(Number(prod.gstRate))
+      ) {
+        setItemTaxRate(Number(prod.gstRate));
+      }
     }
   };
 
@@ -273,20 +477,49 @@ export const InvoiceCreator: React.FC = () => {
       return;
     }
 
+    const effectiveRate = canEditGst
+      ? Number.isFinite(Number(itemTaxRate))
+        ? Math.min(100, Math.max(0, Number(itemTaxRate)))
+        : 0
+      : Number(formManualGstPercent || itemTaxRate || 0);
+    const prod = products.find(p => p.id === selectedProductId);
+
+    const candidateInstall = isInstallationLineItem({
+      sku: prod?.sku,
+      description: customItemDesc.trim()
+    });
+
     const baseAmount = itemQty * itemUnitPrice;
-    const taxAmt = Number(((baseAmount * itemTaxRate) / 100).toFixed(2));
+    const taxAmt = Number(((baseAmount * effectiveRate) / 100).toFixed(2));
     const totalAmt = Number((baseAmount + taxAmt).toFixed(2));
 
-    const prod = products.find(p => p.id === selectedProductId);
+    if (candidateInstall) {
+      const existingInstallIdx = lineItems.findIndex(it => isInstallationLineItem(it));
+      if (existingInstallIdx >= 0) {
+        // Update existing Installation Charge rather than duplicating
+        handleUpdateLineItem(existingInstallIdx, {
+          quantity: itemQty,
+          unitPrice: itemUnitPrice,
+          taxRatePercent: effectiveRate
+        });
+        showToast('Updated existing Installation Charge line item (duplicates prevented).', 'info');
+        setSelectedProductId('');
+        setCustomItemDesc('');
+        setItemQty(1);
+        setItemUnitPrice(0);
+        return;
+      }
+    }
 
     const newItem: DraftInvoiceLineItem = {
       productId: prod?.id,
-      description: customItemDesc.trim(),
-      hsnCode: itemHsn.trim(),
+      sku: candidateInstall ? 'SVC-INSTALL' : prod?.sku,
+      description: candidateInstall ? 'Installation Charge' : customItemDesc.trim(),
+      hsnCode: candidateInstall ? '9954' : itemHsn.trim(),
       quantity: itemQty,
-      unit: prod?.unit || 'NOS',
+      unit: candidateInstall ? 'LS' : prod?.unit || 'NOS',
       unitPrice: itemUnitPrice,
-      taxRatePercent: itemTaxRate,
+      taxRatePercent: effectiveRate,
       taxAmount: taxAmt,
       totalAmount: totalAmt
     };
@@ -296,20 +529,26 @@ export const InvoiceCreator: React.FC = () => {
     setCustomItemDesc('');
     setItemQty(1);
     setItemUnitPrice(0);
-    setItemTaxRate(12);
+    const fallbackRate =
+      formManualGstPercent.trim() !== '' && Number.isFinite(Number(formManualGstPercent))
+        ? Number(formManualGstPercent)
+        : effectiveRate;
+    setItemTaxRate(fallbackRate);
   };
 
   const handleUpdateLineItem = (index: number, patch: Partial<DraftInvoiceLineItem>) => {
-    setLineItems(prev =>
-      prev.map((it, i) => {
+    setLineItems(prev => {
+      const updated = prev.map((it, i) => {
         if (i !== index) return it;
         const nextQty = patch.quantity !== undefined ? patch.quantity : it.quantity;
         const nextPrice = patch.unitPrice !== undefined ? patch.unitPrice : it.unitPrice;
         const nextTaxRate =
           patch.taxRatePercent !== undefined ? patch.taxRatePercent : it.taxRatePercent;
         const safeQty = Number.isFinite(Number(nextQty)) ? Number(nextQty) : 0;
-        const safePrice = Number.isFinite(Number(nextPrice)) ? Number(nextPrice) : 0;
-        const safeTaxRate = Number.isFinite(Number(nextTaxRate)) ? Number(nextTaxRate) : 0;
+        const safePrice = Number.isFinite(Number(nextPrice)) ? Math.max(0, Number(nextPrice)) : 0;
+        const safeTaxRate = Number.isFinite(Number(nextTaxRate))
+          ? Math.min(100, Math.max(0, Number(nextTaxRate)))
+          : 0;
         const baseAmount = safeQty * safePrice;
         const taxAmt = Number(((baseAmount * safeTaxRate) / 100).toFixed(2));
         const totalAmt = Number((baseAmount + taxAmt).toFixed(2));
@@ -322,13 +561,80 @@ export const InvoiceCreator: React.FC = () => {
           taxAmount: taxAmt,
           totalAmount: totalAmt
         };
-      })
-    );
+      });
+
+      if (patch.taxRatePercent !== undefined) {
+        const distinctRates = new Set(updated.map(u => Number(u.taxRatePercent || 0)));
+        if (distinctRates.size === 1) {
+          setFormManualGstPercent(String(Array.from(distinctRates)[0]));
+        } else {
+          setFormManualGstPercent('');
+        }
+      }
+      return updated;
+    });
+  };
+
+  const handleInstallationChargeAmountChange = (rawAmount: string) => {
+    if (!canManageInvoices) return;
+    const numeric = rawAmount === '' ? 0 : Math.max(0, Number(rawAmount));
+    const safePrice = Number.isFinite(numeric) ? numeric : 0;
+    const activeRate =
+      formManualGstPercent.trim() !== '' && Number.isFinite(Number(formManualGstPercent))
+        ? Math.min(100, Math.max(0, Number(formManualGstPercent)))
+        : Number(itemTaxRate || 0);
+
+    setLineItems(prev => {
+      const idx = prev.findIndex(it => isInstallationLineItem(it));
+      if (idx >= 0) {
+        return prev.map((it, i) => {
+          if (i !== idx) return it;
+          const qty = Number(it.quantity) > 0 ? Number(it.quantity) : 1;
+          const perUnitPrice = Number((safePrice / qty).toFixed(2));
+          const rate = Number.isFinite(Number(it.taxRatePercent))
+            ? Number(it.taxRatePercent)
+            : activeRate;
+          const baseAmount = qty * perUnitPrice;
+          const taxAmt = Number(((baseAmount * rate) / 100).toFixed(2));
+          const totalAmt = Number((baseAmount + taxAmt).toFixed(2));
+          return {
+            ...it,
+            sku: 'SVC-INSTALL',
+            description: 'Installation Charge',
+            unitPrice: perUnitPrice,
+            taxAmount: taxAmt,
+            totalAmount: totalAmt
+          };
+        });
+      }
+      const taxAmt = Number(((safePrice * activeRate) / 100).toFixed(2));
+      return [
+        ...prev,
+        {
+          id: `ili-install-${Date.now()}`,
+          sku: 'SVC-INSTALL',
+          description: 'Installation Charge',
+          hsnCode: '9954',
+          quantity: 1,
+          unit: 'LS',
+          unitPrice: safePrice,
+          taxRatePercent: activeRate,
+          taxAmount: taxAmt,
+          totalAmount: Number((safePrice + taxAmt).toFixed(2))
+        }
+      ];
+    });
   };
 
   const handleRemoveLineItem = (index: number) => {
     setLineItems(prev => prev.filter((_, i) => i !== index));
   };
+
+  const installationChargeAmount = useMemo(() => {
+    const installRow = lineItems.find(it => isInstallationLineItem(it));
+    if (!installRow) return 0;
+    return Number(((Number(installRow.quantity) || 0) * (Number(installRow.unitPrice) || 0)).toFixed(2));
+  }, [lineItems]);
 
   const formSubtotal = useMemo(() => {
     return Number(
@@ -343,6 +649,22 @@ export const InvoiceCreator: React.FC = () => {
       lineItems.reduce((acc, it) => acc + (Number(it.taxAmount) || 0), 0).toFixed(2)
     );
   }, [lineItems]);
+
+  const formEffectiveGstPercent = useMemo(() => {
+    if (formManualGstPercent.trim() !== '' && Number.isFinite(Number(formManualGstPercent))) {
+      return Number(formManualGstPercent);
+    }
+    if (formSubtotal > 0) {
+      return Number(((formTaxTotal / formSubtotal) * 100).toFixed(2));
+    }
+    return 0;
+  }, [formManualGstPercent, formSubtotal, formTaxTotal]);
+
+  const formCgstAmount =
+    formSupplyType === 'INTER_STATE' ? 0 : Number((formTaxTotal / 2).toFixed(2));
+  const formSgstAmount =
+    formSupplyType === 'INTER_STATE' ? 0 : Number((formTaxTotal - formCgstAmount).toFixed(2));
+  const formIgstAmount = formSupplyType === 'INTER_STATE' ? formTaxTotal : 0;
 
   const formGrandTotal = Number((formSubtotal + formTaxTotal).toFixed(2));
 
@@ -387,6 +709,62 @@ export const InvoiceCreator: React.FC = () => {
       }
     }
 
+    // Ensure deduplicated Installation Charge item is always present once on every saved Sales Invoice
+    let seenInstallRow = false;
+    const normalizedLineItems: InvoiceLineItem[] = [];
+    lineItems.forEach((it, idx) => {
+      const qty = Number(it.quantity) || 0;
+      const price = Number(it.unitPrice) || 0;
+      const rate = Number.isFinite(Number(it.taxRatePercent)) ? Number(it.taxRatePercent) : 0;
+      const baseAmt = qty * price;
+      const tAmt = Number(((baseAmt * rate) / 100).toFixed(2));
+      const row: InvoiceLineItem = {
+        ...it,
+        id: it.id || `ili-${Date.now()}-${idx}`,
+        sku: isInstallationLineItem(it) ? 'SVC-INSTALL' : it.sku,
+        description: isInstallationLineItem(it) ? 'Installation Charge' : it.description,
+        quantity: qty,
+        unitPrice: price,
+        taxRatePercent: rate,
+        taxAmount: tAmt,
+        totalAmount: Number((baseAmt + tAmt).toFixed(2))
+      };
+      if (isInstallationLineItem(row)) {
+        if (!seenInstallRow) {
+          seenInstallRow = true;
+          normalizedLineItems.push(row);
+        }
+      } else {
+        normalizedLineItems.push(row);
+      }
+    });
+
+    if (!seenInstallRow) {
+      normalizedLineItems.push({
+        id: `ili-install-${Date.now()}`,
+        sku: 'SVC-INSTALL',
+        description: 'Installation Charge',
+        hsnCode: '9954',
+        quantity: 1,
+        unit: 'LS',
+        unitPrice: 0,
+        taxRatePercent: formEffectiveGstPercent,
+        taxAmount: 0,
+        totalAmount: 0
+      });
+    }
+
+    const finalSubtotal = Number(
+      normalizedLineItems.reduce((acc, it) => acc + it.quantity * it.unitPrice, 0).toFixed(2)
+    );
+    const finalTaxTotal = Number(
+      normalizedLineItems.reduce((acc, it) => acc + it.taxAmount, 0).toFixed(2)
+    );
+    const finalGrandTotal = Number((finalSubtotal + finalTaxTotal).toFixed(2));
+    const finalInstallCharge = normalizedLineItems
+      .filter(it => isInstallationLineItem(it))
+      .reduce((acc, it) => acc + it.quantity * it.unitPrice, 0);
+
     const customer = customers.find(c => c.id === formCustomerId);
     const project = projects.find(p => p.id === formProjectId);
     const now = new Date().toISOString();
@@ -395,7 +773,7 @@ export const InvoiceCreator: React.FC = () => {
     const existingPaid = Number(editingInvoice?.paidAmount ?? 0);
     const existingReturned = Number(editingInvoice?.returnedAmount ?? 0);
     const existingRefunded = Number(editingInvoice?.refundedAmount ?? 0);
-    const maxPayable = Math.max(0, Number((formGrandTotal - existingReturned + existingRefunded).toFixed(2)));
+    const maxPayable = Math.max(0, Number((finalGrandTotal - existingReturned + existingRefunded).toFixed(2)));
     let requestedPaid = existingPaid;
     if (formStatus === 'PAID') {
       requestedPaid = Math.max(existingPaid, maxPayable);
@@ -428,14 +806,12 @@ export const InvoiceCreator: React.FC = () => {
     const nextBalanceAmount =
       formStatus === 'PAID'
         ? 0
-        : Math.max(0, Number((formGrandTotal - existingReturned - netPaid).toFixed(2)));
+        : Math.max(0, Number((finalGrandTotal - existingReturned - netPaid).toFixed(2)));
 
-    const isInterState =
-      Boolean(editingInvoice?.igstAmount && editingInvoice.igstAmount > 0) &&
-      !(editingInvoice?.cgstAmount && editingInvoice.cgstAmount > 0);
-    const nextIgst = isInterState ? formTaxTotal : 0;
-    const nextCgst = isInterState ? 0 : Number((formTaxTotal / 2).toFixed(2));
-    const nextSgst = isInterState ? 0 : Number((formTaxTotal - nextCgst).toFixed(2));
+    const isInterState = formSupplyType === 'INTER_STATE';
+    const nextIgst = isInterState ? finalTaxTotal : 0;
+    const nextCgst = isInterState ? 0 : Number((finalTaxTotal / 2).toFixed(2));
+    const nextSgst = isInterState ? 0 : Number((finalTaxTotal - nextCgst).toFixed(2));
 
     const alreadyDeducted = Boolean(editingInvoice?.stockDeducted);
     const canDeductNow =
@@ -452,12 +828,28 @@ export const InvoiceCreator: React.FC = () => {
       invoiceType: formInvoiceType,
       customerId: formCustomerId || editingInvoice?.customerId || '',
       customerName: customer?.name || editingInvoice?.customerName || 'Valued Customer',
-      customerGst: customer?.gstNumber || editingInvoice?.customerGst || 'Unregistered',
-      customerAddress: customer?.siteAddress || editingInvoice?.customerAddress || '',
+      customerGst: formCustomerGst || customer?.gstNumber || editingInvoice?.customerGst || 'Unregistered',
+      customerAddress:
+        formCustomerAddress || customer?.siteAddress || editingInvoice?.customerAddress || '',
+      customerState: formCustomerState || customer?.state || editingInvoice?.customerState || '',
+      customerElectricityConsumerNo:
+        formCustomerConsumerNo ||
+        customer?.electricityConsumerNo ||
+        editingInvoice?.customerElectricityConsumerNo ||
+        '',
+      customerSanctionedLoadKw:
+        Number(
+          formCustomerSanctionedLoad ??
+            customer?.sanctionedLoadKw ??
+            editingInvoice?.customerSanctionedLoadKw ??
+            0
+        ) || 0,
+      supplyType: formSupplyType,
       projectId: formProjectId || '',
       projectTitle: formProjectId
         ? project?.title || editingInvoice?.projectTitle || ''
         : '',
+      bomId: editingInvoice?.bomId,
       invoiceDate: formInvoiceDate,
       dueDate: formDueDate,
       status: formStatus as SalesInvoice['status'],
@@ -483,13 +875,15 @@ export const InvoiceCreator: React.FC = () => {
       einvoiceStatus: editingInvoice?.einvoiceStatus,
       deductStock: alreadyDeducted ? true : formDeductStock,
       stockDeducted: alreadyDeducted,
-      items: lineItems.map((it, idx) => ({
-        ...it,
-        id: it.id || `ili-${Date.now()}-${idx}`
-      })),
-      subtotal: formSubtotal,
-      taxAmount: formTaxTotal,
-      totalAmount: formGrandTotal,
+      items: normalizedLineItems,
+      subtotal: finalSubtotal,
+      gstPercent:
+        formManualGstPercent.trim() !== '' && Number.isFinite(Number(formManualGstPercent))
+          ? Number(formManualGstPercent)
+          : formEffectiveGstPercent,
+      taxAmount: finalTaxTotal,
+      installationCharge: Number(finalInstallCharge.toFixed(2)),
+      totalAmount: finalGrandTotal,
       createdAt: editingInvoice?.createdAt || now,
       updatedAt: now
     };
@@ -616,8 +1010,6 @@ export const InvoiceCreator: React.FC = () => {
     }
   };
 
-  const hasLegacyCustomerOption =
-    Boolean(editingInvoice && formCustomerId) && !customers.some(c => c.id === formCustomerId);
   const hasLegacyProjectOption =
     Boolean(editingInvoice && formProjectId) && !projects.some(p => p.id === formProjectId);
   const hasCustomPaymentTerm =
@@ -946,30 +1338,36 @@ export const InvoiceCreator: React.FC = () => {
                 </div>
               )}
 
-              {/* Customer & Project */}
+              {/* Customer (Searchable + Quick Add) & Project */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    Customer *
-                  </label>
-                  <select
-                    required
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <label className="block text-xs font-bold text-slate-700">
+                      Customer <span className="text-red-500">*</span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuickCustomerPrefill('');
+                        setIsQuickCustomerOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 bg-amber-500 hover:bg-amber-600 text-white rounded-md text-[11px] font-semibold transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <UserPlus className="w-3 h-3" />
+                      + Add New Customer
+                    </button>
+                  </div>
+                  <SearchableCustomerSelect
+                    id="invoice-customer-select"
                     value={formCustomerId}
-                    onChange={e => setFormCustomerId(e.target.value)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
-                  >
-                    <option value="">-- Choose Customer --</option>
-                    {hasLegacyCustomerOption && editingInvoice && (
-                      <option value={formCustomerId}>
-                        {editingInvoice.customerName} ({editingInvoice.customerGst || 'Legacy'})
-                      </option>
-                    )}
-                    {customers.map(c => (
-                      <option key={c.id} value={c.id}>
-                        {c.name} ({c.gstNumber ? `GST: ${c.gstNumber}` : 'Individual'})
-                      </option>
-                    ))}
-                  </select>
+                    customers={customers}
+                    onChange={handleSelectCustomer}
+                    onOpenAddModal={prefill => {
+                      setQuickCustomerPrefill(prefill || '');
+                      setIsQuickCustomerOpen(true);
+                    }}
+                    placeholder="Search customer by name, company, phone, code, or GSTIN..."
+                  />
                 </div>
 
                 <div>
@@ -979,7 +1377,7 @@ export const InvoiceCreator: React.FC = () => {
                   <select
                     value={formProjectId}
                     onChange={e => setFormProjectId(e.target.value)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+                    className="w-full px-3 py-2 text-xs bg-white text-slate-900 border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
                   >
                     <option value="">-- None / General Supply --</option>
                     {hasLegacyProjectOption && editingInvoice && (
@@ -995,6 +1393,69 @@ export const InvoiceCreator: React.FC = () => {
                   </select>
                 </div>
               </div>
+
+              {/* Customer GST Configuration & Connectivity Summary */}
+              {(selectedCustomer || editingInvoice) && (
+                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+                  <div>
+                    <span className="text-[10px] font-bold text-slate-400 uppercase block">
+                      GST Registration / GSTIN
+                    </span>
+                    <span className="font-semibold text-slate-800 font-mono block truncate">
+                      {formCustomerGst || 'Unregistered'}
+                    </span>
+                    <span className="text-[10px] text-emerald-700 font-medium">
+                      {selectedCustomer?.gstType || 'REGULAR'}
+                      {selectedCustomer?.gstApplicable === false ? ' · Non-GST' : ''}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-bold text-slate-400 uppercase block">
+                      State &amp; Supply Mode
+                    </span>
+                    <span className="font-semibold text-slate-800 block">
+                      {formCustomerState || 'Not Specified'}
+                    </span>
+                    <select
+                      value={formSupplyType}
+                      disabled={!canEditGst}
+                      onChange={e =>
+                        setFormSupplyType(e.target.value as 'INTRA_STATE' | 'INTER_STATE')
+                      }
+                      className="mt-0.5 text-[11px] font-semibold bg-white text-slate-800 border border-slate-300 rounded px-1.5 py-0.5 disabled:opacity-70"
+                    >
+                      <option value="INTRA_STATE">Intra-State (CGST + SGST)</option>
+                      <option value="INTER_STATE">Inter-State (IGST)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-bold text-slate-400 uppercase block">
+                      Consumer No.
+                    </span>
+                    <span className="font-mono font-semibold text-slate-800">
+                      {formCustomerConsumerNo || '—'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-bold text-slate-400 uppercase block">
+                      Sanctioned Load
+                    </span>
+                    <span className="font-semibold text-slate-800 tabular-nums">
+                      {formCustomerSanctionedLoad > 0 ? `${formCustomerSanctionedLoad} kW` : '—'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[10px] font-bold text-slate-400 uppercase block">
+                      Linked BOM Sync
+                    </span>
+                    <span className="font-semibold text-amber-700">
+                      {editingInvoice?.bomId
+                        ? `Linked (${editingInvoice.bomId})`
+                        : 'Auto-creates BOM w/ Install Charge'}
+                    </span>
+                  </div>
+                </div>
+              )}
 
               {/* Type, Status, Dates & Terms */}
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
@@ -1080,6 +1541,70 @@ export const InvoiceCreator: React.FC = () => {
                 </div>
               </div>
 
+              {/* Installation Charge & Manual GST Configuration Panel */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* Auto Installation Charge Sync Box */}
+                <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-3.5 flex flex-col justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
+                      <Wrench className="w-4 h-4 text-amber-600" />
+                      <span>Installation Charge (Auto-Synced to BOM)</span>
+                    </div>
+                    <span className="text-[10px] font-semibold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
+                      1 Entry / BOM
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-bold text-slate-600">₹</span>
+                    <input
+                      type="number"
+                      min={0}
+                      step="0.01"
+                      disabled={!canManageInvoices}
+                      value={installationChargeAmount}
+                      onChange={e => handleInstallationChargeAmountChange(e.target.value)}
+                      placeholder="Enter installation charge amount (₹)"
+                      className="flex-1 px-3 py-1.5 text-sm font-mono font-bold bg-white text-slate-900 border border-amber-300 rounded-lg tabular-nums focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                    />
+                  </div>
+                  <p className="text-[11px] text-amber-900/80">
+                    Automatically creates/updates a single <strong>Installation Charge</strong> item in the linked Bill of Materials without duplicates.
+                  </p>
+                </div>
+
+                {/* Manual GST % Configuration Box */}
+                <div className="bg-purple-50/60 border border-purple-200 rounded-xl p-3.5 flex flex-col justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-bold text-purple-950">
+                      <ShieldCheck className="w-4 h-4 text-purple-600" />
+                      <span>Manual GST Configuration (%)</span>
+                    </div>
+                    <span className="text-[10px] font-semibold text-purple-800 bg-purple-100 px-1.5 py-0.5 rounded">
+                      {canEditGst ? 'Admin / Accountant Editable' : 'Read-Only'}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step="0.01"
+                      disabled={!canEditGst}
+                      value={formManualGstPercent}
+                      onChange={e => handleManualGstInput(e.target.value)}
+                      placeholder="e.g. 0, 5, 13.8, 18"
+                      className="flex-1 px-3 py-1.5 text-sm font-mono font-bold bg-white text-slate-900 border border-purple-300 rounded-lg tabular-nums disabled:bg-slate-100 disabled:text-slate-600 focus:outline-none focus:ring-2 focus:ring-purple-500/20"
+                    />
+                    <span className="text-xs font-bold text-purple-800">% GST</span>
+                  </div>
+                  <p className="text-[11px] text-purple-900/80">
+                    {canEditGst
+                      ? 'Enter any GST % manually (including 0%). Totals and line items recalculate immediately.'
+                      : 'GST % is controlled by Admin / Accounts Manager and customer configuration.'}
+                  </p>
+                </div>
+              </div>
+
               {/* Line Items Section */}
               <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/70 space-y-4">
                 <div className="flex items-center justify-between">
@@ -1099,7 +1624,7 @@ export const InvoiceCreator: React.FC = () => {
                     <select
                       value={selectedProductId}
                       onChange={e => handleProductSelect(e.target.value)}
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                      className="w-full px-3 py-1.5 text-xs bg-white text-slate-900 border border-slate-300 rounded-lg"
                     >
                       <option value="">-- Or type manual description below --</option>
                       {products.map(p => (
@@ -1119,7 +1644,7 @@ export const InvoiceCreator: React.FC = () => {
                       placeholder="e.g. 540W Modules Supply or Milestone 1"
                       value={customItemDesc}
                       onChange={e => setCustomItemDesc(e.target.value)}
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                      className="w-full px-3 py-1.5 text-xs bg-white text-slate-900 border border-slate-300 rounded-lg"
                     />
                   </div>
 
@@ -1131,7 +1656,7 @@ export const InvoiceCreator: React.FC = () => {
                       type="text"
                       value={itemHsn}
                       onChange={e => setItemHsn(e.target.value)}
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                      className="w-full px-3 py-1.5 text-xs bg-white text-slate-900 border border-slate-300 rounded-lg"
                     />
                   </div>
 
@@ -1139,24 +1664,22 @@ export const InvoiceCreator: React.FC = () => {
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                       GST Rate %
                     </label>
-                    <select
+                    <input
+                      type="number"
+                      min={0}
+                      max={100}
+                      step="0.01"
+                      disabled={!canEditGst}
                       value={itemTaxRate}
-                      onChange={e => setItemTaxRate(Number(e.target.value))}
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
-                    >
-                      {Array.from(new Set([0, 5, 12, 18, 28, itemTaxRate]))
-                        .filter(r => Number.isFinite(r) && r >= 0 && r <= 100)
-                        .sort((a, b) => a - b)
-                        .map(rate => (
-                          <option key={rate} value={rate}>
-                            {rate === 12
-                              ? '12% (Solar Modules)'
-                              : rate === 18
-                              ? '18% (Inverters / Services)'
-                              : `${rate}%`}
-                          </option>
-                        ))}
-                    </select>
+                      onChange={e =>
+                        setItemTaxRate(
+                          e.target.value === ''
+                            ? 0
+                            : Math.min(100, Math.max(0, Number(e.target.value) || 0))
+                        )
+                      }
+                      className="w-full px-3 py-1.5 text-xs bg-white text-slate-900 border border-slate-300 rounded-lg font-mono tabular-nums disabled:bg-slate-100 disabled:text-slate-500"
+                    />
                   </div>
                 </div>
 
@@ -1171,7 +1694,7 @@ export const InvoiceCreator: React.FC = () => {
                       min="0.01"
                       value={itemQty}
                       onChange={e => setItemQty(Number(e.target.value))}
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                      className="w-full px-3 py-1.5 text-xs bg-white text-slate-900 border border-slate-300 rounded-lg tabular-nums"
                     />
                   </div>
 
@@ -1185,7 +1708,7 @@ export const InvoiceCreator: React.FC = () => {
                       min="0"
                       value={itemUnitPrice}
                       onChange={e => setItemUnitPrice(Number(e.target.value))}
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                      className="w-full px-3 py-1.5 text-xs bg-white text-slate-900 border border-slate-300 rounded-lg tabular-nums"
                     />
                   </div>
 
@@ -1210,24 +1733,39 @@ export const InvoiceCreator: React.FC = () => {
                         <th className="p-2.5 text-center w-24">HSN</th>
                         <th className="p-2.5 text-center w-24">Qty</th>
                         <th className="p-2.5 text-right w-28">Unit Price (₹)</th>
-                        <th className="p-2.5 text-center w-20">GST %</th>
+                        <th className="p-2.5 text-center w-24">GST %</th>
                         <th className="p-2.5 text-right w-24">Tax (₹)</th>
                         <th className="p-2.5 text-right w-28">Total (₹)</th>
                         <th className="p-2.5 text-center w-12">Action</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
-                      {lineItems.map((it, idx) => (
-                        <tr key={it.id || idx}>
+                      {lineItems.map((it, idx) => {
+                        const isInstallRow = isInstallationLineItem(it);
+                        return (
+                        <tr
+                          key={it.id || idx}
+                          className={isInstallRow ? 'bg-amber-50/40' : ''}
+                        >
                           <td className="p-2">
-                            <input
-                              type="text"
-                              value={it.description}
-                              onChange={e =>
-                                handleUpdateLineItem(idx, { description: e.target.value })
-                              }
-                              className="w-full px-2 py-1 text-xs border border-slate-200 rounded font-medium text-slate-800"
-                            />
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                readOnly={isInstallRow}
+                                value={it.description}
+                                onChange={e =>
+                                  handleUpdateLineItem(idx, { description: e.target.value })
+                                }
+                                className={`w-full px-2 py-1 text-xs border border-slate-200 rounded font-medium text-slate-800 ${
+                                  isInstallRow ? 'bg-amber-50/60' : 'bg-white'
+                                }`}
+                              />
+                              {isInstallRow && (
+                                <span className="text-[10px] font-semibold text-amber-800 bg-amber-100 border border-amber-200 px-1.5 py-0.5 rounded whitespace-nowrap">
+                                  BOM Sync
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="p-2">
                             <input
@@ -1236,7 +1774,7 @@ export const InvoiceCreator: React.FC = () => {
                               onChange={e =>
                                 handleUpdateLineItem(idx, { hsnCode: e.target.value })
                               }
-                              className="w-full px-2 py-1 text-center font-mono text-[11px] text-slate-600 border border-slate-200 rounded"
+                              className="w-full px-2 py-1 text-center font-mono text-[11px] text-slate-600 border border-slate-200 rounded bg-white"
                             />
                           </td>
                           <td className="p-2">
@@ -1251,7 +1789,7 @@ export const InvoiceCreator: React.FC = () => {
                                     quantity: Number(e.target.value)
                                   })
                                 }
-                                className="w-14 px-1.5 py-1 text-center font-bold text-slate-700 border border-slate-200 rounded"
+                                className="w-14 px-1.5 py-1 text-center font-bold text-slate-700 border border-slate-200 rounded bg-white tabular-nums"
                               />
                               <span className="text-[10px] text-slate-500">{it.unit}</span>
                             </div>
@@ -1267,33 +1805,32 @@ export const InvoiceCreator: React.FC = () => {
                                   unitPrice: Number(e.target.value)
                                 })
                               }
-                              className="w-24 px-2 py-1 text-right font-mono text-slate-700 border border-slate-200 rounded"
+                              className="w-24 px-2 py-1 text-right font-mono text-slate-700 border border-slate-200 rounded bg-white tabular-nums"
                             />
                           </td>
                           <td className="p-2 text-center">
-                            <select
+                            <input
+                              type="number"
+                              min={0}
+                              max={100}
+                              step="0.01"
+                              disabled={!canEditGst}
                               value={it.taxRatePercent}
                               onChange={e =>
                                 handleUpdateLineItem(idx, {
-                                  taxRatePercent: Number(e.target.value)
+                                  taxRatePercent:
+                                    e.target.value === ''
+                                      ? 0
+                                      : Math.min(100, Math.max(0, Number(e.target.value) || 0))
                                 })
                               }
-                              className="w-full px-1.5 py-1 text-xs bg-white border border-slate-200 rounded font-mono text-purple-700"
-                            >
-                              {Array.from(new Set([0, 5, 12, 18, 28, Number(it.taxRatePercent) || 0]))
-                                .filter(r => Number.isFinite(r) && r >= 0 && r <= 100)
-                                .sort((a, b) => a - b)
-                                .map(rate => (
-                                  <option key={rate} value={rate}>
-                                    {rate}%
-                                  </option>
-                                ))}
-                            </select>
+                              className="w-20 px-1.5 py-1 text-center text-xs bg-white border border-slate-200 rounded font-mono text-purple-700 tabular-nums disabled:bg-slate-100 disabled:text-slate-500"
+                            />
                           </td>
-                          <td className="p-2 text-right font-mono text-purple-700">
+                          <td className="p-2 text-right font-mono text-purple-700 tabular-nums">
                             ₹{(Number(it.taxAmount) || 0).toLocaleString('en-IN')}
                           </td>
-                          <td className="p-2 text-right font-mono font-bold text-slate-800">
+                          <td className="p-2 text-right font-mono font-bold text-slate-800 tabular-nums">
                             ₹{(Number(it.totalAmount) || 0).toLocaleString('en-IN')}
                           </td>
                           <td className="p-2 text-center">
@@ -1307,7 +1844,8 @@ export const InvoiceCreator: React.FC = () => {
                             </button>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                       {lineItems.length === 0 && (
                         <tr>
                           <td colSpan={8} className="p-4 text-center text-slate-400 italic">
@@ -1320,18 +1858,51 @@ export const InvoiceCreator: React.FC = () => {
                       <tfoot className="bg-slate-50 border-t border-slate-200 font-semibold text-xs">
                         <tr>
                           <td colSpan={6} className="p-2 text-right text-slate-600">
-                            Subtotal (Excl. Tax):
+                            Taxable Amount (Excl. Tax):
                           </td>
-                          <td className="p-2 text-right font-mono">
+                          <td className="p-2 text-right font-mono tabular-nums">
                             ₹{formSubtotal.toLocaleString('en-IN')}
                           </td>
                           <td></td>
                         </tr>
                         <tr>
-                          <td colSpan={6} className="p-2 text-right text-purple-700">
-                            Total GST:
+                          <td colSpan={6} className="p-2 text-right text-slate-600">
+                            Applied GST Percentage:
                           </td>
-                          <td className="p-2 text-right font-mono text-purple-700">
+                          <td className="p-2 text-right font-mono text-purple-700 tabular-nums">
+                            {formEffectiveGstPercent}%
+                          </td>
+                          <td></td>
+                        </tr>
+                        {formSupplyType === 'INTER_STATE' ? (
+                          <tr>
+                            <td colSpan={6} className="p-2 text-right text-purple-700">
+                              IGST Amount:
+                            </td>
+                            <td className="p-2 text-right font-mono text-purple-700 tabular-nums">
+                              ₹{formIgstAmount.toLocaleString('en-IN')}
+                            </td>
+                            <td></td>
+                          </tr>
+                        ) : (
+                          <>
+                            <tr>
+                              <td colSpan={6} className="p-1.5 text-right text-purple-700">
+                                CGST + SGST (₹{formCgstAmount.toLocaleString('en-IN')} + ₹
+                                {formSgstAmount.toLocaleString('en-IN')}):
+                              </td>
+                              <td className="p-1.5 text-right font-mono text-purple-700 tabular-nums">
+                                ₹{formTaxTotal.toLocaleString('en-IN')}
+                              </td>
+                              <td></td>
+                            </tr>
+                          </>
+                        )}
+                        <tr>
+                          <td colSpan={6} className="p-2 text-right text-purple-700">
+                            Total GST Amount:
+                          </td>
+                          <td className="p-2 text-right font-mono text-purple-700 tabular-nums">
                             ₹{formTaxTotal.toLocaleString('en-IN')}
                           </td>
                           <td></td>
@@ -1340,7 +1911,7 @@ export const InvoiceCreator: React.FC = () => {
                           <td colSpan={6} className="p-2.5 text-right text-amber-900">
                             Grand Invoice Total:
                           </td>
-                          <td className="p-2.5 text-right font-mono text-amber-900">
+                          <td className="p-2.5 text-right font-mono text-amber-900 tabular-nums">
                             ₹{formGrandTotal.toLocaleString('en-IN')}
                           </td>
                           <td></td>
@@ -1564,8 +2135,8 @@ export const InvoiceCreator: React.FC = () => {
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-4 text-xs">
-              <div className="bg-slate-50 p-3 rounded-xl">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+              <div className="bg-slate-50 p-3 rounded-xl space-y-0.5">
                 <span className="text-slate-400 text-[10px] uppercase font-bold block">Billed To</span>
                 <span className="font-bold text-slate-900 text-sm block mt-0.5">
                   {viewingInvoice.customerName}
@@ -1573,6 +2144,19 @@ export const InvoiceCreator: React.FC = () => {
                 <span className="text-slate-600 block mt-1">
                   GSTIN: {viewingInvoice.customerGst || 'Unregistered'}
                 </span>
+                {viewingInvoice.customerState && (
+                  <span className="text-slate-600 block">
+                    State: {viewingInvoice.customerState} ({viewingInvoice.supplyType === 'INTER_STATE' ? 'IGST' : 'CGST + SGST'})
+                  </span>
+                )}
+                {viewingInvoice.customerElectricityConsumerNo && (
+                  <span className="text-slate-600 block">
+                    Consumer No.: {viewingInvoice.customerElectricityConsumerNo}
+                    {Number(viewingInvoice.customerSanctionedLoadKw || 0) > 0
+                      ? ` · ${viewingInvoice.customerSanctionedLoadKw} kW`
+                      : ''}
+                  </span>
+                )}
                 {viewingInvoice.customerAddress && (
                   <span className="text-slate-500 block mt-0.5">
                     {viewingInvoice.customerAddress}
@@ -1593,6 +2177,12 @@ export const InvoiceCreator: React.FC = () => {
                   <span className="text-slate-400">Payment Status:</span>
                   <span className="font-bold text-emerald-700">{viewingInvoice.status}</span>
                 </div>
+                {viewingInvoice.bomId && (
+                  <div className="flex justify-between">
+                    <span className="text-slate-400">Linked BOM:</span>
+                    <span className="font-mono font-semibold text-amber-700">{viewingInvoice.bomId}</span>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -1618,13 +2208,13 @@ export const InvoiceCreator: React.FC = () => {
                       <td className="p-2.5 text-center font-bold text-slate-700">
                         {item.quantity} {item.unit}
                       </td>
-                      <td className="p-2.5 text-right font-mono text-slate-600">
+                      <td className="p-2.5 text-right font-mono text-slate-600 tabular-nums">
                         ₹{item.unitPrice.toLocaleString('en-IN')}
                       </td>
-                      <td className="p-2.5 text-right font-mono text-purple-700">
+                      <td className="p-2.5 text-right font-mono text-purple-700 tabular-nums">
                         ₹{item.taxAmount.toLocaleString('en-IN')} ({item.taxRatePercent}%)
                       </td>
-                      <td className="p-2.5 text-right font-mono font-bold text-slate-800">
+                      <td className="p-2.5 text-right font-mono font-bold text-slate-800 tabular-nums">
                         ₹{item.totalAmount.toLocaleString('en-IN')}
                       </td>
                     </tr>
@@ -1633,52 +2223,100 @@ export const InvoiceCreator: React.FC = () => {
               </table>
             </div>
 
-            <div className="flex flex-col items-end gap-1 text-xs bg-slate-50 p-3 rounded-xl">
-              <div className="flex justify-between w-64">
-                <span className="text-slate-500">Subtotal:</span>
-                <span className="font-mono text-slate-800">
-                  ₹{viewingInvoice.subtotal.toLocaleString('en-IN')}
-                </span>
-              </div>
-              <div className="flex justify-between w-64 text-purple-700">
-                <span>Tax Total:</span>
-                <span className="font-mono">₹{viewingInvoice.taxAmount.toLocaleString('en-IN')}</span>
-              </div>
-              <div className="flex justify-between w-64 text-sm font-bold text-slate-900 pt-1 border-t border-slate-200">
-                <span>Total Amount:</span>
-                <span className="font-mono text-amber-700">
-                  ₹{viewingInvoice.totalAmount.toLocaleString('en-IN')}
-                </span>
-              </div>
-              {Number(viewingInvoice.returnedAmount || 0) > 0 && (
-                <div className="flex justify-between w-64 text-amber-700">
-                  <span>Sales Returned (Credit Note):</span>
-                  <span className="font-mono">-₹{Number(viewingInvoice.returnedAmount || 0).toLocaleString('en-IN')}</span>
+            {(() => {
+              const effectiveRate = getEffectiveGstPercent(viewingInvoice);
+              const isInter =
+                viewingInvoice.supplyType === 'INTER_STATE' ||
+                (Number(viewingInvoice.igstAmount || 0) > 0 && Number(viewingInvoice.cgstAmount || 0) <= 0);
+              const cgstVal =
+                viewingInvoice.cgstAmount !== undefined
+                  ? Number(viewingInvoice.cgstAmount)
+                  : isInter
+                  ? 0
+                  : Number(((viewingInvoice.taxAmount || 0) / 2).toFixed(2));
+              const sgstVal =
+                viewingInvoice.sgstAmount !== undefined
+                  ? Number(viewingInvoice.sgstAmount)
+                  : isInter
+                  ? 0
+                  : Number(((viewingInvoice.taxAmount || 0) - cgstVal).toFixed(2));
+              const igstVal =
+                viewingInvoice.igstAmount !== undefined
+                  ? Number(viewingInvoice.igstAmount)
+                  : isInter
+                  ? Number(viewingInvoice.taxAmount || 0)
+                  : 0;
+
+              return (
+                <div className="flex flex-col items-end gap-1 text-xs bg-slate-50 p-3 rounded-xl">
+                  <div className="flex justify-between w-72">
+                    <span className="text-slate-500">Taxable Amount:</span>
+                    <span className="font-mono text-slate-800 tabular-nums">
+                      ₹{viewingInvoice.subtotal.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                  <div className="flex justify-between w-72 text-slate-600">
+                    <span>GST Percentage:</span>
+                    <span className="font-mono text-purple-700 tabular-nums">{effectiveRate}%</span>
+                  </div>
+                  {isInter ? (
+                    <div className="flex justify-between w-72 text-purple-700">
+                      <span>IGST ({effectiveRate}%):</span>
+                      <span className="font-mono tabular-nums">₹{igstVal.toLocaleString('en-IN')}</span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex justify-between w-72 text-purple-700">
+                        <span>CGST ({(effectiveRate / 2).toFixed(2).replace(/\.00$/, '')}%):</span>
+                        <span className="font-mono tabular-nums">₹{cgstVal.toLocaleString('en-IN')}</span>
+                      </div>
+                      <div className="flex justify-between w-72 text-purple-700">
+                        <span>SGST ({(effectiveRate / 2).toFixed(2).replace(/\.00$/, '')}%):</span>
+                        <span className="font-mono tabular-nums">₹{sgstVal.toLocaleString('en-IN')}</span>
+                      </div>
+                    </>
+                  )}
+                  <div className="flex justify-between w-72 text-purple-700 font-semibold">
+                    <span>GST Amount:</span>
+                    <span className="font-mono tabular-nums">₹{viewingInvoice.taxAmount.toLocaleString('en-IN')}</span>
+                  </div>
+                  <div className="flex justify-between w-72 text-sm font-bold text-slate-900 pt-1 border-t border-slate-200">
+                    <span>Grand Total:</span>
+                    <span className="font-mono text-amber-700 tabular-nums">
+                      ₹{viewingInvoice.totalAmount.toLocaleString('en-IN')}
+                    </span>
+                  </div>
+                  {Number(viewingInvoice.returnedAmount || 0) > 0 && (
+                    <div className="flex justify-between w-72 text-amber-700">
+                      <span>Sales Returned (Credit Note):</span>
+                      <span className="font-mono tabular-nums">-₹{Number(viewingInvoice.returnedAmount || 0).toLocaleString('en-IN')}</span>
+                    </div>
+                  )}
+                  {Number(viewingInvoice.paidAmount || 0) > 0 && (
+                    <div className="flex justify-between w-72 text-emerald-700">
+                      <span>Paid Received:</span>
+                      <span className="font-mono tabular-nums">₹{Number(viewingInvoice.paidAmount || 0).toLocaleString('en-IN')}</span>
+                    </div>
+                  )}
+                  {Number(viewingInvoice.refundedAmount || 0) > 0 && (
+                    <div className="flex justify-between w-72 text-rose-700">
+                      <span>Refunded to Customer:</span>
+                      <span className="font-mono tabular-nums">₹{Number(viewingInvoice.refundedAmount || 0).toLocaleString('en-IN')}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between w-72 font-bold text-slate-900 pt-1 border-t border-slate-200">
+                    <span>Balance Due:</span>
+                    <span className="font-mono text-rose-700 tabular-nums">₹{getInvoiceBalance(viewingInvoice).toLocaleString('en-IN')}</span>
+                  </div>
+                  {viewingInvoice.bankAccountName && (
+                    <div className="flex justify-between w-72 text-[11px] text-slate-500">
+                      <span>Settled Account:</span>
+                      <span className="font-semibold">{viewingInvoice.bankAccountName}</span>
+                    </div>
+                  )}
                 </div>
-              )}
-              {Number(viewingInvoice.paidAmount || 0) > 0 && (
-                <div className="flex justify-between w-64 text-emerald-700">
-                  <span>Paid Received:</span>
-                  <span className="font-mono">₹{Number(viewingInvoice.paidAmount || 0).toLocaleString('en-IN')}</span>
-                </div>
-              )}
-              {Number(viewingInvoice.refundedAmount || 0) > 0 && (
-                <div className="flex justify-between w-64 text-rose-700">
-                  <span>Refunded to Customer:</span>
-                  <span className="font-mono">₹{Number(viewingInvoice.refundedAmount || 0).toLocaleString('en-IN')}</span>
-                </div>
-              )}
-              <div className="flex justify-between w-64 font-bold text-slate-900 pt-1 border-t border-slate-200">
-                <span>Balance Due:</span>
-                <span className="font-mono text-rose-700">₹{getInvoiceBalance(viewingInvoice).toLocaleString('en-IN')}</span>
-              </div>
-              {viewingInvoice.bankAccountName && (
-                <div className="flex justify-between w-64 text-[11px] text-slate-500">
-                  <span>Settled Account:</span>
-                  <span className="font-semibold">{viewingInvoice.bankAccountName}</span>
-                </div>
-              )}
-            </div>
+              );
+            })()}
 
             <div className="flex justify-end">
               <button
@@ -1972,124 +2610,191 @@ export const InvoiceCreator: React.FC = () => {
               <div className="font-bold text-xs">{viewingInvoice.customerName}</div>
               <div>
                 <strong>GSTIN/UIN:</strong> {viewingInvoice.customerGst || 'Unregistered'}
+                {viewingInvoice.customerState ? ` | State: ${viewingInvoice.customerState}` : ''}
               </div>
+              {viewingInvoice.customerElectricityConsumerNo && (
+                <div>
+                  <strong>Consumer No.:</strong> {viewingInvoice.customerElectricityConsumerNo}
+                  {Number(viewingInvoice.customerSanctionedLoadKw || 0) > 0
+                    ? ` | Sanctioned Load: ${viewingInvoice.customerSanctionedLoadKw} kW`
+                    : ''}
+                </div>
+              )}
               {viewingInvoice.customerAddress && <div>{viewingInvoice.customerAddress}</div>}
             </div>
 
-            <div className="border-x border-b border-black">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-black bg-slate-50 font-bold text-[10px]">
-                    <th className="p-1.5 border-r border-black text-center w-8">Sl No.</th>
-                    <th className="p-1.5 border-r border-black">Description of Goods / Services</th>
-                    <th className="p-1.5 border-r border-black text-center w-20">HSN/SAC</th>
-                    <th className="p-1.5 border-r border-black text-center w-16">Qty</th>
-                    <th className="p-1.5 border-r border-black text-right w-20">Rate (₹)</th>
-                    <th className="p-1.5 border-r border-black text-right w-20">Taxable (₹)</th>
-                    <th className="p-1.5 border-r border-black text-center w-14">GST %</th>
-                    <th className="p-1.5 border-r border-black text-right w-20">CGST (₹)</th>
-                    <th className="p-1.5 border-r border-black text-right w-20">SGST (₹)</th>
-                    <th className="p-1.5 text-right w-24">Total (₹)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {viewingInvoice.items.map((item, idx) => {
-                    const taxable = Number(((item.quantity || 0) * (item.unitPrice || 0)).toFixed(2));
-                    const halfTax = Number(((item.taxAmount || 0) / 2).toFixed(2));
-                    return (
-                      <tr key={item.id || idx} className="border-b border-slate-200 align-top">
-                        <td className="p-1.5 border-r border-black text-center">{idx + 1}</td>
-                        <td className="p-1.5 border-r border-black font-semibold">{item.description}</td>
-                        <td className="p-1.5 border-r border-black text-center font-mono">
-                          {item.hsnCode || '-'}
+            {(() => {
+              const isInterPrint =
+                viewingInvoice.supplyType === 'INTER_STATE' ||
+                (Number(viewingInvoice.igstAmount || 0) > 0 &&
+                  Number(viewingInvoice.cgstAmount || 0) <= 0);
+              const printEffectiveGst = getEffectiveGstPercent(viewingInvoice);
+              const printCgst =
+                viewingInvoice.cgstAmount !== undefined
+                  ? Number(viewingInvoice.cgstAmount)
+                  : isInterPrint
+                  ? 0
+                  : Number(((viewingInvoice.taxAmount || 0) / 2).toFixed(2));
+              const printSgst =
+                viewingInvoice.sgstAmount !== undefined
+                  ? Number(viewingInvoice.sgstAmount)
+                  : isInterPrint
+                  ? 0
+                  : Number(((viewingInvoice.taxAmount || 0) - printCgst).toFixed(2));
+              const printIgst =
+                viewingInvoice.igstAmount !== undefined
+                  ? Number(viewingInvoice.igstAmount)
+                  : isInterPrint
+                  ? Number(viewingInvoice.taxAmount || 0)
+                  : 0;
+              const totalColSpan = isInterPrint ? 8 : 9;
+
+              return (
+                <div className="border-x border-b border-black">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-black bg-slate-50 font-bold text-[10px]">
+                        <th className="p-1.5 border-r border-black text-center w-8">Sl No.</th>
+                        <th className="p-1.5 border-r border-black">Description of Goods / Services</th>
+                        <th className="p-1.5 border-r border-black text-center w-20">HSN/SAC</th>
+                        <th className="p-1.5 border-r border-black text-center w-16">Qty</th>
+                        <th className="p-1.5 border-r border-black text-right w-20">Rate (₹)</th>
+                        <th className="p-1.5 border-r border-black text-right w-20">Taxable (₹)</th>
+                        <th className="p-1.5 border-r border-black text-center w-14">GST %</th>
+                        {isInterPrint ? (
+                          <th className="p-1.5 border-r border-black text-right w-20">IGST (₹)</th>
+                        ) : (
+                          <>
+                            <th className="p-1.5 border-r border-black text-right w-20">CGST (₹)</th>
+                            <th className="p-1.5 border-r border-black text-right w-20">SGST (₹)</th>
+                          </>
+                        )}
+                        <th className="p-1.5 text-right w-24">Total (₹)</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {viewingInvoice.items.map((item, idx) => {
+                        const taxable = Number(((item.quantity || 0) * (item.unitPrice || 0)).toFixed(2));
+                        const itemTax = Number(item.taxAmount || 0);
+                        const halfTax = Number((itemTax / 2).toFixed(2));
+                        const otherHalf = Number((itemTax - halfTax).toFixed(2));
+                        return (
+                          <tr key={item.id || idx} className="border-b border-slate-200 align-top">
+                            <td className="p-1.5 border-r border-black text-center">{idx + 1}</td>
+                            <td className="p-1.5 border-r border-black font-semibold">{item.description}</td>
+                            <td className="p-1.5 border-r border-black text-center font-mono">
+                              {item.hsnCode || '-'}
+                            </td>
+                            <td className="p-1.5 border-r border-black text-center font-bold">
+                              {item.quantity} {item.unit}
+                            </td>
+                            <td className="p-1.5 border-r border-black text-right font-mono">
+                              {Number(item.unitPrice || 0).toLocaleString('en-IN', {
+                                minimumFractionDigits: 2
+                              })}
+                            </td>
+                            <td className="p-1.5 border-r border-black text-right font-mono">
+                              {taxable.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                            </td>
+                            <td className="p-1.5 border-r border-black text-center font-mono">
+                              {Number(item.taxRatePercent || 0)}%
+                            </td>
+                            {isInterPrint ? (
+                              <td className="p-1.5 border-r border-black text-right font-mono">
+                                {itemTax.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                              </td>
+                            ) : (
+                              <>
+                                <td className="p-1.5 border-r border-black text-right font-mono">
+                                  {halfTax.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                                </td>
+                                <td className="p-1.5 border-r border-black text-right font-mono">
+                                  {otherHalf.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                                </td>
+                              </>
+                            )}
+                            <td className="p-1.5 text-right font-mono font-bold">
+                              {Number(item.totalAmount || 0).toLocaleString('en-IN', {
+                                minimumFractionDigits: 2
+                              })}
+                            </td>
+                          </tr>
+                        );
+                      })}
+
+                      <tr className="border-t border-black font-semibold">
+                        <td colSpan={totalColSpan} className="p-1.5 text-right border-r border-black">
+                          Taxable Amount (Excl. Tax)
                         </td>
-                        <td className="p-1.5 border-r border-black text-center font-bold">
-                          {item.quantity} {item.unit}
-                        </td>
-                        <td className="p-1.5 border-r border-black text-right font-mono">
-                          {Number(item.unitPrice || 0).toLocaleString('en-IN', {
-                            minimumFractionDigits: 2
-                          })}
-                        </td>
-                        <td className="p-1.5 border-r border-black text-right font-mono">
-                          {taxable.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                        </td>
-                        <td className="p-1.5 border-r border-black text-center font-mono">
-                          {Number(item.taxRatePercent || 0)}%
-                        </td>
-                        <td className="p-1.5 border-r border-black text-right font-mono">
-                          {halfTax.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                        </td>
-                        <td className="p-1.5 border-r border-black text-right font-mono">
-                          {halfTax.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                        </td>
-                        <td className="p-1.5 text-right font-mono font-bold">
-                          {Number(item.totalAmount || 0).toLocaleString('en-IN', {
+                        <td className="p-1.5 text-right font-mono">
+                          ₹{' '}
+                          {Number(viewingInvoice.subtotal || 0).toLocaleString('en-IN', {
                             minimumFractionDigits: 2
                           })}
                         </td>
                       </tr>
-                    );
-                  })}
-
-                  <tr className="border-t border-black font-semibold">
-                    <td colSpan={9} className="p-1.5 text-right border-r border-black">
-                      Subtotal (Excl. Tax)
-                    </td>
-                    <td className="p-1.5 text-right font-mono">
-                      ₹{' '}
-                      {Number(viewingInvoice.subtotal || 0).toLocaleString('en-IN', {
-                        minimumFractionDigits: 2
-                      })}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td colSpan={9} className="p-1 text-right border-r border-black">
-                      CGST Total
-                    </td>
-                    <td className="p-1 text-right font-mono">
-                      ₹{' '}
-                      {Number((viewingInvoice.taxAmount || 0) / 2).toLocaleString('en-IN', {
-                        minimumFractionDigits: 2
-                      })}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td colSpan={9} className="p-1 text-right border-r border-black">
-                      SGST Total
-                    </td>
-                    <td className="p-1 text-right font-mono">
-                      ₹{' '}
-                      {Number((viewingInvoice.taxAmount || 0) / 2).toLocaleString('en-IN', {
-                        minimumFractionDigits: 2
-                      })}
-                    </td>
-                  </tr>
-                  <tr>
-                    <td colSpan={9} className="p-1 text-right border-r border-black font-semibold">
-                      Total GST Tax
-                    </td>
-                    <td className="p-1 text-right font-mono font-semibold">
-                      ₹{' '}
-                      {Number(viewingInvoice.taxAmount || 0).toLocaleString('en-IN', {
-                        minimumFractionDigits: 2
-                      })}
-                    </td>
-                  </tr>
-                  <tr className="border-t border-black font-bold bg-slate-50 text-xs">
-                    <td colSpan={9} className="p-1.5 text-right border-r border-black">
-                      Grand Invoice Total
-                    </td>
-                    <td className="p-1.5 text-right font-mono">
-                      ₹{' '}
-                      {Number(viewingInvoice.totalAmount || 0).toLocaleString('en-IN', {
-                        minimumFractionDigits: 2
-                      })}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
+                      <tr>
+                        <td colSpan={totalColSpan} className="p-1 text-right border-r border-black">
+                          GST Percentage
+                        </td>
+                        <td className="p-1 text-right font-mono">{printEffectiveGst}%</td>
+                      </tr>
+                      {isInterPrint ? (
+                        <tr>
+                          <td colSpan={totalColSpan} className="p-1 text-right border-r border-black">
+                            IGST Total
+                          </td>
+                          <td className="p-1 text-right font-mono">
+                            ₹ {printIgst.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                          </td>
+                        </tr>
+                      ) : (
+                        <>
+                          <tr>
+                            <td colSpan={totalColSpan} className="p-1 text-right border-r border-black">
+                              CGST Total
+                            </td>
+                            <td className="p-1 text-right font-mono">
+                              ₹ {printCgst.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                            </td>
+                          </tr>
+                          <tr>
+                            <td colSpan={totalColSpan} className="p-1 text-right border-r border-black">
+                              SGST Total
+                            </td>
+                            <td className="p-1 text-right font-mono">
+                              ₹ {printSgst.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                            </td>
+                          </tr>
+                        </>
+                      )}
+                      <tr>
+                        <td colSpan={totalColSpan} className="p-1 text-right border-r border-black font-semibold">
+                          Total GST Amount
+                        </td>
+                        <td className="p-1 text-right font-mono font-semibold">
+                          ₹{' '}
+                          {Number(viewingInvoice.taxAmount || 0).toLocaleString('en-IN', {
+                            minimumFractionDigits: 2
+                          })}
+                        </td>
+                      </tr>
+                      <tr className="border-t border-black font-bold bg-slate-50 text-xs">
+                        <td colSpan={totalColSpan} className="p-1.5 text-right border-r border-black">
+                          Grand Invoice Total
+                        </td>
+                        <td className="p-1.5 text-right font-mono">
+                          ₹{' '}
+                          {Number(viewingInvoice.totalAmount || 0).toLocaleString('en-IN', {
+                            minimumFractionDigits: 2
+                          })}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
 
             <div className="border-x border-b border-black p-2 flex items-center justify-between text-[11px]">
               <div>
@@ -2123,6 +2828,23 @@ export const InvoiceCreator: React.FC = () => {
           </div>
         )}
       </PrintPortal>
+
+      {/* Quick Inline Customer Creation Modal */}
+      <QuickCustomerModal
+        isOpen={isQuickCustomerOpen}
+        onClose={() => setIsQuickCustomerOpen(false)}
+        initialQuery={quickCustomerPrefill}
+        showCreateProjectOption={false}
+        defaultCreateProject={false}
+        onCreated={(createdCustomer, createdProject) => {
+          triggerRefresh();
+          handleSelectCustomer(createdCustomer);
+          if (createdProject?.id) {
+            setFormProjectId(createdProject.id);
+          }
+          showToast(`Customer "${createdCustomer.name}" saved & selected`, 'success');
+        }}
+      />
     </div>
   );
 };

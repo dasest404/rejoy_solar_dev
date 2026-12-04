@@ -442,6 +442,8 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
           ? await dbManager.saveServiceTicket(effectiveItem, user)
           : normalizedCollection === 'vendor_sales_invoices' || normalizedCollection === 'solar_vendor_sales_invoices'
           ? await dbManager.saveVendorSalesInvoice(effectiveItem, user)
+          : normalizedCollection === 'sales_invoices' || normalizedCollection === 'solar_sales_invoices'
+          ? await dbManager.saveSalesInvoice(effectiveItem, user)
           : await dbManager.saveItem(collection, effectiveItem);
       console.log(`[MySQL Write Success] Committed record "${effectiveItem.id || 'singleton'}" to collection "${collection}"`);
       res.json({ success: true, data: saved, message: `Saved to ${collection}` });
@@ -474,11 +476,15 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
     };
     console.error(`[MySQL Write Error] Write failure in collection "${collection}":`, safeDiagnostics);
     const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503;
-    const statusCode = err?.statusCode === 400 ? 400 : (isUnavailable ? 503 : 500);
+    const statusCode =
+      typeof err?.statusCode === 'number' && err.statusCode >= 400 && err.statusCode < 600
+        ? err.statusCode
+        : (isUnavailable ? 503 : 500);
     res.status(statusCode).json({
       success: false,
       code: err?.code || (statusCode === 400 ? 'VALIDATION_ERROR' : isUnavailable ? 'DB_UNAVAILABLE' : 'SERVER_ERROR'),
       error: err?.message || 'Sync error',
+      message: err?.message || 'Sync error',
       diagnostics: safeDiagnostics
     });
   }
@@ -869,6 +875,23 @@ apiRouter.get('/customers', async (_req: Request, res: Response) => {
     res.json({ success: true, count: customers.length, data: customers });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to fetch customers');
+  }
+});
+
+apiRouter.get(['/customers/search', '/customers/search/'], async (req: Request, res: Response) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 20);
+    const result = await dbManager.searchCustomers({ q, page, limit });
+    res.json({
+      success: true,
+      count: result.data.length,
+      data: result.data,
+      pagination: result.pagination
+    });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to search customers');
   }
 });
 

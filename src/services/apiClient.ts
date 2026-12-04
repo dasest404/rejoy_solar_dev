@@ -205,10 +205,18 @@ class ApiClient {
     try {
       data = await res.json();
     } catch {
-      if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+      if (!res.ok) {
+        const err = new Error(`HTTP ${res.status}: ${res.statusText}`);
+        (err as any).status = res.status;
+        throw err;
+      }
     }
     if (!res.ok || data.success === false) {
-      throw new Error(data.error || data.message || `Request failed with HTTP ${res.status}`);
+      const err = new Error(data.error || data.message || `Request failed with HTTP ${res.status}`);
+      (err as any).status = res.status;
+      if (data?.code) (err as any).code = data.code;
+      if (data?.field) (err as any).field = data.field;
+      throw err;
     }
     return data.data !== undefined ? data.data : data;
   }
@@ -345,10 +353,56 @@ class ApiClient {
     return (await this.handleResponse(res)) || [];
   }
 
+  async searchCustomers(params: {
+    q?: string;
+    page?: number;
+    limit?: number;
+  } = {}): Promise<{
+    data: any[];
+    pagination: {
+      page: number;
+      limit: number;
+      total: number;
+      totalPages: number;
+      hasMore: boolean;
+    };
+  }> {
+    const qs = new URLSearchParams();
+    if (params.q !== undefined && params.q !== '') qs.set('q', params.q);
+    if (params.page !== undefined) qs.set('page', String(params.page));
+    if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    const queryStr = qs.toString();
+    const url = `${this.baseUrl}/customers/search${queryStr ? `?${queryStr}` : ''}`;
+    const res = await this.request(url, {
+      headers: this.getAuthHeaders()
+    });
+    const text = await res.text().catch(() => '');
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    if (!res.ok || json?.success === false) {
+      const err = new Error(json?.error || json?.message || `Customer search failed (HTTP ${res.status})`);
+      (err as any).status = res.status;
+      throw err;
+    }
+    const rows = Array.isArray(json?.data) ? json.data : [];
+    const pg = json?.pagination || {
+      page: Number(params.page || 1),
+      limit: Number(params.limit || 20),
+      total: rows.length,
+      totalPages: 1,
+      hasMore: false
+    };
+    return { data: rows, pagination: pg };
+  }
+
   async saveCustomer(cust: any): Promise<any> {
     const res = await this.request(`${this.baseUrl}/customers`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(cust)
     });
     return await this.handleResponse(res);
@@ -1522,7 +1576,10 @@ class ApiClient {
         (res.status === 404
           ? 'API endpoint not found'
           : `${fallbackMessage} (HTTP ${res.status})`);
-      throw new Error(msg);
+      const err = new Error(msg);
+      (err as any).status = res.status;
+      if (data?.code) (err as any).code = data.code;
+      throw err;
     }
     return data;
   }

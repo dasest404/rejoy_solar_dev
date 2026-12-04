@@ -82,6 +82,9 @@ export interface Customer {
   state: string;
   pincode: string;
   gstNumber?: string;
+  defaultGstRate?: number | null;
+  gstApplicable?: boolean;
+  gstType?: 'REGULAR' | 'UNREGISTERED' | 'EXEMPT' | 'COMPOSITION' | string;
   electricityConsumerNo?: string;
   sanctionedLoadKw?: number;
   status: CustomerStatus;
@@ -1105,7 +1108,9 @@ export interface BillOfMaterials {
   projectId: string;
   projectCode: string;
   projectTitle: string;
+  customerId?: string;
   customerName: string;
+  linkedInvoiceId?: string;
   capacityKw: number;
   version: string;
   warehouseId?: string;
@@ -1129,6 +1134,7 @@ export type InvoiceStatus = 'DRAFT' | 'ISSUED' | 'PARTIAL' | 'PAID' | 'CANCELLED
 export interface InvoiceLineItem {
   id: string;
   productId?: string;
+  sku?: string;
   description: string;
   hsnCode: string;
   quantity: number;
@@ -1147,13 +1153,21 @@ export interface SalesInvoice {
   customerName: string;
   customerGst?: string;
   customerAddress: string;
+  customerState?: string;
+  customerElectricityConsumerNo?: string;
+  customerSanctionedLoadKw?: number;
+  supplyType?: 'INTRA_STATE' | 'INTER_STATE';
   projectId: string;
   projectTitle: string;
+  bomId?: string;
+  linkedBom?: BillOfMaterials;
   invoiceDate: string;
   dueDate: string;
   items: InvoiceLineItem[];
   subtotal: number;
+  gstPercent?: number | null;
   taxAmount: number;
+  installationCharge?: number;
   totalAmount: number;
   status: InvoiceStatus;
   paymentTerms: string;
