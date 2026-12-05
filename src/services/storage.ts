@@ -41,7 +41,8 @@ import {
   StockAuditRecord,
   UserRole,
   PhotoAttachment,
-  VendorBillAttachment
+  VendorBillAttachment,
+  CustomerInvoiceBomLookupResult
 } from '../types/solar';
 import { SystemAclConfig, AclAuditLogEntry } from '../types/acl';
 import { DEFAULT_SYSTEM_ACL_CONFIG } from './aclDefaults';
@@ -4023,6 +4024,16 @@ class StorageService {
   // ==========================================
   getSalesInvoices(): SalesInvoice[] {
     return this.get<SalesInvoice[]>(STORAGE_KEYS.SALES_INVOICES, initialSalesInvoices);
+  }
+
+  async lookupCustomerInvoiceBomAsync(params: {
+    customerId?: string;
+    customerName?: string;
+    projectId?: string;
+    bomId?: string;
+    quotationId?: string;
+  }): Promise<CustomerInvoiceBomLookupResult> {
+    return await apiClient.lookupCustomerInvoiceBom(params);
   }
 
   async saveSalesInvoiceAsync(

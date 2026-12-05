@@ -323,6 +323,7 @@ function ensureRequiredTables($pdo) {
         'solar_sales_invoices' => [
             'invoice_type' => "VARCHAR(64) DEFAULT 'TAX_INVOICE'",
             'bom_id' => "VARCHAR(64) DEFAULT ''",
+            'quotation_id' => "VARCHAR(64) DEFAULT ''",
             'customer_gst' => "VARCHAR(64) DEFAULT ''",
             'customer_address' => 'TEXT',
             'customer_state' => "VARCHAR(128) DEFAULT ''",
@@ -3799,7 +3800,7 @@ function isInstallationChargeBomItemPhp($it) {
     if (!is_array($it)) return false;
     $sku = strtoupper(trim((string)($it['sku'] ?? '')));
     $name = strtolower(preg_replace('/\s+/', ' ', trim((string)($it['productName'] ?? $it['description'] ?? $it['name'] ?? ''))));
-    return $sku === 'SVC-INSTALL' || $name === 'installation charge';
+    return $sku === 'SVC-INSTALL' || $name === 'installation charge' || $name === 'installation charges';
 }
 
 function normalizeBomItemsDedupeInstallPhp($rawItems) {
@@ -3980,196 +3981,336 @@ function saveBOMToDb($pdo, $item) {
     ]);
 }
 
-function ensureLinkedBomInstallationChargePhp($pdo, $opts) {
-    $invoiceId = $opts['invoiceId'];
-    $invNumber = $opts['invoiceNumber'];
-    $requestedBomId = trim((string)($opts['requestedBomId'] ?? ''));
-    $projectId = trim((string)($opts['projectId'] ?? ''));
-    $projectTitle = trim((string)($opts['projectTitle'] ?? ''));
-    $customerId = trim((string)($opts['customerId'] ?? ''));
-    $customerName = trim((string)($opts['customerName'] ?? ''));
-    $warehouseId = trim((string)($opts['warehouseId'] ?? ''));
-    $itemsArr = is_array($opts['itemsArr'] ?? null) ? $opts['itemsArr'] : [];
-    $installationCharge = round(floatval($opts['installationCharge'] ?? 0), 2);
-    $hasExplicitInstallCharge = !empty($opts['hasExplicitInstallCharge']);
-    $actorName = trim((string)($opts['actorName'] ?? 'Accounts Officer'));
+function resolveCustomerInvoiceBomPhp($pdo, $params) {
+    $customerId = trim((string)($params['customerId'] ?? ''));
+    $customerName = trim((string)($params['customerName'] ?? ''));
+    $projectId = trim((string)($params['projectId'] ?? ''));
+    $requestedBomId = trim((string)($params['bomId'] ?? ''));
+    $requestedQuotationId = trim((string)($params['quotationId'] ?? ''));
 
-    $targetBomRow = null;
-    if ($requestedBomId !== '') {
-        $s = $pdo->prepare('SELECT * FROM `solar_boms` WHERE `id` = ? LIMIT 1');
-        $s->execute([$requestedBomId]);
-        $targetBomRow = $s->fetch(PDO::FETCH_ASSOC) ?: null;
-    }
-    if (!$targetBomRow) {
-        $s = $pdo->prepare('SELECT * FROM `solar_boms` WHERE `linked_invoice_id` = ? ORDER BY `updated_at` DESC LIMIT 1');
-        $s->execute([$invoiceId]);
-        $targetBomRow = $s->fetch(PDO::FETCH_ASSOC) ?: null;
-    }
-    if (!$targetBomRow && $projectId !== '') {
-        $s = $pdo->prepare('SELECT * FROM `solar_boms` WHERE `project_id` = ? ORDER BY `updated_at` DESC, `created_at` DESC LIMIT 1');
-        $s->execute([$projectId]);
-        $targetBomRow = $s->fetch(PDO::FETCH_ASSOC) ?: null;
-    }
-
-    if ($targetBomRow) {
-        $mapped = mapBomRowPhp($targetBomRow);
-        $currentItems = normalizeBomItemsDedupeInstallPhp($mapped['items']);
-        $existingInstallIdx = -1;
-        foreach ($currentItems as $idx => $bi) {
-            if (isInstallationChargeBomItemPhp($bi)) {
-                $existingInstallIdx = $idx;
-                break;
-            }
-        }
-        $existingInstall = $existingInstallIdx >= 0 ? $currentItems[$existingInstallIdx] : null;
-        $effectiveCost = round(
-            $hasExplicitInstallCharge
-                ? $installationCharge
-                : ($existingInstall ? floatval($existingInstall['estimatedUnitCost'] ?? $existingInstall['totalCost'] ?? 0) : $installationCharge),
-            2
-        );
-        $installBomItem = [
-            'id' => $existingInstall['id'] ?? ('bomi-install-' . $invoiceId),
-            'productId' => $existingInstall['productId'] ?? '',
-            'productName' => 'Installation Charge',
-            'sku' => 'SVC-INSTALL',
-            'category' => $existingInstall['category'] ?? 'General',
-            'requiredQty' => 1,
-            'allocatedQty' => floatval($existingInstall['allocatedQty'] ?? 0),
-            'unit' => $existingInstall['unit'] ?? 'NOS',
-            'estimatedUnitCost' => $effectiveCost,
-            'totalCost' => $effectiveCost,
-            'status' => $existingInstall['status'] ?? 'PENDING'
+    if ($customerId === '' && $customerName === '' && $projectId === '' && $requestedBomId === '' && $requestedQuotationId === '') {
+        return [
+            'found' => false,
+            'selected' => null,
+            'boms' => [],
+            'quotations' => [],
+            'options' => [],
+            'message' => 'Select a customer to load their associated BOM from MySQL.'
         ];
-        if ($existingInstallIdx >= 0) {
-            $currentItems[$existingInstallIdx] = $installBomItem;
-        } else {
-            $currentItems[] = $installBomItem;
-        }
-        $totalEstimatedCost = 0.0;
-        foreach ($currentItems as $bi) {
-            $totalEstimatedCost += floatval($bi['totalCost'] ?? (floatval($bi['requiredQty'] ?? 0) * floatval($bi['estimatedUnitCost'] ?? 0)));
-        }
-        $totalEstimatedCost = round($totalEstimatedCost, 2);
-        return saveBOMToDb($pdo, array_merge($mapped, [
-            'customerId' => !empty($mapped['customerId']) ? $mapped['customerId'] : $customerId,
-            'customerName' => !empty($mapped['customerName']) ? $mapped['customerName'] : $customerName,
-            'linkedInvoiceId' => !empty($mapped['linkedInvoiceId']) ? $mapped['linkedInvoiceId'] : $invoiceId,
-            'items' => $currentItems,
-            'totalCost' => $totalEstimatedCost,
-            'totalEstimatedCost' => $totalEstimatedCost
-        ]));
     }
 
-    $projectCode = '';
-    $resolvedProjectTitle = $projectTitle;
-    $capacityKw = 0.0;
-    if ($projectId !== '') {
+    if ($customerId !== '' && $customerName === '') {
         try {
-            $pStmt = $pdo->prepare('SELECT `project_code`, `title`, `capacity_kw` FROM `solar_projects` WHERE `id` = ? LIMIT 1');
-            $pStmt->execute([$projectId]);
-            $pRow = $pStmt->fetch(PDO::FETCH_ASSOC);
-            if ($pRow) {
-                $projectCode = $pRow['project_code'] ?? '';
-                if ($resolvedProjectTitle === '') $resolvedProjectTitle = $pRow['title'] ?? '';
-                $capacityKw = floatval($pRow['capacity_kw'] ?? 0);
+            $cs = $pdo->prepare('SELECT `id`, `name` FROM `solar_customers` WHERE `id` = ? LIMIT 1');
+            $cs->execute([$customerId]);
+            $crow = $cs->fetch(PDO::FETCH_ASSOC);
+            if ($crow && !empty($crow['name'])) {
+                $customerName = trim((string)$crow['name']);
             }
         } catch (Exception $e) {}
     }
-    if ($resolvedProjectTitle === '') {
-        $resolvedProjectTitle = ($customerName !== '' ? $customerName : 'Solar Customer') . " ($invNumber)";
-    }
-    $baseBomNumber = "BOM-$invNumber";
-    try {
-        $chkStmt = $pdo->prepare('SELECT `id` FROM `solar_boms` WHERE `bom_number` = ? LIMIT 1');
-        $chkStmt->execute([$baseBomNumber]);
-        if ($chkStmt->fetchColumn()) {
-            $baseBomNumber = "BOM-$invNumber-" . substr((string)time(), -4);
-        }
-    } catch (Exception $e) {}
 
-    $bomItems = [];
-    $addedInstall = false;
-    foreach ($itemsArr as $idx => $li) {
-        if (isInstallationChargeBomItemPhp($li)) {
-            if (!$addedInstall) {
-                $addedInstall = true;
-                $cost = round($hasExplicitInstallCharge ? $installationCharge : ((floatval($li['quantity'] ?? 1) ?: 1) * floatval($li['unitPrice'] ?? 0)), 2);
-                $bomItems[] = [
-                    'id' => 'bomi-install-' . $invoiceId,
-                    'productId' => '',
-                    'productName' => 'Installation Charge',
-                    'sku' => 'SVC-INSTALL',
-                    'category' => 'General',
-                    'requiredQty' => 1,
-                    'allocatedQty' => 0,
-                    'unit' => 'NOS',
-                    'estimatedUnitCost' => $cost,
-                    'totalCost' => $cost,
-                    'status' => 'PENDING'
-                ];
+    $projectIdsSet = [];
+    $projClauses = [];
+    $projParams = [];
+    if ($customerId !== '') {
+        $projClauses[] = '`customer_id` = ?';
+        $projParams[] = $customerId;
+    }
+    if ($customerName !== '') {
+        $projClauses[] = 'LOWER(TRIM(`customer_name`)) = LOWER(TRIM(?))';
+        $projParams[] = $customerName;
+    }
+    if (!empty($projClauses)) {
+        try {
+            $ps = $pdo->prepare('SELECT `id`, `title`, `project_code`, `capacity_kw` FROM `solar_projects` WHERE ' . implode(' OR ', $projClauses));
+            $ps->execute($projParams);
+            foreach ($ps->fetchAll(PDO::FETCH_ASSOC) ?: [] as $pr) {
+                $pid = trim((string)($pr['id'] ?? ''));
+                if ($pid !== '') $projectIdsSet[$pid] = true;
             }
-            continue;
+        } catch (Exception $e) {}
+    }
+    if ($projectId !== '') {
+        if ($customerId === '' || isset($projectIdsSet[$projectId])) {
+            $projectIdsSet[$projectId] = true;
+        } else {
+            try {
+                $pChk = $pdo->prepare('SELECT `id`, `customer_id`, `customer_name` FROM `solar_projects` WHERE `id` = ? LIMIT 1');
+                $pChk->execute([$projectId]);
+                $pRow = $pChk->fetch(PDO::FETCH_ASSOC);
+                if ($pRow && (trim((string)($pRow['customer_id'] ?? '')) === $customerId || ($customerName !== '' && strtolower(trim((string)($pRow['customer_name'] ?? ''))) === strtolower($customerName)))) {
+                    $projectIdsSet[$projectId] = true;
+                }
+            } catch (Exception $e) {}
         }
-        $qty = floatval($li['quantity'] ?? 1) ?: 1;
-        $unitCost = round(floatval($li['unitPrice'] ?? 0), 2);
-        $bomItems[] = [
-            'id' => 'bomi-' . $invoiceId . '-' . ($idx + 1),
-            'productId' => $li['productId'] ?? '',
-            'productName' => $li['description'] ?? 'Solar Equipment',
-            'sku' => $li['sku'] ?? ('ITEM-' . ($idx + 1)),
-            'category' => $li['category'] ?? 'General',
-            'requiredQty' => $qty,
-            'allocatedQty' => 0,
-            'unit' => $li['unit'] ?? 'NOS',
-            'estimatedUnitCost' => $unitCost,
-            'totalCost' => round($qty * $unitCost, 2),
-            'status' => 'PENDING'
-        ];
     }
-    if (!$addedInstall) {
-        $bomItems[] = [
-            'id' => 'bomi-install-' . $invoiceId,
-            'productId' => '',
-            'productName' => 'Installation Charge',
-            'sku' => 'SVC-INSTALL',
-            'category' => 'General',
-            'requiredQty' => 1,
-            'allocatedQty' => 0,
-            'unit' => 'NOS',
-            'estimatedUnitCost' => $installationCharge,
-            'totalCost' => $installationCharge,
-            'status' => 'PENDING'
-        ];
-    }
-    $totalEstimatedCost = 0.0;
-    foreach ($bomItems as $bi) {
-        $totalEstimatedCost += floatval($bi['totalCost'] ?? 0);
-    }
-    $totalEstimatedCost = round($totalEstimatedCost, 2);
+    $customerProjectIds = array_keys($projectIdsSet);
 
-    return saveBOMToDb($pdo, [
-        'id' => 'bom-inv-' . $invoiceId,
-        'bomNumber' => $baseBomNumber,
-        'projectId' => $projectId,
-        'projectCode' => $projectCode,
-        'projectTitle' => $resolvedProjectTitle,
-        'customerId' => $customerId,
-        'customerName' => $customerName,
-        'linkedInvoiceId' => $invoiceId,
-        'capacityKw' => $capacityKw,
-        'systemCapacityKw' => $capacityKw,
-        'version' => '1.0',
-        'status' => 'APPROVED',
-        'warehouseId' => $warehouseId,
-        'warehouseName' => '',
-        'stockAllocated' => false,
-        'items' => $bomItems,
-        'totalCost' => $totalEstimatedCost,
-        'totalEstimatedCost' => $totalEstimatedCost,
-        'createdBy' => $actorName !== '' ? $actorName : 'Accounts Officer',
-        'notes' => "Auto-synced from Sales Invoice $invNumber"
-    ]);
+    // 1. Fetch real BOMs from solar_boms (exclude legacy auto-created bom-inv-* stubs)
+    $bomClauses = [];
+    $bomParams = [];
+    if ($customerId !== '') {
+        $bomClauses[] = '`customer_id` = ?';
+        $bomParams[] = $customerId;
+    }
+    if (!empty($customerProjectIds)) {
+        $bomClauses[] = '`project_id` IN (' . implode(', ', array_fill(0, count($customerProjectIds), '?')) . ')';
+        foreach ($customerProjectIds as $pid) $bomParams[] = $pid;
+    }
+    if ($customerName !== '') {
+        $bomClauses[] = "((`customer_id` IS NULL OR `customer_id` = '') AND LOWER(TRIM(`customer_name`)) = LOWER(TRIM(?)))";
+        $bomParams[] = $customerName;
+    }
+    if ($requestedBomId !== '') {
+        $bomClauses[] = '`id` = ?';
+        $bomParams[] = $requestedBomId;
+    }
+
+    $bomRows = [];
+    if (!empty($bomClauses)) {
+        try {
+            $bStmt = $pdo->prepare("SELECT * FROM `solar_boms` WHERE `id` NOT LIKE 'bom-inv-%' AND (" . implode(' OR ', $bomClauses) . ') ORDER BY `updated_at` DESC, `created_at` DESC');
+            $bStmt->execute($bomParams);
+            $bomRows = $bStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } catch (Exception $e) {
+            $bomRows = [];
+        }
+    }
+
+    $bomOptions = [];
+    foreach ($bomRows as $r) {
+        $parsedItems = json_decode($r['items_json'] ?? '[]', true);
+        if (!is_array($parsedItems)) $parsedItems = [];
+        $nonInstallItems = [];
+        $nonInstallSum = 0.0;
+        foreach ($parsedItems as $bi) {
+            if (!is_array($bi)) continue;
+            $biId = (string)($bi['id'] ?? '');
+            if (isInstallationChargeBomItemPhp($bi) || str_starts_with($biId, 'bomi-install-')) {
+                continue;
+            }
+            $nonInstallItems[] = $bi;
+            $lineCost = floatval($bi['totalCost'] ?? 0);
+            if ($lineCost > 0) {
+                $nonInstallSum += $lineCost;
+            } else {
+                $nonInstallSum += floatval($bi['requiredQty'] ?? $bi['quantity'] ?? 0) * floatval($bi['estimatedUnitCost'] ?? $bi['unitPrice'] ?? 0);
+            }
+        }
+        $nonInstallSum = round($nonInstallSum, 2);
+        $rawTotal = round(floatval($r['total_estimated_cost'] ?? 0), 2);
+        $amount = (count($nonInstallItems) > 0 && $nonInstallSum > 0) ? $nonInstallSum : $rawTotal;
+        $capKw = floatval($r['system_capacity_kw'] ?? 0);
+        $pTitle = trim((string)($r['project_title'] ?? ''));
+        $bNum = trim((string)($r['bom_number'] ?? $r['id']));
+        $lbl = $bNum
+            . ($pTitle !== '' ? (' • ' . $pTitle) : '')
+            . ($capKw > 0 ? (' (' . $capKw . ' kW)') : '')
+            . ' — ₹' . number_format($amount, 2);
+
+        $bomOptions[] = [
+            'optionKey' => 'BOM:' . $r['id'],
+            'source' => 'BOM',
+            'bomId' => (string)$r['id'],
+            'quotationId' => '',
+            'code' => $bNum,
+            'label' => $lbl,
+            'projectId' => (string)($r['project_id'] ?? ''),
+            'projectTitle' => $pTitle,
+            'customerId' => (string)($r['customer_id'] ?? ''),
+            'customerName' => (string)($r['customer_name'] ?? ''),
+            'status' => (string)($r['status'] ?? 'APPROVED'),
+            'capacityKw' => $capKw,
+            'amount' => $amount,
+            'itemCount' => count($nonInstallItems) > 0 ? count($nonInstallItems) : count($parsedItems),
+            'updatedAt' => (string)($r['updated_at'] ?? ($r['created_at'] ?? ''))
+        ];
+    }
+
+    // 2. Fetch matching quotations from solar_quotations
+    $qClauses = [];
+    $qParams = [];
+    if ($customerId !== '') {
+        $qClauses[] = '`customer_id` = ?';
+        $qParams[] = $customerId;
+    }
+    if (!empty($customerProjectIds)) {
+        $qClauses[] = "(`project_id` != '' AND `project_id` IN (" . implode(', ', array_fill(0, count($customerProjectIds), '?')) . '))';
+        foreach ($customerProjectIds as $pid) $qParams[] = $pid;
+    }
+    if ($customerName !== '') {
+        $qClauses[] = 'LOWER(TRIM(`customer_name`)) = LOWER(TRIM(?))';
+        $qParams[] = $customerName;
+    }
+    if ($requestedQuotationId !== '') {
+        $qClauses[] = '`id` = ?';
+        $qParams[] = $requestedQuotationId;
+    }
+
+    $qRows = [];
+    if (!empty($qClauses)) {
+        try {
+            $qStmt = $pdo->prepare('SELECT * FROM `solar_quotations` WHERE (' . implode(' OR ', $qClauses) . ') ORDER BY `created_at` DESC');
+            $qStmt->execute($qParams);
+            $qRows = $qStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } catch (Exception $e) {
+            $qRows = [];
+        }
+    }
+
+    $quotationOptions = [];
+    foreach ($qRows as $r) {
+        $parsedItems = json_decode($r['items_json'] ?? '[]', true);
+        if (!is_array($parsedItems)) $parsedItems = [];
+        $itemsSum = 0.0;
+        foreach ($parsedItems as $qi) {
+            if (!is_array($qi)) continue;
+            $amt = floatval($qi['amount'] ?? 0);
+            if ($amt > 0) {
+                $itemsSum += $amt;
+            } else {
+                $itemsSum += floatval($qi['quantity'] ?? 0) * floatval($qi['rate'] ?? ($qi['unitPrice'] ?? 0));
+            }
+        }
+        $itemsSum = round($itemsSum, 2);
+        $fallbackBase = round(floatval($r['base_amount'] ?? 0) ?: floatval($r['subtotal'] ?? 0) ?: floatval($r['total_amount'] ?? 0), 2);
+        $amount = $itemsSum > 0 ? $itemsSum : $fallbackBase;
+        $capKw = floatval($r['capacity_kw'] ?? 0);
+        $qNum = trim((string)($r['quotation_number'] ?? $r['id']));
+        $lbl = $qNum . ' (Quotation BOM' . ($capKw > 0 ? (' • ' . $capKw . ' kW') : '') . ') — ₹' . number_format($amount, 2);
+
+        $quotationOptions[] = [
+            'optionKey' => 'QUOTATION:' . $r['id'],
+            'source' => 'QUOTATION',
+            'bomId' => '',
+            'quotationId' => (string)$r['id'],
+            'code' => $qNum,
+            'label' => $lbl,
+            'projectId' => (string)($r['project_id'] ?? ''),
+            'projectTitle' => '',
+            'customerId' => (string)($r['customer_id'] ?? ''),
+            'customerName' => (string)($r['customer_name'] ?? ''),
+            'status' => (string)($r['status'] ?? 'SENT'),
+            'capacityKw' => $capKw,
+            'amount' => $amount,
+            'itemCount' => count($parsedItems),
+            'updatedAt' => (string)($r['created_at'] ?? '')
+        ];
+    }
+
+    $allOptions = array_merge($bomOptions, $quotationOptions);
+    $statusScore = function ($st) {
+        $u = strtoupper(trim((string)$st));
+        if (in_array($u, ['APPROVED', 'ACCEPTED', 'RELEASED_TO_SITE', 'COMPLETED'], true)) return 100;
+        if ($u === 'SENT') return 60;
+        if ($u === 'DRAFT') return 20;
+        if (in_array($u, ['REJECTED', 'CANCELLED'], true)) return 0;
+        return 40;
+    };
+    $scoreOption = function ($opt) use ($projectId, $statusScore) {
+        $s = 0;
+        if ($projectId !== '' && ($opt['projectId'] ?? '') === $projectId) $s += 1000;
+        elseif ($projectId !== '' && empty($opt['projectId'])) $s += 250;
+        if (floatval($opt['amount'] ?? 0) > 0) $s += 500;
+        if (($opt['source'] ?? '') === 'BOM') $s += 200;
+        $s += $statusScore($opt['status'] ?? '');
+        return $s;
+    };
+
+    $sortedOptions = $allOptions;
+    usort($sortedOptions, function ($a, $b) use ($scoreOption) {
+        $diff = $scoreOption($b) - $scoreOption($a);
+        if ($diff !== 0) return $diff;
+        return strcmp((string)($b['updatedAt'] ?? ''), (string)($a['updatedAt'] ?? ''));
+    });
+
+    $selected = null;
+    if ($requestedQuotationId !== '') {
+        foreach ($sortedOptions as $o) {
+            if ($o['source'] === 'QUOTATION' && $o['quotationId'] === $requestedQuotationId) {
+                $selected = $o;
+                break;
+            }
+        }
+    } elseif ($requestedBomId !== '') {
+        foreach ($sortedOptions as $o) {
+            if ($o['source'] === 'BOM' && $o['bomId'] === $requestedBomId) {
+                $selected = $o;
+                break;
+            }
+        }
+    }
+
+    if ($selected === null) {
+        if ($projectId !== '') {
+            $projectScoped = array_values(array_filter($sortedOptions, function ($o) use ($projectId) {
+                return floatval($o['amount'] ?? 0) > 0 && ($o['projectId'] === $projectId || empty($o['projectId']));
+            }));
+            foreach ($projectScoped as $o) {
+                if ($o['projectId'] === $projectId) {
+                    $selected = $o;
+                    break;
+                }
+            }
+            if ($selected === null && !empty($projectScoped)) {
+                $selected = $projectScoped[0];
+            }
+        } else {
+            foreach ($sortedOptions as $o) {
+                if (floatval($o['amount'] ?? 0) > 0) {
+                    $selected = $o;
+                    break;
+                }
+            }
+            if ($selected === null && !empty($sortedOptions)) {
+                $selected = $sortedOptions[0];
+            }
+        }
+    }
+
+    if ($selected === null) {
+        $hasZeroCostMatch = false;
+        foreach ($sortedOptions as $o) {
+            if ($projectId === '' || $o['projectId'] === $projectId || empty($o['projectId'])) {
+                $hasZeroCostMatch = true;
+                break;
+            }
+        }
+        $msg = $hasZeroCostMatch
+            ? 'The associated BOM/Quotation has ₹0 estimated cost. Please add BOM items with valid rates before generating an invoice.'
+            : ($projectId !== ''
+                ? 'No associated BOM or Quotation exists in MySQL for the selected customer and project. Create an approved BOM or select another project.'
+                : 'No associated BOM or Quotation exists in MySQL for the selected customer. Create an approved BOM or Quotation first.');
+        return [
+            'found' => false,
+            'selected' => null,
+            'boms' => $bomOptions,
+            'quotations' => $quotationOptions,
+            'options' => $sortedOptions,
+            'message' => $msg
+        ];
+    }
+
+    if (!(floatval($selected['amount'] ?? 0) > 0)) {
+        return [
+            'found' => false,
+            'selected' => null,
+            'boms' => $bomOptions,
+            'quotations' => $quotationOptions,
+            'options' => $sortedOptions,
+            'message' => 'Associated ' . ($selected['source'] === 'QUOTATION' ? 'Quotation' : 'BOM') . ' (' . $selected['code'] . ') has ₹0 amount. Please add BOM line items first.'
+        ];
+    }
+
+    return [
+        'found' => true,
+        'selected' => $selected,
+        'boms' => $bomOptions,
+        'quotations' => $quotationOptions,
+        'options' => $sortedOptions,
+        'message' => 'Loaded ' . ($selected['source'] === 'QUOTATION' ? 'Quotation BOM' : 'BOM') . ' ' . $selected['code'] . ' (₹' . number_format(floatval($selected['amount']), 2) . ').'
+    ];
 }
 
 // Helper: Sales Invoices
@@ -4181,6 +4322,7 @@ function saveSalesInvoiceToDb($pdo, $item, $actor = null) {
     $projectId = $item['projectId'] ?? $item['project_id'] ?? ($ex['project_id'] ?? '');
     $projectTitle = $item['projectTitle'] ?? $item['project_title'] ?? ($ex['project_title'] ?? '');
     $bomId = trim((string)($item['bomId'] ?? $item['bom_id'] ?? ($ex['bom_id'] ?? '')));
+    $quotationId = trim((string)($item['quotationId'] ?? $item['quotation_id'] ?? ($ex['quotation_id'] ?? '')));
     $customerId = $item['customerId'] ?? $item['customer_id'] ?? ($ex['customer_id'] ?? '');
     $customerName = $item['customerName'] ?? $item['customer_name'] ?? ($ex['customer_name'] ?? 'Customer');
     $customerGst = $item['customerGst'] ?? $item['customer_gst'] ?? ($ex['customer_gst'] ?? '');
@@ -4197,23 +4339,22 @@ function saveSalesInvoiceToDb($pdo, $item, $actor = null) {
     $items = $item['items'] ?? (!empty($ex['items_json']) ? json_decode($ex['items_json'], true) : []);
     $parsedItems = is_string($items) ? (json_decode($items, true) ?: []) : $items;
 
-    // Deduplicate Installation Charge lines in invoice items
-    $itemsArr = [];
+    // Deduplicate Installation Charges and ALWAYS place it as the last line item
+    $nonInstallItems = [];
     $installLineItem = null;
     foreach ((is_array($parsedItems) ? $parsedItems : []) as $li) {
         if (isInstallationChargeBomItemPhp($li)) {
             if ($installLineItem === null) {
                 $installLineItem = array_merge($li, [
-                    'description' => 'Installation Charge',
+                    'description' => 'Installation Charges',
                     'sku' => !empty($li['sku']) ? $li['sku'] : 'SVC-INSTALL'
                 ]);
-                $itemsArr[] = $installLineItem;
             }
         } else {
-            $itemsArr[] = $li;
+            $nonInstallItems[] = $li;
         }
     }
-    $itemsJson = json_encode($itemsArr);
+    $itemsArr = $installLineItem !== null ? array_merge($nonInstallItems, [$installLineItem]) : $nonInstallItems;
 
     $subtotal = round(floatval($item['subtotal'] ?? ($ex['subtotal'] ?? 0)), 2);
     $hasGstPercentKey = array_key_exists('gstPercent', $item) || array_key_exists('gst_percent', $item);
@@ -4222,16 +4363,15 @@ function saveSalesInvoiceToDb($pdo, $item, $actor = null) {
         ? max(0.0, min(100.0, floatval($rawGstPercent)))
         : null;
     $gstAmount = round(floatval($item['taxAmount'] ?? $item['gstAmount'] ?? $item['gst_amount'] ?? ($ex['gst_amount'] ?? 0)), 2);
-    $hasExplicitInstallCharge = array_key_exists('installationCharge', $item)
-        || array_key_exists('installation_charge', $item)
-        || ($installLineItem !== null);
     $installFromLine = $installLineItem !== null
         ? round(floatval($installLineItem['taxableValue'] ?? ((floatval($installLineItem['quantity'] ?? 1) ?: 1) * floatval($installLineItem['unitPrice'] ?? 0))), 2)
         : 0.0;
     $installationCharge = round(
-        (array_key_exists('installationCharge', $item) || array_key_exists('installation_charge', $item))
-            ? floatval($item['installationCharge'] ?? $item['installation_charge'] ?? 0)
-            : ($installLineItem !== null ? $installFromLine : floatval($ex['installation_charge'] ?? 0)),
+        $installLineItem !== null
+            ? $installFromLine
+            : ((array_key_exists('installationCharge', $item) || array_key_exists('installation_charge', $item))
+                ? floatval($item['installationCharge'] ?? $item['installation_charge'] ?? 0)
+                : floatval($ex['installation_charge'] ?? 0)),
         2
     );
 
@@ -4314,7 +4454,7 @@ function saveSalesInvoiceToDb($pdo, $item, $actor = null) {
 
         $stmt = $pdo->prepare("
             INSERT INTO `solar_sales_invoices` (
-                `id`, `invoice_number`, `invoice_type`, `project_id`, `project_title`, `bom_id`,
+                `id`, `invoice_number`, `invoice_type`, `project_id`, `project_title`, `bom_id`, `quotation_id`,
                 `customer_id`, `customer_name`, `customer_gst`, `customer_address`,
                 `customer_state`, `customer_electricity_consumer_no`, `customer_sanctioned_load_kw`, `supply_type`,
                 `invoice_date`, `due_date`, `payment_terms`, `items_json`, `subtotal`, `gst_percent`, `gst_amount`, `installation_charge`,
@@ -4322,12 +4462,13 @@ function saveSalesInvoiceToDb($pdo, $item, $actor = null) {
                 `einvoice_irn`, `einvoice_ack_no`, `einvoice_ack_date`, `einvoice_status`,
                 `total_amount`, `payment_status`, `paid_amount`, `returned_amount`, `refunded_amount`, `balance_amount`, `bank_account_id`,
                 `eway_bill_number`, `eway_bill_details_json`, `warehouse_id`, `deduct_stock`, `stock_deducted`, `stock_deductions_json`, `notes`
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE
                 `invoice_type` = VALUES(`invoice_type`),
                 `project_id` = VALUES(`project_id`),
                 `project_title` = VALUES(`project_title`),
                 `bom_id` = VALUES(`bom_id`),
+                `quotation_id` = VALUES(`quotation_id`),
                 `customer_id` = VALUES(`customer_id`),
                 `customer_name` = VALUES(`customer_name`),
                 `customer_gst` = VALUES(`customer_gst`),
@@ -4367,7 +4508,7 @@ function saveSalesInvoiceToDb($pdo, $item, $actor = null) {
                 `notes` = VALUES(`notes`)
         ");
         $stmt->execute([
-            $id, $invNumber, $invType, $projectId, $projectTitle, $bomId,
+            $id, $invNumber, $invType, $projectId, $projectTitle, $bomId, $quotationId,
             $customerId, $customerName, $customerGst, $customerAddr,
             $customerState, $customerElectricityConsumerNo, $customerSanctionedLoadKw, $supplyType,
             $invDate, $dueDate, $paymentTerms, $finalItemsJson, $subtotal, $gstPercent, $gstAmount, $installationCharge,
@@ -4383,28 +4524,12 @@ function saveSalesInvoiceToDb($pdo, $item, $actor = null) {
     }
     $itemsArr = $finalItemsArr;
 
-    $linkedBom = null;
-    try {
-        $linkedBom = ensureLinkedBomInstallationChargePhp($pdo, [
-            'invoiceId' => $id,
-            'invoiceNumber' => $invNumber,
-            'requestedBomId' => $bomId,
-            'projectId' => $projectId,
-            'projectTitle' => $projectTitle,
-            'customerId' => $customerId,
-            'customerName' => $customerName,
-            'warehouseId' => $warehouseId,
-            'itemsArr' => $itemsArr,
-            'installationCharge' => $installationCharge,
-            'hasExplicitInstallCharge' => $hasExplicitInstallCharge,
-            'actorName' => $actor['name'] ?? ($actor['email'] ?? 'Accounts Officer')
-        ]);
-        if (!empty($linkedBom['id']) && $linkedBom['id'] !== $bomId) {
-            $bomId = $linkedBom['id'];
-            $pdo->prepare('UPDATE `solar_sales_invoices` SET `bom_id` = ? WHERE `id` = ?')->execute([$bomId, $id]);
-        }
-    } catch (Exception $e) {
-        error_log('BOM sync notice for invoice ' . $id . ': ' . $e->getMessage());
+    // Safely associate invoice reference on existing real BOM without mutating BOM line items or totals
+    if ($bomId !== '' && !str_starts_with($bomId, 'bom-inv-')) {
+        try {
+            $pdo->prepare("UPDATE `solar_boms` SET `linked_invoice_id` = ? WHERE `id` = ? AND (`linked_invoice_id` IS NULL OR `linked_invoice_id` = '')")
+                ->execute([$id, $bomId]);
+        } catch (Exception $e) {}
     }
 
     require_once __DIR__ . '/accounting.php';
@@ -4449,6 +4574,7 @@ function saveSalesInvoiceToDb($pdo, $item, $actor = null) {
         'projectId' => $projectId,
         'projectTitle' => $projectTitle,
         'bomId' => $bomId,
+        'quotationId' => $quotationId,
         'customerId' => $customerId,
         'customerName' => $customerName,
         'customerGst' => $customerGst,
@@ -10865,6 +10991,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
                 'projectId' => $r['project_id'] ?? '',
                 'projectTitle' => $r['project_title'] ?? '',
                 'bomId' => $r['bom_id'] ?? '',
+                'quotationId' => $r['quotation_id'] ?? '',
                 'customerId' => $r['customer_id'],
                 'customerName' => $r['customer_name'],
                 'customerGst' => $r['customer_gst'] ?? '',
@@ -15957,6 +16084,28 @@ if (preg_match('#^/purchase-orders/([^/]+)/?$#', $cleanPath, $matches)) {
     }
 }
 
+// GET /api/sales-invoices/bom-lookup
+if ($method === 'GET' && in_array($cleanPath, ['/sales-invoices/bom-lookup', '/sales-invoices/bom-lookup/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot access internal BOM lookup.']);
+        exit;
+    }
+    $result = resolveCustomerInvoiceBomPhp($pdo, [
+        'customerId' => $_GET['customerId'] ?? '',
+        'customerName' => $_GET['customerName'] ?? '',
+        'projectId' => $_GET['projectId'] ?? '',
+        'bomId' => $_GET['bomId'] ?? '',
+        'quotationId' => $_GET['quotationId'] ?? ''
+    ]);
+    http_response_code(200);
+    echo json_encode(['success' => true, 'data' => $result]);
+    exit;
+}
+
 // GET|POST /api/sales-invoices
 if (in_array($cleanPath, ['/sales-invoices', '/sales-invoices/'], true)) {
     $pdo = getDbConnection($dbConfig);
@@ -15984,6 +16133,7 @@ if (in_array($cleanPath, ['/sales-invoices', '/sales-invoices/'], true)) {
                 'projectId' => $r['project_id'] ?? '',
                 'projectTitle' => $r['project_title'] ?? '',
                 'bomId' => $r['bom_id'] ?? '',
+                'quotationId' => $r['quotation_id'] ?? '',
                 'customerId' => $r['customer_id'],
                 'customerName' => $r['customer_name'],
                 'customerGst' => $r['customer_gst'] ?? '',

@@ -666,6 +666,7 @@ CREATE TABLE IF NOT EXISTS `solar_sales_invoices` (
   `project_id` VARCHAR(64) DEFAULT '',
   `project_title` VARCHAR(255) DEFAULT '',
   `bom_id` VARCHAR(64) DEFAULT '',
+  `quotation_id` VARCHAR(64) DEFAULT '',
   `customer_id` VARCHAR(64) NOT NULL,
   `customer_name` VARCHAR(255) NOT NULL,
   `customer_gst` VARCHAR(64) DEFAULT '',

@@ -2534,6 +2534,28 @@ apiRouter.delete('/boms/:id', async (req: Request, res: Response) => {
 });
 
 // Sales Invoices
+apiRouter.get('/sales-invoices/bom-lookup', async (req: Request, res: Response) => {
+  try {
+    const actor = (req as any).user;
+    if (!actor) {
+      return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(actor)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot access internal BOM lookup.' });
+    }
+    const result = await dbManager.resolveCustomerInvoiceBom({
+      customerId: typeof req.query.customerId === 'string' ? req.query.customerId : '',
+      customerName: typeof req.query.customerName === 'string' ? req.query.customerName : '',
+      projectId: typeof req.query.projectId === 'string' ? req.query.projectId : '',
+      bomId: typeof req.query.bomId === 'string' ? req.query.bomId : '',
+      quotationId: typeof req.query.quotationId === 'string' ? req.query.quotationId : ''
+    });
+    res.json({ success: true, data: result });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to resolve customer BOM for invoice');
+  }
+});
+
 apiRouter.get('/sales-invoices', async (_req: Request, res: Response) => {
   try {
     const items = await dbManager.getSalesInvoices();

@@ -1231,6 +1231,7 @@ export interface SalesInvoice {
   projectId: string;
   projectTitle: string;
   bomId?: string;
+  quotationId?: string;
   linkedBom?: BillOfMaterials;
   invoiceDate: string;
   dueDate: string;
@@ -1264,6 +1265,33 @@ export interface SalesInvoice {
   stockDeducted: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface CustomerInvoiceBomOption {
+  optionKey: string;
+  source: 'BOM' | 'QUOTATION';
+  bomId: string;
+  quotationId: string;
+  code: string;
+  label: string;
+  projectId: string;
+  projectTitle: string;
+  customerId: string;
+  customerName: string;
+  status: string;
+  capacityKw: number;
+  amount: number;
+  itemCount: number;
+  updatedAt: string;
+}
+
+export interface CustomerInvoiceBomLookupResult {
+  found: boolean;
+  selected: CustomerInvoiceBomOption | null;
+  boms: CustomerInvoiceBomOption[];
+  quotations: CustomerInvoiceBomOption[];
+  options: CustomerInvoiceBomOption[];
+  message: string;
 }
 
 export type VendorSalesInvoiceStatus = 'DRAFT' | 'ISSUED' | 'PARTIALLY_PAID' | 'PAID' | 'OVERDUE';

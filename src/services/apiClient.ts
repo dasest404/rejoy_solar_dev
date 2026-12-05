@@ -3,6 +3,8 @@
  * Provides unified async communication with /api/* endpoints
  */
 
+import type { CustomerInvoiceBomLookupResult } from '../types/solar';
+
 export interface DbStatusResponse {
   success: boolean;
   connected: boolean;
@@ -996,6 +998,27 @@ class ApiClient {
   async getSalesInvoices(): Promise<any[]> {
     const res = await this.request(`${this.baseUrl}/sales-invoices`, { headers: this.getAuthHeaders() });
     return (await this.handleResponse(res)) || [];
+  }
+
+  async lookupCustomerInvoiceBom(params: {
+    customerId?: string;
+    customerName?: string;
+    projectId?: string;
+    bomId?: string;
+    quotationId?: string;
+  }): Promise<CustomerInvoiceBomLookupResult> {
+    const qs = new URLSearchParams();
+    if (params.customerId) qs.set('customerId', params.customerId);
+    if (params.customerName) qs.set('customerName', params.customerName);
+    if (params.projectId) qs.set('projectId', params.projectId);
+    if (params.bomId) qs.set('bomId', params.bomId);
+    if (params.quotationId) qs.set('quotationId', params.quotationId);
+    const queryStr = qs.toString();
+    const res = await this.request(
+      `${this.baseUrl}/sales-invoices/bom-lookup${queryStr ? `?${queryStr}` : ''}`,
+      { headers: this.getAuthHeaders() }
+    );
+    return await this.handleResponse<CustomerInvoiceBomLookupResult>(res);
   }
 
   async saveSalesInvoice(item: any): Promise<any> {

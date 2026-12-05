@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
@@ -10,7 +10,9 @@ import {
   ProductItem,
   ProductPackage,
   ProductPackageItem,
-  Warehouse
+  Warehouse,
+  CustomerInvoiceBomOption,
+  CustomerInvoiceBomLookupResult
 } from '../../types/solar';
 import { PrintPortal, triggerSafeWindowPrint } from '../common/PrintPortal';
 import { SearchableCustomerSelect } from '../common/SearchableCustomerSelect';
@@ -47,7 +49,8 @@ import {
   Layers,
   UserPlus,
   Wrench,
-  ShieldCheck
+  ShieldCheck,
+  RefreshCw
 } from 'lucide-react';
 
 type DraftInvoiceLineItem = Omit<InvoiceLineItem, 'id'> & { id?: string };
@@ -63,6 +66,66 @@ const isInstallationLineItem = (item: { sku?: string | null; description?: strin
   const sku = String(item?.sku || '').trim().toUpperCase();
   const desc = String(item?.description || '').trim().toLowerCase();
   return sku === 'SVC-INSTALL' || desc === 'installation charge' || desc === 'installation charges';
+};
+
+const buildInstallationLineItem = (
+  amount: number,
+  taxRate: number,
+  existingId?: string,
+  hsnCode: string = '9954'
+): DraftInvoiceLineItem => {
+  const safeAmount = Math.max(0, Number(Number(amount || 0).toFixed(2)));
+  const safeRate = Math.min(100, Math.max(0, Number.isFinite(Number(taxRate)) ? Number(taxRate) : 0));
+  const taxAmt = Number(((safeAmount * safeRate) / 100).toFixed(2));
+  return {
+    id: existingId || `ili-install-${Date.now()}`,
+    sku: 'SVC-INSTALL',
+    description: 'Installation Charges',
+    hsnCode: hsnCode || '9954',
+    quantity: 1,
+    unit: 'LS',
+    baseQuantity: 1,
+    baseUnit: 'LS',
+    conversionFactor: 1,
+    unitPrice: safeAmount,
+    taxRatePercent: safeRate,
+    taxAmount: taxAmt,
+    totalAmount: Number((safeAmount + taxAmt).toFixed(2))
+  };
+};
+
+const normalizeLineItemsWithInstallLast = <T extends DraftInvoiceLineItem>(items: T[]): T[] => {
+  const nonInstallItems: T[] = [];
+  let installItem: T | null = null;
+  for (const it of items || []) {
+    if (isInstallationLineItem(it)) {
+      if (!installItem) {
+        const qty = Number(it.quantity) > 0 ? Number(it.quantity) : 1;
+        const unitPrice = Math.max(0, Number(it.unitPrice || 0));
+        const rate = Math.min(100, Math.max(0, Number(it.taxRatePercent || 0)));
+        const baseAmt = qty * unitPrice;
+        const taxAmt = Number(((baseAmt * rate) / 100).toFixed(2));
+        installItem = {
+          ...it,
+          sku: 'SVC-INSTALL',
+          description: 'Installation Charges',
+          hsnCode: it.hsnCode || '9954',
+          quantity: qty,
+          unit: 'LS',
+          baseQuantity: qty,
+          baseUnit: 'LS',
+          conversionFactor: 1,
+          unitPrice,
+          taxRatePercent: rate,
+          taxAmount: taxAmt,
+          totalAmount: Number((baseAmt + taxAmt).toFixed(2))
+        };
+      }
+    } else {
+      nonInstallItems.push(it);
+    }
+  }
+  return installItem ? [...nonInstallItems, installItem] : nonInstallItems;
 };
 
 const getEffectiveGstPercent = (inv: Pick<SalesInvoice, 'gstPercent' | 'subtotal' | 'taxAmount' | 'items'>): number => {
@@ -127,6 +190,12 @@ export const InvoiceCreator: React.FC = () => {
   const [formSupplyType, setFormSupplyType] = useState<'INTRA_STATE' | 'INTER_STATE'>('INTRA_STATE');
   const [formManualGstPercent, setFormManualGstPercent] = useState<string>('0');
   const [formProjectId, setFormProjectId] = useState('');
+  const [formBomId, setFormBomId] = useState('');
+  const [formQuotationId, setFormQuotationId] = useState('');
+  const [bomLookupLoading, setBomLookupLoading] = useState(false);
+  const [bomLookupResult, setBomLookupResult] = useState<CustomerInvoiceBomLookupResult | null>(null);
+  const [bomValidationError, setBomValidationError] = useState<string | null>(null);
+  const bomLookupSeqRef = useRef(0);
   const [formInvoiceType, setFormInvoiceType] =
     useState<SalesInvoice['invoiceType']>('TAX_INVOICE');
   const [formStatus, setFormStatus] = useState<SalesInvoice['status'] | string>('ISSUED');
@@ -294,22 +363,107 @@ export const InvoiceCreator: React.FC = () => {
     [customers, formCustomerId]
   );
 
-  const createDefaultInstallLineItem = (taxRate: number): DraftInvoiceLineItem => ({
-    id: `ili-install-${Date.now()}`,
-    sku: 'SVC-INSTALL',
-    description: 'Installation Charge',
-    hsnCode: '9954',
-    quantity: 1,
-    unit: 'LS',
-    unitPrice: 0,
-    taxRatePercent: taxRate,
-    taxAmount: 0,
-    totalAmount: 0
-  });
+  const applySelectedBomOptionToLineItems = (
+    option: CustomerInvoiceBomOption,
+    gstOverride?: number
+  ) => {
+    setLineItems(prev => {
+      const nonInstall = prev.filter(it => !isInstallationLineItem(it));
+      const prevInstall = prev.find(it => isInstallationLineItem(it));
+      const fallbackGst =
+        gstOverride !== undefined
+          ? gstOverride
+          : prevInstall && Number.isFinite(Number(prevInstall.taxRatePercent))
+          ? Number(prevInstall.taxRatePercent)
+          : formManualGstPercent.trim() !== '' && Number.isFinite(Number(formManualGstPercent))
+          ? Math.min(100, Math.max(0, Number(formManualGstPercent)))
+          : Number(itemTaxRate || 0);
+      const installRow = buildInstallationLineItem(
+        Number(option.amount || 0),
+        fallbackGst,
+        prevInstall?.id,
+        prevInstall?.hsnCode || '9954'
+      );
+      return [...nonInstall, installRow];
+    });
+  };
+
+  const fetchAndApplyCustomerBom = async (opts: {
+    customerId?: string;
+    customerName?: string;
+    projectId?: string;
+    bomId?: string;
+    quotationId?: string;
+    preserveExistingInstallAmount?: boolean;
+    gstRateOverride?: number;
+  }) => {
+    const seq = ++bomLookupSeqRef.current;
+    const custId = (opts.customerId || '').trim();
+    const custName = (opts.customerName || '').trim();
+
+    if (!custId && !custName) {
+      setBomLookupLoading(false);
+      setBomLookupResult(null);
+      setBomValidationError(null);
+      setFormBomId('');
+      setFormQuotationId('');
+      setLineItems(prev => prev.filter(it => !isInstallationLineItem(it)));
+      return;
+    }
+
+    setBomLookupLoading(true);
+    setBomValidationError(null);
+    try {
+      const res = await storageService.lookupCustomerInvoiceBomAsync({
+        customerId: custId,
+        customerName: custName,
+        projectId: (opts.projectId || '').trim(),
+        bomId: (opts.bomId || '').trim(),
+        quotationId: (opts.quotationId || '').trim()
+      });
+      if (bomLookupSeqRef.current !== seq) return;
+
+      setBomLookupResult(res);
+      if (res.found && res.selected && Number(res.selected.amount) > 0) {
+        setFormBomId(res.selected.bomId || '');
+        setFormQuotationId(res.selected.quotationId || '');
+        setBomValidationError(null);
+        if (!opts.preserveExistingInstallAmount) {
+          applySelectedBomOptionToLineItems(res.selected, opts.gstRateOverride);
+        }
+      } else {
+        setFormBomId('');
+        setFormQuotationId('');
+        const errMsg =
+          res.message ||
+          'No associated BOM or Quotation with a valid amount was found in MySQL for this customer.';
+        setBomValidationError(errMsg);
+        if (!opts.preserveExistingInstallAmount) {
+          setLineItems(prev => prev.filter(it => !isInstallationLineItem(it)));
+        }
+      }
+    } catch (err: any) {
+      if (bomLookupSeqRef.current !== seq) return;
+      const errMsg =
+        err?.message || 'Unable to fetch customer BOM from MySQL. Please verify database connectivity.';
+      setBomLookupResult(null);
+      setBomValidationError(errMsg);
+      if (!opts.preserveExistingInstallAmount) {
+        setFormBomId('');
+        setFormQuotationId('');
+        setLineItems(prev => prev.filter(it => !isInstallationLineItem(it)));
+      }
+    } finally {
+      if (bomLookupSeqRef.current === seq) {
+        setBomLookupLoading(false);
+      }
+    }
+  };
 
   const resetInvoiceForm = () => {
     const todayStr = new Date().toISOString().slice(0, 10);
     const dueStr = new Date(Date.now() + 15 * 86400000).toISOString().slice(0, 10);
+    bomLookupSeqRef.current += 1;
     setEditingInvoice(null);
     setFormCustomerId('');
     setFormCustomerGst('');
@@ -320,6 +474,11 @@ export const InvoiceCreator: React.FC = () => {
     setFormSupplyType('INTRA_STATE');
     setFormManualGstPercent('0');
     setFormProjectId('');
+    setFormBomId('');
+    setFormQuotationId('');
+    setBomLookupLoading(false);
+    setBomLookupResult(null);
+    setBomValidationError(null);
     setFormInvoiceType('TAX_INVOICE');
     setFormStatus('ISSUED');
     setFormInvoiceDate(todayStr);
@@ -334,7 +493,7 @@ export const InvoiceCreator: React.FC = () => {
     setFormPaymentReference('');
     const primaryBank = bankAccounts.find(b => b.isPrimary) || bankAccounts[0];
     setFormBankAccountId(primaryBank?.id || '');
-    setLineItems([createDefaultInstallLineItem(0)]);
+    setLineItems([]);
     setItemMode('PRODUCT');
     setSelectedProductId('');
     setSelectedPackageId('');
@@ -357,6 +516,7 @@ export const InvoiceCreator: React.FC = () => {
   const openEditModal = (inv: SalesInvoice) => {
     const fallbackToday = new Date().toISOString().slice(0, 10);
     const matchedCust = customers.find(c => c.id === inv.customerId) || null;
+    bomLookupSeqRef.current += 1;
     setViewingInvoiceId(null);
     setEditingInvoice(inv);
     setFormCustomerId(inv.customerId || '');
@@ -377,30 +537,33 @@ export const InvoiceCreator: React.FC = () => {
         : 'INTRA_STATE';
     setFormSupplyType(inferredSupplyType);
 
-    // Deduplicate Installation Charge rows if legacy data had >1
+    // Deduplicate Installation Charges and place it strictly last
     const rawItems = Array.isArray(inv.items) ? inv.items : [];
-    let seenInstall = false;
-    const cleanedItems: DraftInvoiceLineItem[] = [];
-    for (const it of rawItems) {
-      if (isInstallationLineItem(it)) {
-        if (seenInstall) continue;
-        seenInstall = true;
-        cleanedItems.push({ ...it, sku: it.sku || 'SVC-INSTALL', description: 'Installation Charge' });
-      } else {
-        cleanedItems.push({
-          ...it,
-          isPackage: Boolean(it.isPackage || it.packageId),
-          baseQuantity: it.baseQuantity ?? Number(it.quantity || 0),
-          baseUnit: it.baseUnit || it.unit || 'NOS',
-          conversionFactor: it.conversionFactor ?? 1
-        });
-      }
-    }
+    const mappedItems: DraftInvoiceLineItem[] = rawItems.map(it =>
+      isInstallationLineItem(it)
+        ? { ...it, sku: it.sku || 'SVC-INSTALL', description: 'Installation Charges' }
+        : {
+            ...it,
+            isPackage: Boolean(it.isPackage || it.packageId),
+            baseQuantity: it.baseQuantity ?? Number(it.quantity || 0),
+            baseUnit: it.baseUnit || it.unit || 'NOS',
+            conversionFactor: it.conversionFactor ?? 1
+          }
+    );
+    const cleanedItems = normalizeLineItemsWithInstallLast(mappedItems);
+    const existingInstallRow = cleanedItems.find(it => isInstallationLineItem(it));
+    const existingInstallAmount = existingInstallRow
+      ? Number(existingInstallRow.quantity || 1) * Number(existingInstallRow.unitPrice || 0)
+      : 0;
 
     const effectiveGst = getEffectiveGstPercent(inv);
     setFormManualGstPercent(String(effectiveGst));
     setItemTaxRate(effectiveGst);
     setFormProjectId(inv.projectId || '');
+    setFormBomId(inv.bomId || '');
+    setFormQuotationId(inv.quotationId || '');
+    setBomLookupResult(null);
+    setBomValidationError(null);
     setFormInvoiceType(inv.invoiceType || 'TAX_INVOICE');
     setFormStatus(inv.status || 'ISSUED');
     setFormInvoiceDate((inv.invoiceDate || '').slice(0, 10) || fallbackToday);
@@ -429,6 +592,18 @@ export const InvoiceCreator: React.FC = () => {
     setIsQuickCustomerOpen(false);
     setQuickCustomerPrefill('');
     setIsFormModalOpen(true);
+
+    if (inv.customerId || inv.customerName) {
+      void fetchAndApplyCustomerBom({
+        customerId: inv.customerId,
+        customerName: inv.customerName,
+        projectId: inv.projectId,
+        bomId: inv.bomId,
+        quotationId: inv.quotationId,
+        preserveExistingInstallAmount: existingInstallAmount > 0,
+        gstRateOverride: effectiveGst
+      });
+    }
   };
 
   const closeFormModal = () => {
@@ -441,25 +616,28 @@ export const InvoiceCreator: React.FC = () => {
     const safeRate = Math.min(100, Math.max(0, Number.isFinite(rate) ? rate : 0));
     setItemTaxRate(safeRate);
     setLineItems(prev =>
-      prev.map(it => {
-        const qty = Number(it.quantity) || 0;
-        const price = Number(it.unitPrice) || 0;
-        const baseAmount = qty * price;
-        const taxAmt = Number(((baseAmount * safeRate) / 100).toFixed(2));
-        const totalAmt = Number((baseAmount + taxAmt).toFixed(2));
-        return {
-          ...it,
-          taxRatePercent: safeRate,
-          taxAmount: taxAmt,
-          totalAmount: totalAmt
-        };
-      })
+      normalizeLineItemsWithInstallLast(
+        prev.map(it => {
+          const qty = Number(it.quantity) || 0;
+          const price = Number(it.unitPrice) || 0;
+          const baseAmount = qty * price;
+          const taxAmt = Number(((baseAmount * safeRate) / 100).toFixed(2));
+          const totalAmt = Number((baseAmount + taxAmt).toFixed(2));
+          return {
+            ...it,
+            taxRatePercent: safeRate,
+            taxAmount: taxAmt,
+            totalAmount: totalAmt
+          };
+        })
+      )
     );
   };
 
   const handleSelectCustomer = (cust: Customer | null) => {
     setFormError(null);
     if (!cust) {
+      bomLookupSeqRef.current += 1;
       setFormCustomerId('');
       setFormCustomerGst('');
       setFormCustomerState('');
@@ -467,6 +645,12 @@ export const InvoiceCreator: React.FC = () => {
       setFormCustomerConsumerNo('');
       setFormCustomerSanctionedLoad(0);
       setFormSupplyType('INTRA_STATE');
+      setFormBomId('');
+      setFormQuotationId('');
+      setBomLookupLoading(false);
+      setBomLookupResult(null);
+      setBomValidationError(null);
+      setLineItems(prev => prev.filter(it => !isInstallationLineItem(it)));
       return;
     }
 
@@ -496,8 +680,19 @@ export const InvoiceCreator: React.FC = () => {
         p.customerId === cust.id ||
         (p.customerName || '').trim().toLowerCase() === cust.name.trim().toLowerCase()
     );
-    if (!formProjectId || (formProjectId && !projects.some(p => p.id === formProjectId && p.customerId === cust.id))) {
-      setFormProjectId(cust.activeProjectId || matchingProj?.id || '');
+    const hasValidExistingProject =
+      Boolean(formProjectId) &&
+      projects.some(
+        p =>
+          p.id === formProjectId &&
+          (p.customerId === cust.id ||
+            (p.customerName || '').trim().toLowerCase() === cust.name.trim().toLowerCase())
+      );
+    const resolvedProjectId = hasValidExistingProject
+      ? formProjectId
+      : cust.activeProjectId || matchingProj?.id || '';
+    if (resolvedProjectId !== formProjectId) {
+      setFormProjectId(resolvedProjectId);
     }
 
     // Apply customer GST configuration if present (or 0 if EXEMPT / non-GST)
@@ -516,6 +711,13 @@ export const InvoiceCreator: React.FC = () => {
       setFormManualGstPercent(String(configuredRate));
       applyGstRateToAllItems(configuredRate);
     }
+
+    void fetchAndApplyCustomerBom({
+      customerId: cust.id,
+      customerName: cust.name,
+      projectId: resolvedProjectId,
+      gstRateOverride: configuredRate !== null ? configuredRate : undefined
+    });
   };
 
   const handleManualGstInput = (raw: string) => {
@@ -653,22 +855,11 @@ export const InvoiceCreator: React.FC = () => {
     const totalAmt = Number((baseAmount + taxAmt).toFixed(2));
 
     if (candidateInstall) {
-      const existingInstallIdx = lineItems.findIndex(it => isInstallationLineItem(it));
-      if (existingInstallIdx >= 0) {
-        // Update existing Installation Charge rather than duplicating
-        handleUpdateLineItem(existingInstallIdx, {
-          quantity: itemQty,
-          unitPrice: itemUnitPrice,
-          taxRatePercent: effectiveRate
-        });
-        showToast('Updated existing Installation Charge line item (duplicates prevented).', 'info');
-        setSelectedProductId('');
-        setCustomItemDesc('');
-        setItemQty(1);
-        setItemUnit('NOS');
-        setItemUnitPrice(0);
-        return;
-      }
+      showToast(
+        'Installation Charges is automatically populated from the customer’s BOM in MySQL.',
+        'info'
+      );
+      return;
     }
 
     const newItem: DraftInvoiceLineItem = {
@@ -676,9 +867,9 @@ export const InvoiceCreator: React.FC = () => {
       packageId: pkg?.id,
       isPackage: Boolean(pkg),
       packageComponents: pkg?.items,
-      sku: candidateInstall ? 'SVC-INSTALL' : pkg?.sku || prod?.sku,
-      description: candidateInstall ? 'Installation Charge' : customItemDesc.trim(),
-      hsnCode: candidateInstall ? '9954' : itemHsn.trim(),
+      sku: pkg?.sku || prod?.sku,
+      description: customItemDesc.trim(),
+      hsnCode: itemHsn.trim(),
       quantity: itemQty,
       unit: resolvedUnit,
       baseQuantity,
@@ -690,7 +881,7 @@ export const InvoiceCreator: React.FC = () => {
       totalAmount: totalAmt
     };
 
-    setLineItems(prev => [...prev, newItem]);
+    setLineItems(prev => normalizeLineItemsWithInstallLast([...prev, newItem]));
     setSelectedProductId('');
     setSelectedPackageId('');
     setCustomItemDesc('');
@@ -708,8 +899,16 @@ export const InvoiceCreator: React.FC = () => {
     setLineItems(prev => {
       const updated = prev.map((it, i) => {
         if (i !== index) return it;
-        const merged: DraftInvoiceLineItem = { ...it, ...patch };
-        if (merged.productId && !merged.isPackage && !isInstallationLineItem(merged)) {
+        const isInstall = isInstallationLineItem(it);
+        const merged: DraftInvoiceLineItem = isInstall
+          ? {
+              ...it,
+              hsnCode: patch.hsnCode !== undefined ? patch.hsnCode : it.hsnCode,
+              taxRatePercent:
+                patch.taxRatePercent !== undefined ? patch.taxRatePercent : it.taxRatePercent
+            }
+          : { ...it, ...patch };
+        if (merged.productId && !merged.isPackage && !isInstall) {
           const prod = products.find(p => p.id === merged.productId);
           if (prod) {
             if (patch.unit !== undefined && patch.unit !== it.unit && patch.unitPrice === undefined) {
@@ -752,63 +951,39 @@ export const InvoiceCreator: React.FC = () => {
           setFormManualGstPercent('');
         }
       }
-      return updated;
+      return normalizeLineItemsWithInstallLast(updated);
     });
   };
 
-  const handleInstallationChargeAmountChange = (rawAmount: string) => {
-    if (!canManageInvoices) return;
-    const numeric = rawAmount === '' ? 0 : Math.max(0, Number(rawAmount));
-    const safePrice = Number.isFinite(numeric) ? numeric : 0;
-    const activeRate =
-      formManualGstPercent.trim() !== '' && Number.isFinite(Number(formManualGstPercent))
-        ? Math.min(100, Math.max(0, Number(formManualGstPercent)))
-        : Number(itemTaxRate || 0);
-
-    setLineItems(prev => {
-      const idx = prev.findIndex(it => isInstallationLineItem(it));
-      if (idx >= 0) {
-        return prev.map((it, i) => {
-          if (i !== idx) return it;
-          const qty = Number(it.quantity) > 0 ? Number(it.quantity) : 1;
-          const perUnitPrice = Number((safePrice / qty).toFixed(2));
-          const rate = Number.isFinite(Number(it.taxRatePercent))
-            ? Number(it.taxRatePercent)
-            : activeRate;
-          const baseAmount = qty * perUnitPrice;
-          const taxAmt = Number(((baseAmount * rate) / 100).toFixed(2));
-          const totalAmt = Number((baseAmount + taxAmt).toFixed(2));
-          return {
-            ...it,
-            sku: 'SVC-INSTALL',
-            description: 'Installation Charge',
-            unitPrice: perUnitPrice,
-            taxAmount: taxAmt,
-            totalAmount: totalAmt
-          };
-        });
+  const handleSelectBomOptionKey = (optionKey: string) => {
+    if (!bomLookupResult?.options?.length) return;
+    const picked = bomLookupResult.options.find(o => o.optionKey === optionKey);
+    if (!picked) return;
+    setBomLookupResult(prev => (prev ? { ...prev, selected: picked, found: picked.amount > 0 } : prev));
+    if (picked.amount > 0) {
+      setFormBomId(picked.bomId || '');
+      setFormQuotationId(picked.quotationId || '');
+      setBomValidationError(null);
+      if (picked.projectId && projects.some(p => p.id === picked.projectId)) {
+        setFormProjectId(picked.projectId);
       }
-      const taxAmt = Number(((safePrice * activeRate) / 100).toFixed(2));
-      return [
-        ...prev,
-        {
-          id: `ili-install-${Date.now()}`,
-          sku: 'SVC-INSTALL',
-          description: 'Installation Charge',
-          hsnCode: '9954',
-          quantity: 1,
-          unit: 'LS',
-          unitPrice: safePrice,
-          taxRatePercent: activeRate,
-          taxAmount: taxAmt,
-          totalAmount: Number((safePrice + taxAmt).toFixed(2))
-        }
-      ];
-    });
+      applySelectedBomOptionToLineItems(picked);
+    } else {
+      setFormBomId('');
+      setFormQuotationId('');
+      setBomValidationError(
+        `Associated ${picked.source === 'QUOTATION' ? 'Quotation' : 'BOM'} (${picked.code}) has ₹0 amount. Please add BOM line items first.`
+      );
+      setLineItems(prev => prev.filter(it => !isInstallationLineItem(it)));
+    }
   };
 
   const handleRemoveLineItem = (index: number) => {
-    setLineItems(prev => prev.filter((_, i) => i !== index));
+    setLineItems(prev => {
+      const target = prev[index];
+      if (target && isInstallationLineItem(target)) return prev;
+      return prev.filter((_, i) => i !== index);
+    });
   };
 
   const installationChargeAmount = useMemo(() => {
@@ -911,10 +1086,8 @@ export const InvoiceCreator: React.FC = () => {
       }
     }
 
-    // Ensure deduplicated Installation Charge item is always present once on every saved Sales Invoice
-    let seenInstallRow = false;
-    const normalizedLineItems: InvoiceLineItem[] = [];
-    lineItems.forEach((it, idx) => {
+    // Deduplicate Installation Charges and strictly place it as the LAST line item
+    const computedRows: InvoiceLineItem[] = lineItems.map((it, idx) => {
       const qty = Number(it.quantity) || 0;
       const price = Number(it.unitPrice) || 0;
       const rate = Number.isFinite(Number(it.taxRatePercent)) ? Number(it.taxRatePercent) : 0;
@@ -932,11 +1105,11 @@ export const InvoiceCreator: React.FC = () => {
           conversionFactor = conv.conversionFactor;
         }
       }
-      const row: InvoiceLineItem = {
+      return {
         ...it,
         id: it.id || `ili-${Date.now()}-${idx}`,
         sku: isInstallationLineItem(it) ? 'SVC-INSTALL' : it.sku,
-        description: isInstallationLineItem(it) ? 'Installation Charge' : it.description,
+        description: isInstallationLineItem(it) ? 'Installation Charges' : it.description,
         quantity: qty,
         baseQuantity,
         baseUnit,
@@ -946,29 +1119,17 @@ export const InvoiceCreator: React.FC = () => {
         taxAmount: tAmt,
         totalAmount: Number((baseAmt + tAmt).toFixed(2))
       };
-      if (isInstallationLineItem(row)) {
-        if (!seenInstallRow) {
-          seenInstallRow = true;
-          normalizedLineItems.push(row);
-        }
-      } else {
-        normalizedLineItems.push(row);
-      }
     });
 
-    if (!seenInstallRow) {
-      normalizedLineItems.push({
-        id: `ili-install-${Date.now()}`,
-        sku: 'SVC-INSTALL',
-        description: 'Installation Charge',
-        hsnCode: '9954',
-        quantity: 1,
-        unit: 'LS',
-        unitPrice: 0,
-        taxRatePercent: formEffectiveGstPercent,
-        taxAmount: 0,
-        totalAmount: 0
-      });
+    const normalizedLineItems = normalizeLineItemsWithInstallLast(computedRows) as InvoiceLineItem[];
+    const installRow = normalizedLineItems.find(it => isInstallationLineItem(it));
+    if (!installRow || Number(installRow.unitPrice || 0) <= 0) {
+      const msg =
+        bomValidationError ||
+        'No associated BOM amount found for the selected customer/project. Create an approved BOM or Quotation before saving this Tax Invoice.';
+      setFormError(msg);
+      showToast(msg, 'warning');
+      return;
     }
 
     const finalSubtotal = Number(
@@ -1130,7 +1291,8 @@ export const InvoiceCreator: React.FC = () => {
       projectTitle: formProjectId
         ? project?.title || editingInvoice?.projectTitle || ''
         : '',
-      bomId: editingInvoice?.bomId,
+      bomId: formBomId || editingInvoice?.bomId || undefined,
+      quotationId: formQuotationId || editingInvoice?.quotationId || undefined,
       invoiceDate: formInvoiceDate,
       dueDate: formDueDate,
       status: formStatus as SalesInvoice['status'],
@@ -1667,7 +1829,19 @@ export const InvoiceCreator: React.FC = () => {
                   </label>
                   <select
                     value={formProjectId}
-                    onChange={e => setFormProjectId(e.target.value)}
+                    onChange={e => {
+                      const nextProjId = e.target.value;
+                      setFormProjectId(nextProjId);
+                      setFormError(null);
+                      if (formCustomerId) {
+                        const cust = customers.find(c => c.id === formCustomerId);
+                        void fetchAndApplyCustomerBom({
+                          customerId: formCustomerId,
+                          customerName: cust?.name || '',
+                          projectId: nextProjId
+                        });
+                      }
+                    }}
                     className="w-full px-3 py-2 text-xs bg-white text-slate-900 border border-slate-300 rounded-xl focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
                   >
                     <option value="">-- None / General Supply --</option>
@@ -1737,12 +1911,16 @@ export const InvoiceCreator: React.FC = () => {
                   </div>
                   <div>
                     <span className="text-[10px] font-bold text-slate-400 uppercase block">
-                      Linked BOM Sync
+                      Linked BOM Source
                     </span>
                     <span className="font-semibold text-amber-700">
-                      {editingInvoice?.bomId
-                        ? `Linked (${editingInvoice.bomId})`
-                        : 'Auto-creates BOM w/ Install Charge'}
+                      {bomLookupLoading
+                        ? 'Fetching BOM...'
+                        : formBomId
+                        ? `BOM (${formBomId})`
+                        : formQuotationId
+                        ? `Quotation (${formQuotationId})`
+                        : 'No BOM Linked'}
                     </span>
                   </div>
                 </div>
@@ -1832,35 +2010,88 @@ export const InvoiceCreator: React.FC = () => {
                 </div>
               </div>
 
-              {/* Installation Charge & Manual GST Configuration Panel */}
+              {/* BOM Auto-Population & Manual GST Configuration Panel */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {/* Auto Installation Charge Sync Box */}
+                {/* Auto Installation Charges (MySQL BOM Sync) Box */}
                 <div className="bg-amber-50/70 border border-amber-200 rounded-xl p-3.5 flex flex-col justify-between gap-2">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-xs font-bold text-amber-950">
                       <Wrench className="w-4 h-4 text-amber-600" />
-                      <span>Installation Charge (Auto-Synced to BOM)</span>
+                      <span>Installation Charges (Auto-Populated from BOM)</span>
                     </div>
-                    <span className="text-[10px] font-semibold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
-                      1 Entry / BOM
-                    </span>
+                    {formCustomerId && (
+                      <button
+                        type="button"
+                        disabled={bomLookupLoading}
+                        onClick={() => {
+                          const cust = customers.find(c => c.id === formCustomerId);
+                          void fetchAndApplyCustomerBom({
+                            customerId: formCustomerId,
+                            customerName: cust?.name || editingInvoice?.customerName || '',
+                            projectId: formProjectId,
+                            bomId: formBomId,
+                            quotationId: formQuotationId
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 disabled:opacity-50 px-2 py-0.5 rounded transition-colors cursor-pointer"
+                        title="Re-fetch latest BOM amount from MySQL"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${bomLookupLoading ? 'animate-spin' : ''}`} />
+                        Sync BOM
+                      </button>
+                    )}
                   </div>
-                  <div className="flex items-center gap-2">
-                    <span className="text-xs font-bold text-slate-600">₹</span>
-                    <input
-                      type="number"
-                      min={0}
-                      step="0.01"
-                      disabled={!canManageInvoices}
-                      value={installationChargeAmount}
-                      onChange={e => handleInstallationChargeAmountChange(e.target.value)}
-                      placeholder="Enter installation charge amount (₹)"
-                      className="flex-1 px-3 py-1.5 text-sm font-mono font-bold bg-white text-slate-900 border border-amber-300 rounded-lg tabular-nums focus:outline-none focus:ring-2 focus:ring-amber-500/20"
-                    />
-                  </div>
-                  <p className="text-[11px] text-amber-900/80">
-                    Automatically creates/updates a single <strong>Installation Charge</strong> item in the linked Bill of Materials without duplicates.
-                  </p>
+
+                  {bomLookupLoading ? (
+                    <div className="flex items-center gap-2 py-2 text-xs text-amber-800 font-medium">
+                      <Loader2 className="w-4 h-4 animate-spin text-amber-600" />
+                      <span>Fetching associated BOM from production MySQL...</span>
+                    </div>
+                  ) : (
+                    <>
+                      {bomLookupResult && bomLookupResult.options.length > 0 && (
+                        <div>
+                          <label className="block text-[10px] font-bold text-amber-900 uppercase mb-1">
+                            Associated BOM / Quotation ({bomLookupResult.options.length})
+                          </label>
+                          <select
+                            value={
+                              bomLookupResult.selected?.optionKey ||
+                              (formBomId ? `BOM:${formBomId}` : formQuotationId ? `QUOTATION:${formQuotationId}` : '')
+                            }
+                            onChange={e => handleSelectBomOptionKey(e.target.value)}
+                            className="w-full px-2.5 py-1.5 text-xs bg-white text-slate-900 border border-amber-300 rounded-lg font-medium"
+                          >
+                            {bomLookupResult.options.map(opt => (
+                              <option key={opt.optionKey} value={opt.optionKey}>
+                                {opt.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-between bg-white border border-amber-200 rounded-lg px-3 py-2">
+                        <span className="text-[11px] font-semibold text-slate-600">
+                          BOM Installation Charges (Last Line Item)
+                        </span>
+                        <span className="text-sm font-mono font-bold text-amber-900 tabular-nums">
+                          ₹{installationChargeAmount.toLocaleString('en-IN')}
+                        </span>
+                      </div>
+
+                      {bomValidationError ? (
+                        <div className="p-2 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-[11px] flex items-start gap-1.5">
+                          <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-600" />
+                          <span>{bomValidationError}</span>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-amber-900/80">
+                          Automatically fetched from MySQL BOM and placed as the <strong>last line item</strong> named <strong>Installation Charges</strong>.
+                        </p>
+                      )}
+                    </>
+                  )}
                 </div>
 
                 {/* Manual GST % Configuration Box */}
@@ -2222,11 +2453,14 @@ export const InvoiceCreator: React.FC = () => {
                           <td className="p-2">
                             <input
                               type="text"
+                              readOnly={isInstallRow}
                               value={it.hsnCode}
                               onChange={e =>
                                 handleUpdateLineItem(idx, { hsnCode: e.target.value })
                               }
-                              className="w-full px-2 py-1 text-center font-mono text-[11px] text-slate-600 border border-slate-200 rounded bg-white"
+                              className={`w-full px-2 py-1 text-center font-mono text-[11px] text-slate-600 border border-slate-200 rounded ${
+                                isInstallRow ? 'bg-amber-50/60' : 'bg-white'
+                              }`}
                             />
                           </td>
                           <td className="p-2">
@@ -2235,13 +2469,16 @@ export const InvoiceCreator: React.FC = () => {
                                 type="number"
                                 step="any"
                                 min="0.0001"
+                                readOnly={isInstallRow}
                                 value={it.quantity}
                                 onChange={e =>
                                   handleUpdateLineItem(idx, {
                                     quantity: Number(e.target.value)
                                   })
                                 }
-                                className="w-16 px-1.5 py-1 text-center font-bold text-slate-700 border border-slate-200 rounded bg-white tabular-nums"
+                                className={`w-16 px-1.5 py-1 text-center font-bold text-slate-700 border border-slate-200 rounded tabular-nums ${
+                                  isInstallRow ? 'bg-amber-50/60' : 'bg-white'
+                                }`}
                               />
                               {rowProduct ? (
                                 <select
@@ -2275,13 +2512,16 @@ export const InvoiceCreator: React.FC = () => {
                               type="number"
                               step="any"
                               min="0"
+                              readOnly={isInstallRow}
                               value={it.unitPrice}
                               onChange={e =>
                                 handleUpdateLineItem(idx, {
                                   unitPrice: Number(e.target.value)
                                 })
                               }
-                              className="w-24 px-2 py-1 text-right font-mono text-slate-700 border border-slate-200 rounded bg-white tabular-nums"
+                              className={`w-24 px-2 py-1 text-right font-mono text-slate-700 border border-slate-200 rounded tabular-nums ${
+                                isInstallRow ? 'bg-amber-50/60 font-semibold' : 'bg-white'
+                              }`}
                             />
                           </td>
                           <td className="p-2 text-center">
@@ -2310,14 +2550,23 @@ export const InvoiceCreator: React.FC = () => {
                             ₹{(Number(it.totalAmount) || 0).toLocaleString('en-IN')}
                           </td>
                           <td className="p-2 text-center">
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveLineItem(idx)}
-                              className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                              title="Remove line item"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
+                            {isInstallRow ? (
+                              <span
+                                className="text-[10px] font-bold text-amber-700"
+                                title="Auto-synced from MySQL BOM (always last)"
+                              >
+                                BOM
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveLineItem(idx)}
+                                className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                                title="Remove line item"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </td>
                         </tr>
                         );
@@ -2696,7 +2945,7 @@ export const InvoiceCreator: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {viewingInvoice.items.map(item => (
+                  {normalizeLineItemsWithInstallLast(viewingInvoice.items || []).map(item => (
                     <tr key={item.id}>
                       <td className="p-2.5 font-medium text-slate-800">{item.description}</td>
                       <td className="p-2.5 text-center text-slate-500 font-mono text-[11px]">
@@ -3170,7 +3419,7 @@ export const InvoiceCreator: React.FC = () => {
                       </tr>
                     </thead>
                     <tbody>
-                      {viewingInvoice.items.map((item, idx) => {
+                      {normalizeLineItemsWithInstallLast(viewingInvoice.items || []).map((item, idx) => {
                         const taxable = Number(((item.quantity || 0) * (item.unitPrice || 0)).toFixed(2));
                         const itemTax = Number(item.taxAmount || 0);
                         const halfTax = Number((itemTax / 2).toFixed(2));

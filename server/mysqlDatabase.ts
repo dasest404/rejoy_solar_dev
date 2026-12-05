@@ -339,6 +339,7 @@ class MySqlDatabaseManager {
         solar_sales_invoices: {
           invoice_type: "VARCHAR(64) DEFAULT 'TAX_INVOICE'",
           bom_id: "VARCHAR(64) DEFAULT ''",
+          quotation_id: "VARCHAR(64) DEFAULT ''",
           customer_gst: "VARCHAR(64) DEFAULT ''",
           customer_address: "TEXT",
           customer_state: "VARCHAR(128) DEFAULT ''",
@@ -6419,7 +6420,7 @@ class MySqlDatabaseManager {
     if (!it) return false;
     const sku = String(it.sku || '').trim().toUpperCase();
     const name = String(it.productName ?? it.description ?? it.name ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
-    return sku === 'SVC-INSTALL' || name === 'installation charge';
+    return sku === 'SVC-INSTALL' || name === 'installation charge' || name === 'installation charges';
   }
 
   private normalizeBomItemsDedupeInstall(rawItems: any[]): any[] {
@@ -7215,6 +7216,310 @@ class MySqlDatabaseManager {
   }
 
   // ==========================================================
+  // BOM / QUOTATION LOOKUP FOR CUSTOMER TAX INVOICE
+  // ==========================================================
+  public async resolveCustomerInvoiceBom(params: {
+    customerId?: string;
+    customerName?: string;
+    projectId?: string;
+    bomId?: string;
+    quotationId?: string;
+  }): Promise<{
+    found: boolean;
+    selected: any | null;
+    boms: any[];
+    quotations: any[];
+    options: any[];
+    message: string;
+  }> {
+    this.assertDbConnected();
+    const customerId = String(params?.customerId || '').trim();
+    let customerName = String(params?.customerName || '').trim();
+    const projectId = String(params?.projectId || '').trim();
+    const requestedBomId = String(params?.bomId || '').trim();
+    const requestedQuotationId = String(params?.quotationId || '').trim();
+
+    if (!customerId && !customerName && !projectId && !requestedBomId && !requestedQuotationId) {
+      return {
+        found: false,
+        selected: null,
+        boms: [],
+        quotations: [],
+        options: [],
+        message: 'Select a customer to load their associated BOM from MySQL.'
+      };
+    }
+
+    if (customerId && !customerName) {
+      const [custRows]: any = await this.pool!.query(
+        'SELECT `id`, `name` FROM `solar_customers` WHERE `id` = ? LIMIT 1',
+        [customerId]
+      ).catch(() => [[]]);
+      if (custRows?.[0]?.name) {
+        customerName = String(custRows[0].name).trim();
+      }
+    }
+
+    // Collect customer's projects so BOMs/quotations linked only via project_id are also found
+    const projectIdsSet = new Set<string>();
+    const projClauses: string[] = [];
+    const projParams: any[] = [];
+    if (customerId) {
+      projClauses.push('`customer_id` = ?');
+      projParams.push(customerId);
+    }
+    if (customerName) {
+      projClauses.push('LOWER(TRIM(`customer_name`)) = LOWER(TRIM(?))');
+      projParams.push(customerName);
+    }
+    if (projClauses.length > 0) {
+      const [projRows]: any = await this.pool!.query(
+        `SELECT \`id\`, \`title\`, \`project_code\`, \`capacity_kw\` FROM \`solar_projects\` WHERE ${projClauses.join(' OR ')}`,
+        projParams
+      ).catch(() => [[]]);
+      for (const pr of projRows || []) {
+        if (pr?.id) projectIdsSet.add(String(pr.id).trim());
+      }
+    }
+    if (projectId) {
+      // Only include explicit projectId in BOM search if it belongs to this customer or no customerId was given
+      if (!customerId || projectIdsSet.has(projectId)) {
+        projectIdsSet.add(projectId);
+      } else {
+        const [pChk]: any = await this.pool!.query(
+          'SELECT `id`, `customer_id`, `customer_name` FROM `solar_projects` WHERE `id` = ? LIMIT 1',
+          [projectId]
+        ).catch(() => [[]]);
+        const pRow = pChk?.[0];
+        if (pRow && (String(pRow.customer_id || '') === customerId || (customerName && String(pRow.customer_name || '').trim().toLowerCase() === customerName.toLowerCase()))) {
+          projectIdsSet.add(projectId);
+        }
+      }
+    }
+    const customerProjectIds = Array.from(projectIdsSet);
+
+    // 1. Fetch real BOMs from solar_boms (exclude legacy auto-created bom-inv-* stubs unless explicitly requested)
+    const bomClauses: string[] = [];
+    const bomParams: any[] = [];
+    if (customerId) {
+      bomClauses.push('`customer_id` = ?');
+      bomParams.push(customerId);
+    }
+    if (customerProjectIds.length > 0) {
+      bomClauses.push(`\`project_id\` IN (${customerProjectIds.map(() => '?').join(', ')})`);
+      bomParams.push(...customerProjectIds);
+    }
+    if (customerName) {
+      bomClauses.push('((`customer_id` IS NULL OR `customer_id` = \'\') AND LOWER(TRIM(`customer_name`)) = LOWER(TRIM(?)))');
+      bomParams.push(customerName);
+    }
+    if (requestedBomId) {
+      bomClauses.push('`id` = ?');
+      bomParams.push(requestedBomId);
+    }
+
+    let bomRows: any[] = [];
+    if (bomClauses.length > 0) {
+      const [rows]: any = await this.pool!.query(
+        `SELECT * FROM \`solar_boms\` WHERE \`id\` NOT LIKE 'bom-inv-%' AND (${bomClauses.join(' OR ')}) ORDER BY \`updated_at\` DESC, \`created_at\` DESC`,
+        bomParams
+      ).catch(() => [[]]);
+      bomRows = Array.isArray(rows) ? rows : [];
+    }
+
+    const bomOptions = bomRows.map(r => {
+      let parsedItems: any[] = [];
+      try {
+        if (r.items_json) parsedItems = JSON.parse(r.items_json) || [];
+      } catch {}
+      const nonInstallItems = Array.isArray(parsedItems)
+        ? parsedItems.filter((bi: any) => !this.isInstallationChargeBomItem(bi) && !String(bi?.id || '').startsWith('bomi-install-'))
+        : [];
+      const nonInstallSum = roundCurrency(
+        nonInstallItems.reduce((sum: number, bi: any) => {
+          const lineCost = Number(bi.totalCost);
+          if (Number.isFinite(lineCost) && lineCost > 0) return sum + lineCost;
+          return sum + (Number(bi.requiredQty ?? bi.quantity ?? 0) * Number(bi.estimatedUnitCost ?? bi.unitPrice ?? 0));
+        }, 0)
+      );
+      const rawTotal = roundCurrency(Number(r.total_estimated_cost) || 0);
+      const amount = nonInstallItems.length > 0 && nonInstallSum > 0 ? nonInstallSum : rawTotal;
+      const capKw = Number(r.system_capacity_kw) || 0;
+      const pTitle = String(r.project_title || '').trim();
+      const bNum = String(r.bom_number || r.id).trim();
+      return {
+        optionKey: `BOM:${r.id}`,
+        source: 'BOM' as const,
+        bomId: String(r.id),
+        quotationId: '',
+        code: bNum,
+        label: `${bNum}${pTitle ? ` • ${pTitle}` : ''}${capKw > 0 ? ` (${capKw} kW)` : ''} — ₹${amount.toLocaleString('en-IN')}`,
+        projectId: String(r.project_id || ''),
+        projectTitle: pTitle,
+        customerId: String(r.customer_id || ''),
+        customerName: String(r.customer_name || ''),
+        status: String(r.status || 'APPROVED'),
+        capacityKw: capKw,
+        amount,
+        itemCount: nonInstallItems.length > 0 ? nonInstallItems.length : (Array.isArray(parsedItems) ? parsedItems.length : 0),
+        updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : (r.created_at ? new Date(r.created_at).toISOString() : '')
+      };
+    });
+
+    // 2. Fetch matching quotations from solar_quotations (supports quotation-based BOMs)
+    const qClauses: string[] = [];
+    const qParams: any[] = [];
+    if (customerId) {
+      qClauses.push('`customer_id` = ?');
+      qParams.push(customerId);
+    }
+    if (customerProjectIds.length > 0) {
+      qClauses.push(`(\`project_id\` != '' AND \`project_id\` IN (${customerProjectIds.map(() => '?').join(', ')}))`);
+      qParams.push(...customerProjectIds);
+    }
+    if (customerName) {
+      qClauses.push('LOWER(TRIM(`customer_name`)) = LOWER(TRIM(?))');
+      qParams.push(customerName);
+    }
+    if (requestedQuotationId) {
+      qClauses.push('`id` = ?');
+      qParams.push(requestedQuotationId);
+    }
+
+    let qRows: any[] = [];
+    if (qClauses.length > 0) {
+      const [rows]: any = await this.pool!.query(
+        `SELECT * FROM \`solar_quotations\` WHERE (${qClauses.join(' OR ')}) ORDER BY \`created_at\` DESC`,
+        qParams
+      ).catch(() => [[]]);
+      qRows = Array.isArray(rows) ? rows : [];
+    }
+
+    const quotationOptions = qRows.map(r => {
+      let parsedItems: any[] = [];
+      try {
+        if (r.items_json) parsedItems = JSON.parse(r.items_json) || [];
+      } catch {}
+      const itemsArr = Array.isArray(parsedItems) ? parsedItems : [];
+      const itemsSum = roundCurrency(
+        itemsArr.reduce((sum: number, qi: any) => {
+          const amt = Number(qi?.amount);
+          if (Number.isFinite(amt) && amt > 0) return sum + amt;
+          return sum + (Number(qi?.quantity || 0) * Number(qi?.rate ?? qi?.unitPrice ?? 0));
+        }, 0)
+      );
+      const fallbackBase = roundCurrency(
+        Number(r.base_amount) || Number(r.subtotal) || Number(r.total_amount) || 0
+      );
+      const amount = itemsSum > 0 ? itemsSum : fallbackBase;
+      const capKw = Number(r.capacity_kw) || 0;
+      const qNum = String(r.quotation_number || r.id).trim();
+      return {
+        optionKey: `QUOTATION:${r.id}`,
+        source: 'QUOTATION' as const,
+        bomId: '',
+        quotationId: String(r.id),
+        code: qNum,
+        label: `${qNum} (Quotation BOM${capKw > 0 ? ` • ${capKw} kW` : ''}) — ₹${amount.toLocaleString('en-IN')}`,
+        projectId: String(r.project_id || ''),
+        projectTitle: '',
+        customerId: String(r.customer_id || ''),
+        customerName: String(r.customer_name || ''),
+        status: String(r.status || 'SENT'),
+        capacityKw: capKw,
+        amount,
+        itemCount: itemsArr.length,
+        updatedAt: r.created_at ? new Date(r.created_at).toISOString() : ''
+      };
+    });
+
+    const allOptions = [...bomOptions, ...quotationOptions];
+
+    const statusScore = (st: string): number => {
+      const u = String(st || '').toUpperCase();
+      if (u === 'APPROVED' || u === 'ACCEPTED' || u === 'RELEASED_TO_SITE' || u === 'COMPLETED') return 100;
+      if (u === 'SENT') return 60;
+      if (u === 'DRAFT') return 20;
+      if (u === 'REJECTED' || u === 'CANCELLED') return 0;
+      return 40;
+    };
+
+    const scoreOption = (opt: any): number => {
+      let s = 0;
+      if (projectId && opt.projectId === projectId) s += 1000;
+      else if (projectId && !opt.projectId) s += 250;
+      if (opt.amount > 0) s += 500;
+      if (opt.source === 'BOM') s += 200;
+      s += statusScore(opt.status);
+      return s;
+    };
+
+    const sortedOptions = [...allOptions].sort((a, b) => {
+      const diff = scoreOption(b) - scoreOption(a);
+      if (diff !== 0) return diff;
+      return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+    });
+
+    let selected: any = null;
+    if (requestedQuotationId) {
+      selected = sortedOptions.find(o => o.source === 'QUOTATION' && o.quotationId === requestedQuotationId) || null;
+    } else if (requestedBomId) {
+      selected = sortedOptions.find(o => o.source === 'BOM' && o.bomId === requestedBomId) || null;
+    }
+
+    if (!selected) {
+      if (projectId) {
+        // When a specific project is selected, match BOMs/quotations linked to that project or unassigned customer quotations/BOMs.
+        const projectScoped = sortedOptions.filter(
+          o => o.amount > 0 && (o.projectId === projectId || !o.projectId)
+        );
+        const exactProjectFirst = projectScoped.find(o => o.projectId === projectId);
+        selected = exactProjectFirst || projectScoped[0] || null;
+      } else {
+        selected = sortedOptions.find(o => o.amount > 0) || sortedOptions[0] || null;
+      }
+    }
+
+    if (!selected) {
+      const hasZeroCostMatch = sortedOptions.some(
+        o => !projectId || o.projectId === projectId || !o.projectId
+      );
+      return {
+        found: false,
+        selected: null,
+        boms: bomOptions,
+        quotations: quotationOptions,
+        options: sortedOptions,
+        message: hasZeroCostMatch
+          ? 'The associated BOM/Quotation has ₹0 estimated cost. Please add BOM items with valid rates before generating an invoice.'
+          : projectId
+          ? 'No associated BOM or Quotation exists in MySQL for the selected customer and project. Create an approved BOM or select another project.'
+          : 'No associated BOM or Quotation exists in MySQL for the selected customer. Create an approved BOM or Quotation first.'
+      };
+    }
+
+    if (!(Number(selected.amount) > 0)) {
+      return {
+        found: false,
+        selected: null,
+        boms: bomOptions,
+        quotations: quotationOptions,
+        options: sortedOptions,
+        message: `Associated ${selected.source === 'QUOTATION' ? 'Quotation' : 'BOM'} (${selected.code}) has ₹0 amount. Please add BOM line items first.`
+      };
+    }
+
+    return {
+      found: true,
+      selected,
+      boms: bomOptions,
+      quotations: quotationOptions,
+      options: sortedOptions,
+      message: `Loaded ${selected.source === 'QUOTATION' ? 'Quotation BOM' : 'BOM'} ${selected.code} (₹${Number(selected.amount).toLocaleString('en-IN')}).`
+    };
+  }
+
+  // ==========================================================
   // CRUD: SALES INVOICES
   // ==========================================================
   public async getSalesInvoices(): Promise<any[]> {
@@ -7245,6 +7550,7 @@ class MySqlDatabaseManager {
         projectId: r.project_id || '',
         projectTitle: r.project_title || '',
         bomId: r.bom_id || '',
+        quotationId: r.quotation_id || '',
         customerId: r.customer_id,
         customerName: r.customer_name,
         customerGst: r.customer_gst || '',
@@ -7295,211 +7601,6 @@ class MySqlDatabaseManager {
     return mapped;
   }
 
-  private async ensureLinkedBomInstallationCharge(opts: {
-    invoiceId: string;
-    invoiceNumber: string;
-    requestedBomId: string;
-    projectId: string;
-    projectTitle: string;
-    customerId: string;
-    customerName: string;
-    warehouseId: string;
-    itemsArr: any[];
-    installationCharge: number;
-    hasExplicitInstallCharge: boolean;
-    actorName: string;
-  }): Promise<any> {
-    const {
-      invoiceId,
-      invoiceNumber,
-      requestedBomId,
-      projectId,
-      projectTitle,
-      customerId,
-      customerName,
-      warehouseId,
-      itemsArr,
-      installationCharge,
-      hasExplicitInstallCharge,
-      actorName
-    } = opts;
-
-    let targetBomRow: any = null;
-    if (requestedBomId) {
-      const [rows]: any = await this.pool!.query('SELECT * FROM `solar_boms` WHERE `id` = ? LIMIT 1', [requestedBomId]).catch(() => [[]]);
-      targetBomRow = rows?.[0] || null;
-    }
-    if (!targetBomRow) {
-      const [rows]: any = await this.pool!.query(
-        'SELECT * FROM `solar_boms` WHERE `linked_invoice_id` = ? ORDER BY `updated_at` DESC LIMIT 1',
-        [invoiceId]
-      ).catch(() => [[]]);
-      targetBomRow = rows?.[0] || null;
-    }
-    if (!targetBomRow && projectId) {
-      const [rows]: any = await this.pool!.query(
-        'SELECT * FROM `solar_boms` WHERE `project_id` = ? ORDER BY `updated_at` DESC, `created_at` DESC LIMIT 1',
-        [projectId]
-      ).catch(() => [[]]);
-      targetBomRow = rows?.[0] || null;
-    }
-
-    if (targetBomRow) {
-      const mapped = this.mapBomRow(targetBomRow);
-      const currentItems = this.normalizeBomItemsDedupeInstall(Array.isArray(mapped.items) ? mapped.items : []);
-      const existingInstallIdx = currentItems.findIndex(bi => this.isInstallationChargeBomItem(bi));
-      const existingInstallItem = existingInstallIdx >= 0 ? currentItems[existingInstallIdx] : null;
-      const effectiveCost = roundCurrency(
-        hasExplicitInstallCharge
-          ? installationCharge
-          : existingInstallItem
-            ? (Number(existingInstallItem.estimatedUnitCost ?? existingInstallItem.totalCost) || 0)
-            : installationCharge
-      );
-      const installBomItem = {
-        id: existingInstallItem?.id || `bomi-install-${invoiceId}`,
-        productId: existingInstallItem?.productId || '',
-        productName: 'Installation Charge',
-        sku: 'SVC-INSTALL',
-        category: existingInstallItem?.category || 'General',
-        requiredQty: 1,
-        allocatedQty: Number(existingInstallItem?.allocatedQty) || 0,
-        unit: existingInstallItem?.unit || 'NOS',
-        estimatedUnitCost: effectiveCost,
-        totalCost: effectiveCost,
-        status: existingInstallItem?.status || 'PENDING'
-      };
-      if (existingInstallIdx >= 0) {
-        currentItems[existingInstallIdx] = installBomItem;
-      } else {
-        currentItems.push(installBomItem);
-      }
-      const totalEstimatedCost = roundCurrency(
-        currentItems.reduce((sum: number, bi: any) => sum + (Number(bi.totalCost) || (Number(bi.requiredQty || 0) * Number(bi.estimatedUnitCost || 0))), 0)
-      );
-      return await this.saveBOM({
-        ...mapped,
-        customerId: mapped.customerId || customerId,
-        customerName: mapped.customerName || customerName,
-        linkedInvoiceId: mapped.linkedInvoiceId || invoiceId,
-        items: currentItems,
-        totalCost: totalEstimatedCost,
-        totalEstimatedCost
-      });
-    }
-
-    // No existing BOM found — create a clean BOM linked to this invoice & customer/project
-    let projectCode = '';
-    let resolvedProjectTitle = projectTitle;
-    let capacityKw = 0;
-    if (projectId) {
-      const [projRows]: any = await this.pool!.query(
-        'SELECT `project_code`, `title`, `capacity_kw` FROM `solar_projects` WHERE `id` = ? LIMIT 1',
-        [projectId]
-      ).catch(() => [[]]);
-      if (projRows?.[0]) {
-        projectCode = projRows[0].project_code || '';
-        if (!resolvedProjectTitle) resolvedProjectTitle = projRows[0].title || '';
-        capacityKw = Number(projRows[0].capacity_kw) || 0;
-      }
-    }
-    if (!resolvedProjectTitle) {
-      resolvedProjectTitle = `${customerName || 'Solar Customer'} (${invoiceNumber})`;
-    }
-
-    let baseBomNumber = `BOM-${invoiceNumber}`;
-    const [dupBomNum]: any = await this.pool!.query(
-      'SELECT `id` FROM `solar_boms` WHERE `bom_number` = ? LIMIT 1',
-      [baseBomNumber]
-    ).catch(() => [[]]);
-    if (dupBomNum?.[0]) {
-      baseBomNumber = `BOM-${invoiceNumber}-${Date.now().toString().slice(-4)}`;
-    }
-
-    const bomItems: any[] = [];
-    let addedInstall = false;
-    (Array.isArray(itemsArr) ? itemsArr : []).forEach((li: any, idx: number) => {
-      if (this.isInstallationChargeBomItem(li)) {
-        if (!addedInstall) {
-          addedInstall = true;
-          const cost = roundCurrency(hasExplicitInstallCharge ? installationCharge : ((Number(li.quantity) || 1) * (Number(li.unitPrice) || 0)));
-          bomItems.push({
-            id: `bomi-install-${invoiceId}`,
-            productId: '',
-            productName: 'Installation Charge',
-            sku: 'SVC-INSTALL',
-            category: 'General',
-            requiredQty: 1,
-            allocatedQty: 0,
-            unit: 'NOS',
-            estimatedUnitCost: cost,
-            totalCost: cost,
-            status: 'PENDING'
-          });
-        }
-        return;
-      }
-      const qty = Number(li.quantity) || 1;
-      const unitCost = roundCurrency(Number(li.unitPrice) || 0);
-      bomItems.push({
-        id: `bomi-${invoiceId}-${idx + 1}`,
-        productId: li.productId || '',
-        productName: li.description || 'Solar Equipment',
-        sku: li.sku || `ITEM-${idx + 1}`,
-        category: li.category || 'General',
-        requiredQty: qty,
-        allocatedQty: 0,
-        unit: li.unit || 'NOS',
-        estimatedUnitCost: unitCost,
-        totalCost: roundCurrency(qty * unitCost),
-        status: 'PENDING'
-      });
-    });
-
-    if (!addedInstall) {
-      const cost = roundCurrency(installationCharge);
-      bomItems.push({
-        id: `bomi-install-${invoiceId}`,
-        productId: '',
-        productName: 'Installation Charge',
-        sku: 'SVC-INSTALL',
-        category: 'General',
-        requiredQty: 1,
-        allocatedQty: 0,
-        unit: 'NOS',
-        estimatedUnitCost: cost,
-        totalCost: cost,
-        status: 'PENDING'
-      });
-    }
-
-    const totalEstimatedCost = roundCurrency(
-      bomItems.reduce((sum: number, bi: any) => sum + (Number(bi.totalCost) || 0), 0)
-    );
-    return await this.saveBOM({
-      id: `bom-inv-${invoiceId}`,
-      bomNumber: baseBomNumber,
-      projectId: projectId || '',
-      projectCode,
-      projectTitle: resolvedProjectTitle,
-      customerId,
-      customerName,
-      linkedInvoiceId: invoiceId,
-      capacityKw,
-      systemCapacityKw: capacityKw,
-      version: '1.0',
-      status: 'APPROVED',
-      warehouseId: warehouseId || '',
-      warehouseName: '',
-      stockAllocated: false,
-      items: bomItems,
-      totalCost: totalEstimatedCost,
-      totalEstimatedCost,
-      createdBy: actorName || 'Accounts Officer',
-      notes: `Auto-synced from Sales Invoice ${invoiceNumber}`
-    });
-  }
-
   public async saveSalesInvoice(item: any, actor?: any): Promise<any> {
     this.assertDbConnected();
     const id = item.id || `inv-${Date.now()}`;
@@ -7509,6 +7610,7 @@ class MySqlDatabaseManager {
     const projectId = item.projectId ?? item.project_id ?? existing?.project_id ?? '';
     const projectTitle = item.projectTitle ?? item.project_title ?? existing?.project_title ?? '';
     let bomId = String(item.bomId ?? item.bom_id ?? existing?.bom_id ?? '').trim();
+    const quotationId = String(item.quotationId ?? item.quotation_id ?? existing?.quotation_id ?? '').trim();
     const customerId = item.customerId ?? item.customer_id ?? existing?.customer_id ?? '';
     const customerName = item.customerName ?? item.customer_name ?? existing?.customer_name ?? 'Solar Customer';
     const customerGst = item.customerGst ?? item.customer_gst ?? existing?.customer_gst ?? '';
@@ -7527,20 +7629,19 @@ class MySqlDatabaseManager {
     const rawItems = item.items ?? (existing?.items_json ? JSON.parse(existing.items_json) : []);
     const parsedItemsArr = typeof rawItems === 'string' ? JSON.parse(rawItems) : rawItems;
 
-    // Deduplicate Installation Charge lines in invoice items if more than one was sent
-    const itemsArr: any[] = [];
+    // Deduplicate Installation Charges and ALWAYS place it as the last line item
+    const nonInstallItems: any[] = [];
     let installLineItem: any = null;
     for (const li of (Array.isArray(parsedItemsArr) ? parsedItemsArr : [])) {
       if (this.isInstallationChargeBomItem(li)) {
         if (!installLineItem) {
-          installLineItem = { ...li, description: 'Installation Charge', sku: li.sku || 'SVC-INSTALL' };
-          itemsArr.push(installLineItem);
+          installLineItem = { ...li, description: 'Installation Charges', sku: li.sku || 'SVC-INSTALL' };
         }
       } else {
-        itemsArr.push(li);
+        nonInstallItems.push(li);
       }
     }
-    const itemsJson = JSON.stringify(itemsArr);
+    const itemsArr: any[] = installLineItem ? [...nonInstallItems, installLineItem] : nonInstallItems;
 
     const subtotal = roundCurrency(Number(item.subtotal ?? existing?.subtotal) || 0);
     const hasGstPercentKey =
@@ -7552,17 +7653,15 @@ class MySqlDatabaseManager {
         ? Math.max(0, Math.min(100, Number(rawGstPercent) || 0))
         : null;
     const gstAmount = roundCurrency(Number(item.taxAmount ?? item.gstAmount ?? item.gst_amount ?? existing?.gst_amount) || 0);
-    const hasExplicitInstallCharge =
-      Object.prototype.hasOwnProperty.call(item, 'installationCharge') ||
-      Object.prototype.hasOwnProperty.call(item, 'installation_charge') ||
-      Boolean(installLineItem);
     const installFromLine = installLineItem
       ? roundCurrency(Number(installLineItem.taxableValue ?? ((Number(installLineItem.quantity) || 1) * (Number(installLineItem.unitPrice) || 0))) || 0)
       : 0;
     const installationCharge = roundCurrency(
-      Object.prototype.hasOwnProperty.call(item, 'installationCharge') || Object.prototype.hasOwnProperty.call(item, 'installation_charge')
-        ? (Number(item.installationCharge ?? item.installation_charge) || 0)
-        : (installLineItem ? installFromLine : (Number(existing?.installation_charge) || 0))
+      installLineItem
+        ? installFromLine
+        : (Object.prototype.hasOwnProperty.call(item, 'installationCharge') || Object.prototype.hasOwnProperty.call(item, 'installation_charge')
+            ? (Number(item.installationCharge ?? item.installation_charge) || 0)
+            : (Number(existing?.installation_charge) || 0))
     );
 
     const rawTotal = item.totalAmount ?? item.grandTotal ?? item.total_amount;
@@ -7657,7 +7756,7 @@ class MySqlDatabaseManager {
 
       const sql = `
         INSERT INTO \`solar_sales_invoices\` (
-          \`id\`, \`invoice_number\`, \`invoice_type\`, \`project_id\`, \`project_title\`, \`bom_id\`,
+          \`id\`, \`invoice_number\`, \`invoice_type\`, \`project_id\`, \`project_title\`, \`bom_id\`, \`quotation_id\`,
           \`customer_id\`, \`customer_name\`, \`customer_gst\`, \`customer_address\`,
           \`customer_state\`, \`customer_electricity_consumer_no\`, \`customer_sanctioned_load_kw\`, \`supply_type\`,
           \`invoice_date\`, \`due_date\`, \`payment_terms\`, \`items_json\`, \`subtotal\`, \`gst_percent\`, \`gst_amount\`, \`installation_charge\`,
@@ -7665,10 +7764,10 @@ class MySqlDatabaseManager {
           \`einvoice_irn\`, \`einvoice_ack_no\`, \`einvoice_ack_date\`, \`einvoice_status\`,
           \`total_amount\`, \`payment_status\`, \`paid_amount\`, \`returned_amount\`, \`refunded_amount\`, \`balance_amount\`, \`bank_account_id\`,
           \`eway_bill_number\`, \`eway_bill_details_json\`, \`warehouse_id\`, \`deduct_stock\`, \`stock_deducted\`, \`stock_deductions_json\`, \`notes\`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
           \`invoice_type\` = VALUES(\`invoice_type\`), \`project_id\` = VALUES(\`project_id\`),
-          \`project_title\` = VALUES(\`project_title\`), \`bom_id\` = VALUES(\`bom_id\`),
+          \`project_title\` = VALUES(\`project_title\`), \`bom_id\` = VALUES(\`bom_id\`), \`quotation_id\` = VALUES(\`quotation_id\`),
           \`customer_id\` = VALUES(\`customer_id\`),
           \`customer_name\` = VALUES(\`customer_name\`), \`customer_gst\` = VALUES(\`customer_gst\`),
           \`customer_address\` = VALUES(\`customer_address\`), \`customer_state\` = VALUES(\`customer_state\`),
@@ -7692,7 +7791,7 @@ class MySqlDatabaseManager {
           \`stock_deducted\` = VALUES(\`stock_deducted\`), \`stock_deductions_json\` = VALUES(\`stock_deductions_json\`), \`notes\` = VALUES(\`notes\`)
       `;
       await conn.query(sql, [
-        id, invoiceNumber, invoiceType, projectId, projectTitle, bomId,
+        id, invoiceNumber, invoiceType, projectId, projectTitle, bomId, quotationId,
         customerId, customerName, customerGst, customerAddress,
         customerState, customerElectricityConsumerNo, customerSanctionedLoadKw, supplyType,
         invoiceDate, dueDate, paymentTerms, finalItemsJson, subtotal, gstPercent, gstAmount, installationCharge,
@@ -7710,29 +7809,12 @@ class MySqlDatabaseManager {
       throw txErr;
     }
 
-    // Auto-ensure linked BOM has non-duplicate Installation Charge item
-    let linkedBom: any = null;
-    try {
-      linkedBom = await this.ensureLinkedBomInstallationCharge({
-        invoiceId: id,
-        invoiceNumber,
-        requestedBomId: bomId,
-        projectId,
-        projectTitle,
-        customerId,
-        customerName,
-        warehouseId,
-        itemsArr: finalItemsArr,
-        installationCharge,
-        hasExplicitInstallCharge,
-        actorName
-      });
-      if (linkedBom?.id && linkedBom.id !== bomId) {
-        bomId = linkedBom.id;
-        await this.pool!.query('UPDATE `solar_sales_invoices` SET `bom_id` = ? WHERE `id` = ?', [bomId, id]).catch(() => {});
-      }
-    } catch (bomSyncErr: any) {
-      console.warn('[BOM Sync Notice] Could not sync Installation Charge to BOM:', bomSyncErr?.message || bomSyncErr);
+    // Safely associate invoice reference on existing real BOM without mutating BOM line items or totals
+    if (bomId && !bomId.startsWith('bom-inv-')) {
+      await this.pool!.query(
+        "UPDATE `solar_boms` SET `linked_invoice_id` = ? WHERE `id` = ? AND (`linked_invoice_id` IS NULL OR `linked_invoice_id` = '')",
+        [id, bomId]
+      ).catch(() => {});
     }
 
     if (existing && existingPaid === 0 && returnedAmount === 0) {
@@ -7769,7 +7851,6 @@ class MySqlDatabaseManager {
       );
       const fresh = (await this.getSalesInvoices()).find(i => i.id === id);
       if (fresh) {
-        if (linkedBom) fresh.linkedBom = linkedBom;
         return fresh;
       }
     }
@@ -7782,6 +7863,7 @@ class MySqlDatabaseManager {
       projectId,
       projectTitle,
       bomId,
+      quotationId,
       customerId,
       customerName,
       customerGst,
@@ -7823,7 +7905,6 @@ class MySqlDatabaseManager {
       deductStock: Boolean(deductStock),
       stockDeducted: Boolean(stockDeducted),
       notes,
-      linkedBom: linkedBom || undefined,
       createdAt: item.createdAt || existing?.created_at || new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
