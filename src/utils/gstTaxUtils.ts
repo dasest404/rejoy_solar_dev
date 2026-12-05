@@ -62,13 +62,17 @@ export function resolveStateNameAndCode(stateName?: string, gstin?: string, addr
   stateName: string;
   stateCode: string;
 } {
+  const normalizeStateCompare = (val: string) =>
+    val.toLowerCase().replace(/&/g, ' and ').replace(/\s+/g, ' ').trim();
+
   const codeFromGst = extractStateCodeFromGstin(gstin);
   const rawState = String(stateName || '').trim();
 
   if (rawState) {
-    const lower = rawState.toLowerCase();
+    const lower = normalizeStateCompare(rawState);
     for (const [code, canonical] of Object.entries(INDIAN_GST_STATE_CODES)) {
-      if (lower === canonical.toLowerCase() || lower.includes(canonical.toLowerCase())) {
+      const normCanonical = normalizeStateCompare(canonical);
+      if (lower === normCanonical || lower.includes(normCanonical)) {
         return { stateName: canonical, stateCode: code };
       }
     }
@@ -80,9 +84,9 @@ export function resolveStateNameAndCode(stateName?: string, gstin?: string, addr
   }
 
   if (addressFallback) {
-    const addrLower = addressFallback.toLowerCase();
+    const addrLower = normalizeStateCompare(addressFallback);
     for (const [code, canonical] of Object.entries(INDIAN_GST_STATE_CODES)) {
-      if (addrLower.includes(canonical.toLowerCase())) {
+      if (addrLower.includes(normalizeStateCompare(canonical))) {
         return { stateName: canonical, stateCode: code };
       }
     }

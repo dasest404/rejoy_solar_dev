@@ -10,6 +10,13 @@ import { QuotationPdfPreviewModal } from '../crm/QuotationPdfPreviewModal';
 import { generateQuotationPdf } from '../../utils/quotationPdfGenerator';
 import { formatINR } from '../../utils/indianNumberWords';
 import { extractStateCodeFromGstin, INDIAN_GST_STATE_CODES } from '../../utils/gstTaxUtils';
+import { StateAutocomplete, CityAutocomplete } from '../common/IndiaLocationAutocomplete';
+import {
+  inferIndiaStateFromCity,
+  isCityInIndiaState,
+  normalizeIndiaStateName,
+  resolveIndiaStateFromGstin
+} from '../../utils/indiaLocations';
 import {
   Users,
   Building2,
@@ -414,6 +421,9 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
 
   const openEditCustomerModal = (cust: Customer) => {
     setEditingCustomer(cust);
+    const resolvedState = cust.state
+      ? normalizeIndiaStateName(cust.state)
+      : inferIndiaStateFromCity(cust.city) || 'Gujarat';
     setCustomerForm({
       name: cust.name || '',
       companyName: cust.companyName || '',
@@ -423,7 +433,7 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
       password: '',
       siteAddress: cust.siteAddress || '',
       city: cust.city || '',
-      state: cust.state || 'Gujarat',
+      state: resolvedState,
       pincode: cust.pincode || '',
       gstType: (cust.gstType as any) || 'REGULAR',
       gstNumber: cust.gstNumber || '',
@@ -444,6 +454,14 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
     setShowCreatePassword(false);
     setCustomerErrors({});
     setIsNewCustomerOpen(true);
+  };
+
+  const handleCustomerStateChange = (nextState: string) => {
+    setCustomerForm(prev => ({
+      ...prev,
+      state: nextState,
+      city: nextState && isCityInIndiaState(prev.city, nextState) ? prev.city : ''
+    }));
   };
 
   const openDeleteCustomerModal = async (cust: Customer) => {
@@ -598,7 +616,7 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
           email: trimmedEmail,
           siteAddress: customerForm.siteAddress.trim(),
           city: customerForm.city.trim(),
-          state: customerForm.state.trim() || 'Gujarat',
+          state: normalizeIndiaStateName(customerForm.state.trim()),
           pincode: customerForm.pincode.trim(),
           gstType: customerForm.gstType,
           gstNumber: cleanGst,
@@ -2105,19 +2123,6 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
                   </div>
                 )}
                 <div className={editingCustomer ? '' : 'sm:col-span-2'}>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">City / Region</label>
-                  <input
-                    type="text"
-                    value={customerForm.city}
-                    onChange={e => setCustomerForm({ ...customerForm, city: e.target.value })}
-                    className="w-full text-xs border border-slate-200 rounded-xl p-2.5"
-                    placeholder="e.g. Ahmedabad"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div className="sm:col-span-2">
                   <label className="block text-xs font-bold text-slate-700 mb-1">Site / Factory Address</label>
                   <input
                     type="text"
@@ -2127,28 +2132,38 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
                     placeholder="Plot No. 42, GIDC Phase II"
                   />
                 </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">State</label>
-                    <input
-                      type="text"
-                      value={customerForm.state}
-                      onChange={e => setCustomerForm({ ...customerForm, state: e.target.value })}
-                      className="w-full text-xs border border-slate-200 rounded-xl p-2.5"
-                      placeholder="Gujarat"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-bold text-slate-700 mb-1">Pincode</label>
-                    <input
-                      type="text"
-                      maxLength={10}
-                      value={customerForm.pincode}
-                      onChange={e => setCustomerForm({ ...customerForm, pincode: e.target.value })}
-                      className="w-full text-xs border border-slate-200 rounded-xl p-2.5 tabular-nums"
-                      placeholder="380001"
-                    />
-                  </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">State / Union Territory</label>
+                  <StateAutocomplete
+                    id="customer-form-state"
+                    value={customerForm.state}
+                    onChange={handleCustomerStateChange}
+                    placeholder="Search State / UT..."
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">City / Region</label>
+                  <CityAutocomplete
+                    id="customer-form-city"
+                    stateName={customerForm.state}
+                    value={customerForm.city}
+                    onChange={city => setCustomerForm(prev => ({ ...prev, city }))}
+                    placeholder="Search City / Town..."
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Pincode</label>
+                  <input
+                    type="text"
+                    maxLength={10}
+                    value={customerForm.pincode}
+                    onChange={e => setCustomerForm({ ...customerForm, pincode: e.target.value })}
+                    className="w-full text-xs border border-slate-200 rounded-xl p-2.5 tabular-nums"
+                    placeholder="380001"
+                  />
                 </div>
               </div>
 
@@ -2205,10 +2220,20 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
                         onChange={e => {
                           const clean = e.target.value.toUpperCase().replace(/\s+/g, '');
                           const code = extractStateCodeFromGstin(clean);
+                          const detectedState =
+                            resolveIndiaStateFromGstin(clean) ||
+                            (code && INDIAN_GST_STATE_CODES[code]
+                              ? normalizeIndiaStateName(INDIAN_GST_STATE_CODES[code])
+                              : '');
                           setCustomerForm(prev => ({
                             ...prev,
                             gstNumber: clean,
-                            state: code && INDIAN_GST_STATE_CODES[code] ? INDIAN_GST_STATE_CODES[code] : prev.state
+                            state: detectedState || prev.state,
+                            city: detectedState
+                              ? isCityInIndiaState(prev.city, detectedState)
+                                ? prev.city
+                                : ''
+                              : prev.city
                           }));
                           if (customerErrors.gstNumber) setCustomerErrors({ ...customerErrors, gstNumber: '' });
                         }}

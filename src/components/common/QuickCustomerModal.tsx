@@ -3,6 +3,12 @@ import { Customer, CustomerType, SolarProject } from '../../types/solar';
 import { storageService } from '../../services/storage';
 import { useAuth } from '../../context/AuthContext';
 import { extractStateCodeFromGstin, INDIAN_GST_STATE_CODES } from '../../utils/gstTaxUtils';
+import { StateAutocomplete, CityAutocomplete } from './IndiaLocationAutocomplete';
+import {
+  isCityInIndiaState,
+  normalizeIndiaStateName,
+  resolveIndiaStateFromGstin
+} from '../../utils/indiaLocations';
 import { X, UserPlus, Loader2, AlertCircle, ShieldCheck } from 'lucide-react';
 
 interface QuickCustomerModalProps {
@@ -72,12 +78,24 @@ export const QuickCustomerModal: React.FC<QuickCustomerModalProps> = ({
 
   if (!isOpen) return null;
 
+  const handleStateChange = (nextState: string) => {
+    setState(nextState);
+    if (!nextState || !isCityInIndiaState(city, nextState)) {
+      setCity('');
+    }
+  };
+
   const handleGstNumberChange = (val: string) => {
     const clean = val.toUpperCase().replace(/\s+/g, '');
     setGstNumber(clean);
     const code = extractStateCodeFromGstin(clean);
-    if (code && INDIAN_GST_STATE_CODES[code]) {
-      setState(INDIAN_GST_STATE_CODES[code]);
+    const detectedState =
+      resolveIndiaStateFromGstin(clean) ||
+      (code && INDIAN_GST_STATE_CODES[code]
+        ? normalizeIndiaStateName(INDIAN_GST_STATE_CODES[code])
+        : '');
+    if (detectedState) {
+      handleStateChange(detectedState);
     }
   };
 
@@ -137,7 +155,7 @@ export const QuickCustomerModal: React.FC<QuickCustomerModalProps> = ({
           sanctionedLoadKw: Number(sanctionedLoadKw) || 0,
           siteAddress: siteAddress.trim(),
           city: city.trim(),
-          state: state.trim() || 'Gujarat',
+          state: normalizeIndiaStateName(state.trim()),
           pincode: pincode.trim(),
           status: 'ACTIVE'
         },
@@ -374,23 +392,24 @@ export const QuickCustomerModal: React.FC<QuickCustomerModalProps> = ({
           {/* Site Address */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">State</label>
-              <input
-                type="text"
+              <label className="block text-xs font-semibold text-slate-700 mb-1">State / Union Territory</label>
+              <StateAutocomplete
+                id="quick-customer-state"
+                size="md"
                 value={state}
-                onChange={e => setState(e.target.value)}
-                placeholder="e.g., Gujarat"
-                className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
+                onChange={handleStateChange}
+                placeholder="Search State / UT..."
               />
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">City</label>
-              <input
-                type="text"
+              <CityAutocomplete
+                id="quick-customer-city"
+                size="md"
+                stateName={state}
                 value={city}
-                onChange={e => setCity(e.target.value)}
-                placeholder="e.g., Ahmedabad"
-                className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
+                onChange={setCity}
+                placeholder="Search City / Town..."
               />
             </div>
             <div>
