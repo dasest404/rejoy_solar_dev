@@ -807,9 +807,16 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
                     className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
                   />
                   <datalist id="accounting-customers-list">
-                    {customers.map(c => (
-                      <option key={c.id} value={c.name} />
-                    ))}
+                    {customers
+                      .filter(
+                        c =>
+                          !['INACTIVE', 'DISABLED', 'CANCELLED'].includes(
+                            String(c.status || 'ACTIVE').toUpperCase()
+                          )
+                      )
+                      .map(c => (
+                        <option key={c.id} value={c.name} />
+                      ))}
                   </datalist>
                 </div>
                 <div>

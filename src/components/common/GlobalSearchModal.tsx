@@ -58,7 +58,10 @@ export const GlobalSearchModal: React.FC = () => {
       customers: customers.filter(
         c =>
           (c.name || '').toLowerCase().includes(q) ||
+          (c.companyName || '').toLowerCase().includes(q) ||
+          (c.customerCode || '').toLowerCase().includes(q) ||
           (c.phone || '').includes(q) ||
+          (c.email || '').toLowerCase().includes(q) ||
           (c.city || '').toLowerCase().includes(q)
       ),
       projects: projects.filter(
@@ -229,7 +232,14 @@ export const GlobalSearchModal: React.FC = () => {
                         className="flex items-center justify-between p-2.5 hover:bg-blue-50/60 rounded-xl cursor-pointer transition-colors group"
                       >
                         <div>
-                          <span className="font-semibold text-sm text-slate-900 group-hover:text-blue-700">{c.name}</span>
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-sm text-slate-900 group-hover:text-blue-700">{c.name}</span>
+                            {(c.status === 'INACTIVE' || c.status === 'DISABLED') && (
+                              <span className="text-[10px] px-1.5 py-0.5 rounded-sm bg-slate-200 text-slate-700 font-bold">
+                                Inactive
+                              </span>
+                            )}
+                          </div>
                           <p className="text-xs text-slate-500">{c.customerType} • {c.phone} • {c.city}</p>
                         </div>
                         <ArrowRight className="w-4 h-4 text-slate-300 group-hover:text-blue-600 transition-colors" />

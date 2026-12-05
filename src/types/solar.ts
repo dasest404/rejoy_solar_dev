@@ -66,7 +66,7 @@ export interface Lead {
 }
 
 export type CustomerType = 'Industrial' | 'Commercial' | 'Residential' | 'Agricultural';
-export type CustomerStatus = 'ACTIVE' | 'COMPLETED' | 'ON HOLD' | 'CANCELLED';
+export type CustomerStatus = 'ACTIVE' | 'INACTIVE' | 'DISABLED' | 'COMPLETED' | 'ON HOLD' | 'CANCELLED';
 
 export interface Customer {
   id: string;

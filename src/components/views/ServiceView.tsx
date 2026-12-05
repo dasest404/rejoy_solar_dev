@@ -652,11 +652,19 @@ export const ServiceView: React.FC = () => {
                         className="w-full text-xs border border-slate-200 rounded-xl p-2.5 bg-white"
                       >
                         <option value="">— Select Customer (or type below) —</option>
-                        {customers.map(c => (
-                          <option key={c.id} value={c.id}>
-                            {c.name} {c.city ? `(${c.city})` : ''}
-                          </option>
-                        ))}
+                        {customers
+                          .filter(
+                            c =>
+                              c.id === ticketForm.customerId ||
+                              !['INACTIVE', 'DISABLED', 'CANCELLED'].includes(
+                                String(c.status || 'ACTIVE').toUpperCase()
+                              )
+                          )
+                          .map(c => (
+                            <option key={c.id} value={c.id}>
+                              {c.name} {c.city ? `(${c.city})` : ''}
+                            </option>
+                          ))}
                       </select>
                     </div>
                   )}

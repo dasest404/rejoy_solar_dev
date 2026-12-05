@@ -205,6 +205,8 @@ function sendApiError(res: Response, err: any, fallbackMessage: string, extra?: 
     success: false,
     code: err?.code || (isUnavailable ? 'DB_UNAVAILABLE' : 'SERVER_ERROR'),
     ...(err?.field ? { field: err.field } : {}),
+    ...(err?.links ? { links: err.links } : {}),
+    ...(typeof err?.totalLinked === 'number' ? { totalLinked: err.totalLinked } : {}),
     error: err?.message || fallbackMessage,
     message: err?.message || fallbackMessage,
     ...(extra || {})
@@ -388,6 +390,14 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
           error: 'Forbidden: Only Administrators or HR Managers can modify employee directory records.'
         });
       }
+    } else if (normalizedCollection === 'customers' || normalizedCollection === 'solar_customers') {
+      const allowed = await dbManager.hasCustomerPermission(user.role, 'crm.customers.manage');
+      if (!allowed) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden: You do not have permission to create, edit, or delete customer records.'
+        });
+      }
     } else if (normalizedCollection === 'attendance' || normalizedCollection === 'solar_attendance') {
       if ((action === 'delete' || req.body.isDelete) && !['Admin', 'Super Admin', 'HR Manager'].includes(user.role)) {
         return res.status(403).json({
@@ -431,7 +441,7 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
     // Handle delete action
     const deleteId = effectiveItem?.id || req.body?.id || (typeof effectiveItem === 'string' ? effectiveItem : null);
     if (deleteId && (action === 'delete' || req.body.isDelete)) {
-      await dbManager.deleteItem(collection, deleteId);
+      await dbManager.deleteItem(collection, deleteId, user);
       console.log(`[MySQL Write Success] Deleted record ${deleteId} from collection "${collection}"`);
       res.json({ success: true, message: `Deleted from ${collection}` });
       return;
@@ -446,7 +456,7 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
           ? await dbManager.saveVendorSalesInvoice(effectiveItem, user)
           : normalizedCollection === 'sales_invoices' || normalizedCollection === 'solar_sales_invoices'
           ? await dbManager.saveSalesInvoice(effectiveItem, user)
-          : await dbManager.saveItem(collection, effectiveItem);
+          : await dbManager.saveItem(collection, effectiveItem, user);
       console.log(`[MySQL Write Success] Committed record "${effectiveItem.id || 'singleton'}" to collection "${collection}"`);
       res.json({ success: true, data: saved, message: `Saved to ${collection}` });
       return;
@@ -857,23 +867,58 @@ apiRouter.delete('/users/:id', requireRole(['Admin', 'Super Admin']), async (req
 // 4. CUSTOMERS MODULE API
 // ==========================================================
 
+async function requireCustomerReadAccess(req: Request, res: Response): Promise<any | null> {
+  const actor = (req as any).user;
+  if (!actor) {
+    res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    return null;
+  }
+  if (isCustomerUser(actor)) {
+    res.status(403).json({ success: false, message: 'Access denied: Insufficient privileges.' });
+    return null;
+  }
+  return actor;
+}
+
+async function requireCustomerManageAccess(req: Request, res: Response): Promise<any | null> {
+  const actor = (req as any).user;
+  if (!actor) {
+    res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    return null;
+  }
+  if (isCustomerUser(actor)) {
+    res.status(403).json({ success: false, message: 'Access denied: Insufficient privileges.' });
+    return null;
+  }
+  const allowed = await dbManager.hasCustomerPermission(actor.role, 'crm.customers.manage');
+  if (!allowed) {
+    res.status(403).json({ success: false, message: 'Access denied: You do not have permission to manage customer records.' });
+    return null;
+  }
+  return actor;
+}
+
 apiRouter.put('/customers/:id/password', async (req: Request, res: Response) => {
   try {
+    const actor = await requireCustomerManageAccess(req, res);
+    if (!actor) return;
     const { id } = req.params;
     const { password } = req.body || {};
     if (!password) {
       res.status(400).json({ success: false, message: 'Password is required' });
       return;
     }
-    const success = await dbManager.updateCustomerPassword(id, String(password).trim());
+    const success = await dbManager.updateCustomerPassword(id, String(password).trim(), actor);
     res.json({ success, message: success ? 'Customer password updated in MySQL.' : 'Failed to update password.' });
   } catch (err: any) {
     sendApiError(res, err, 'Password update error');
   }
 });
 
-apiRouter.get('/customers', async (_req: Request, res: Response) => {
+apiRouter.get('/customers', async (req: Request, res: Response) => {
   try {
+    const actor = await requireCustomerReadAccess(req, res);
+    if (!actor) return;
     const customers = await dbManager.getCustomers();
     res.json({ success: true, count: customers.length, data: customers });
   } catch (err: any) {
@@ -883,10 +928,14 @@ apiRouter.get('/customers', async (_req: Request, res: Response) => {
 
 apiRouter.get(['/customers/search', '/customers/search/'], async (req: Request, res: Response) => {
   try {
+    const actor = await requireCustomerReadAccess(req, res);
+    if (!actor) return;
     const q = typeof req.query.q === 'string' ? req.query.q : '';
     const page = Number(req.query.page || 1);
     const limit = Number(req.query.limit || 20);
-    const result = await dbManager.searchCustomers({ q, page, limit });
+    const activeOnly = req.query.activeOnly === 'true' || req.query.activeOnly === '1';
+    const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+    const result = await dbManager.searchCustomers({ q, page, limit, activeOnly, status });
     res.json({
       success: true,
       count: result.data.length,
@@ -898,8 +947,26 @@ apiRouter.get(['/customers/search', '/customers/search/'], async (req: Request, 
   }
 });
 
+apiRouter.get('/customers/:id/dependencies', async (req: Request, res: Response) => {
+  try {
+    const actor = await requireCustomerReadAccess(req, res);
+    if (!actor) return;
+    const { id } = req.params;
+    const deps = await dbManager.getCustomerDependencies(id);
+    if (!deps.exists) {
+      res.status(404).json({ success: false, code: 'CUSTOMER_NOT_FOUND', message: 'Customer record not found.' });
+      return;
+    }
+    res.json({ success: true, data: deps });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to check linked customer records');
+  }
+});
+
 apiRouter.post('/customers', async (req: Request, res: Response) => {
   try {
+    const actor = await requireCustomerManageAccess(req, res);
+    if (!actor) return;
     const payload = req.body;
     if (!payload || !payload.name || !payload.phone) {
       res.status(400).json({ success: false, message: 'Customer name and phone are required.' });
@@ -912,7 +979,7 @@ apiRouter.post('/customers', async (req: Request, res: Response) => {
       password: payload.password || `Cust@${Date.now().toString().slice(-6)}`,
       createdAt: new Date().toISOString()
     };
-    const saved = await dbManager.saveCustomer(newCust);
+    const saved = await dbManager.saveCustomer(newCust, actor);
     res.status(201).json({ success: true, data: saved });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to save customer');
@@ -922,6 +989,8 @@ apiRouter.post('/customers', async (req: Request, res: Response) => {
 // Batch Customer Import (Excel / CSV Hub)
 apiRouter.post(['/customers/import', '/customers/import/'], async (req: Request, res: Response) => {
   try {
+    const actor = await requireCustomerManageAccess(req, res);
+    if (!actor) return;
     const { customers, rows } = req.body || {};
     const list = Array.isArray(customers) ? customers : (Array.isArray(rows) ? rows : []);
     if (!list || list.length === 0) {
@@ -938,20 +1007,61 @@ apiRouter.post(['/customers/import', '/customers/import/'], async (req: Request,
 
 apiRouter.put('/customers/:id', async (req: Request, res: Response) => {
   try {
+    const actor = await requireCustomerManageAccess(req, res);
+    if (!actor) return;
     const { id } = req.params;
-    const payload = req.body;
-    const updated = await dbManager.saveCustomer({ ...payload, id });
-    res.json({ success: true, data: updated });
+    const payload = req.body || {};
+    const updated = await dbManager.saveCustomer({ ...payload, id }, actor, { requireExisting: true });
+    res.json({ success: true, data: updated, message: 'Customer details updated in MySQL.' });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to update customer');
   }
 });
 
+apiRouter.patch('/customers/:id/status', async (req: Request, res: Response) => {
+  try {
+    const actor = await requireCustomerManageAccess(req, res);
+    if (!actor) return;
+    const { id } = req.params;
+    const nextStatus = req.body?.status;
+    if (!nextStatus) {
+      res.status(400).json({ success: false, message: 'Status is required.' });
+      return;
+    }
+    const updated = await dbManager.updateCustomerStatus(id, String(nextStatus), actor);
+    res.json({
+      success: true,
+      data: updated,
+      message: `Customer status updated to ${updated.status} in MySQL.`
+    });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to update customer status');
+  }
+});
+
+apiRouter.post('/customers/:id/deactivate', async (req: Request, res: Response) => {
+  try {
+    const actor = await requireCustomerManageAccess(req, res);
+    if (!actor) return;
+    const { id } = req.params;
+    const updated = await dbManager.updateCustomerStatus(id, 'INACTIVE', actor);
+    res.json({
+      success: true,
+      data: updated,
+      message: 'Customer safely deactivated in MySQL. Historical records preserved.'
+    });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to deactivate customer');
+  }
+});
+
 apiRouter.delete('/customers/:id', async (req: Request, res: Response) => {
   try {
+    const actor = await requireCustomerManageAccess(req, res);
+    if (!actor) return;
     const { id } = req.params;
-    await dbManager.deleteCustomer(id);
-    res.json({ success: true, message: 'Customer deleted from MySQL.' });
+    await dbManager.deleteCustomer(id, actor);
+    res.json({ success: true, message: 'Customer permanently deleted from MySQL.' });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to delete customer');
   }

@@ -170,9 +170,11 @@ export const QuotationModal: React.FC<QuotationModalProps> = ({
       setInverterBrand('Waaree 5KW 3PH Grid Tie');
       setStructureType('Elevated Rooftop HDG / Pre-GI Structure');
 
-      // Pre-populate with first customer if available
-      if (customers.length > 0) {
-        const firstCust = customers[0];
+      // Pre-populate with first active customer if available
+      const firstCust = customers.find(
+        c => !['INACTIVE', 'DISABLED', 'CANCELLED'].includes(String(c.status || 'ACTIVE').toUpperCase())
+      );
+      if (firstCust) {
         setCustomerId(firstCust.id);
         setCustomerName(firstCust.name);
         setCompanyName(firstCust.companyName || '');
@@ -823,11 +825,24 @@ export const QuotationModal: React.FC<QuotationModalProps> = ({
                         className="flex-1 sm:flex-initial px-2.5 py-1 text-xs rounded-xl border border-slate-300 bg-white text-slate-800 font-semibold max-w-full sm:max-w-xs truncate focus:outline-none focus:ring-2 focus:ring-amber-500/30 focus:border-amber-500"
                       >
                         <option value="">-- Select Registered Client --</option>
-                        {customers.map(c => (
-                          <option key={c.id} value={c.id}>
-                            {c.name} {c.companyName ? `(${c.companyName})` : ''}
-                          </option>
-                        ))}
+                        {customers
+                          .filter(
+                            c =>
+                              c.id === customerId ||
+                              !['INACTIVE', 'DISABLED', 'CANCELLED'].includes(
+                                String(c.status || 'ACTIVE').toUpperCase()
+                              )
+                          )
+                          .map(c => (
+                            <option key={c.id} value={c.id}>
+                              {c.name} {c.companyName ? `(${c.companyName})` : ''}
+                              {['INACTIVE', 'DISABLED', 'CANCELLED'].includes(
+                                String(c.status || 'ACTIVE').toUpperCase()
+                              )
+                                ? ' [Inactive]'
+                                : ''}
+                            </option>
+                          ))}
                       </select>
                     </div>
                   )}

@@ -1302,7 +1302,7 @@ class MySqlDatabaseManager {
     return mapped;
   }
 
-  public async searchCustomers(params: { q?: string; page?: number; limit?: number }): Promise<{
+  public async searchCustomers(params: { q?: string; page?: number; limit?: number; activeOnly?: boolean; status?: string }): Promise<{
     data: any[];
     pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
   }> {
@@ -1313,9 +1313,18 @@ class MySqlDatabaseManager {
     const rawQ = String(params?.q || '').trim();
     const cleanLower = rawQ.toLowerCase();
     const digitsOnly = rawQ.replace(/\D/g, '');
+    const activeOnly = Boolean(params?.activeOnly);
+    const statusFilter = String(params?.status || '').trim().toUpperCase();
 
-    let whereSql = '';
+    const whereClauses: string[] = [];
     const queryParams: any[] = [];
+    if (activeOnly) {
+      whereClauses.push("UPPER(COALESCE(`status`, 'ACTIVE')) NOT IN ('INACTIVE', 'DISABLED', 'CANCELLED')");
+    } else if (statusFilter && statusFilter !== 'ALL') {
+      whereClauses.push("UPPER(COALESCE(`status`, 'ACTIVE')) = ?");
+      queryParams.push(statusFilter);
+    }
+
     if (cleanLower) {
       const likeTerm = `%${cleanLower}%`;
       const clauses = [
@@ -1324,15 +1333,19 @@ class MySqlDatabaseManager {
         'LOWER(COALESCE(`customer_code`, \'\')) LIKE ?',
         'LOWER(COALESCE(`id`, \'\')) LIKE ?',
         'LOWER(COALESCE(`gst_number`, \'\')) LIKE ?',
-        'LOWER(COALESCE(`phone`, \'\')) LIKE ?'
+        'LOWER(COALESCE(`phone`, \'\')) LIKE ?',
+        'LOWER(COALESCE(`email`, \'\')) LIKE ?',
+        'LOWER(COALESCE(`city`, \'\')) LIKE ?'
       ];
-      queryParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
+      queryParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
       if (digitsOnly.length >= 3) {
         clauses.push("REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '+', ''), '(', '') LIKE ?");
         queryParams.push(`%${digitsOnly}%`);
       }
-      whereSql = `WHERE (${clauses.join(' OR ')})`;
+      whereClauses.push(`(${clauses.join(' OR ')})`);
     }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
 
     const [countRows]: any = await this.pool!.query(
       `SELECT COUNT(*) AS total FROM \`solar_customers\` ${whereSql}`,
@@ -1359,7 +1372,192 @@ class MySqlDatabaseManager {
     };
   }
 
-  public async saveCustomer(cust: any): Promise<any> {
+  public async hasCustomerPermission(role: string, permissionId: 'crm.customers.view' | 'crm.customers.manage'): Promise<boolean> {
+    const cleanRole = String(role || '').trim();
+    const roleUpper = cleanRole.toUpperCase();
+    if (!roleUpper) return false;
+    if (roleUpper === 'ADMIN' || roleUpper === 'SUPER ADMIN') return true;
+    if (roleUpper === 'CUSTOMER' || roleUpper === 'CLIENT') return false;
+
+    try {
+      if (this.isConnected && this.pool) {
+        const [rows]: any = await this.pool.query(
+          'SELECT `config_json` FROM `solar_acl_config` WHERE `id` = ? LIMIT 1',
+          ['master_acl_config']
+        );
+        const rawJson = rows?.[0]?.config_json;
+        if (rawJson) {
+          const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+          if (parsed && typeof parsed === 'object') {
+            const matchedKey = Object.keys(parsed).find(k => k.toUpperCase() === roleUpper);
+            if (matchedKey && parsed[matchedKey] && typeof parsed[matchedKey] === 'object') {
+              if (permissionId === 'crm.customers.view') {
+                return Boolean(parsed[matchedKey]['crm.customers.view'] || parsed[matchedKey]['crm.customers.manage']);
+              }
+              return Boolean(parsed[matchedKey][permissionId]);
+            }
+          }
+        }
+      }
+    } catch {
+      // Fallback safely to built-in role defaults
+    }
+
+    if (permissionId === 'crm.customers.view') {
+      return ['PROJECT MANAGER', 'SALES MANAGER', 'SALES EXECUTIVE', 'ACCOUNTANT'].includes(roleUpper);
+    }
+    return ['SALES MANAGER', 'SALES EXECUTIVE'].includes(roleUpper);
+  }
+
+  private async logCustomerAudit(
+    action: 'CREATE_CUSTOMER' | 'UPDATE_CUSTOMER' | 'DEACTIVATE_CUSTOMER' | 'REACTIVATE_CUSTOMER' | 'UPDATE_CUSTOMER_STATUS' | 'DELETE_CUSTOMER' | 'UPDATE_CUSTOMER_PASSWORD',
+    customerId: string,
+    customerRef: string,
+    summary: string,
+    actor?: any,
+    details?: any
+  ): Promise<void> {
+    if (!this.isConnected || !this.pool) return;
+    try {
+      await this.pool.query(`
+        CREATE TABLE IF NOT EXISTS \`solar_acc_audit_logs\` (
+          \`id\` VARCHAR(64) PRIMARY KEY,
+          \`actor_id\` VARCHAR(64) NOT NULL,
+          \`actor_name\` VARCHAR(255) NOT NULL,
+          \`actor_role\` VARCHAR(64) NOT NULL,
+          \`module\` VARCHAR(64) NOT NULL,
+          \`action\` VARCHAR(64) NOT NULL,
+          \`entity_id\` VARCHAR(64) DEFAULT '',
+          \`entity_ref\` VARCHAR(128) DEFAULT '',
+          \`summary\` TEXT NOT NULL,
+          \`details_json\` LONGTEXT,
+          \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          INDEX \`idx_acc_audit_module\` (\`module\`),
+          INDEX \`idx_acc_audit_created\` (\`created_at\`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `);
+      const id = `audit-cust-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+      await this.pool.query(
+        `INSERT INTO \`solar_acc_audit_logs\` (\`id\`, \`actor_id\`, \`actor_name\`, \`actor_role\`, \`module\`, \`action\`, \`entity_id\`, \`entity_ref\`, \`summary\`, \`details_json\`)
+         VALUES (?, ?, ?, ?, 'CRM_CUSTOMERS', ?, ?, ?, ?, ?)`,
+        [
+          id,
+          String(actor?.id || 'system'),
+          String(actor?.name || actor?.email || 'System'),
+          String(actor?.role || 'Admin'),
+          action,
+          String(customerId || ''),
+          String(customerRef || '').slice(0, 128),
+          summary,
+          details ? JSON.stringify(details) : null
+        ]
+      );
+    } catch (err: any) {
+      console.warn('[Customer Audit Notice]:', err?.message || err);
+    }
+  }
+
+  public async getCustomerDependencies(id: string): Promise<{
+    customerId: string;
+    exists: boolean;
+    totalLinked: number;
+    hasLinks: boolean;
+    links: {
+      projects: number;
+      quotations: number;
+      invoices: number;
+      receipts: number;
+      boms: number;
+      salesReturns: number;
+      serviceTickets: number;
+      amcContracts: number;
+      siteSurveys: number;
+      journalEntries: number;
+    };
+    summaryText: string;
+  }> {
+    this.assertDbConnected();
+    const existing = await this.getExistingRow('solar_customers', id);
+    const safeCount = async (sql: string, params: any[]): Promise<number> => {
+      try {
+        const [rows]: any = await this.pool!.query(sql, params);
+        return Number(rows?.[0]?.cnt || 0);
+      } catch {
+        return 0;
+      }
+    };
+
+    const [
+      projects,
+      quotations,
+      invoices,
+      receipts,
+      boms,
+      salesReturns,
+      serviceTickets,
+      amcContracts,
+      siteSurveys,
+      journalEntries
+    ] = await Promise.all([
+      safeCount('SELECT COUNT(*) AS cnt FROM `solar_projects` WHERE `customer_id` = ?', [id]),
+      safeCount('SELECT COUNT(*) AS cnt FROM `solar_quotations` WHERE `customer_id` = ?', [id]),
+      safeCount('SELECT COUNT(*) AS cnt FROM `solar_sales_invoices` WHERE `customer_id` = ?', [id]),
+      safeCount('SELECT COUNT(*) AS cnt FROM `solar_payments` WHERE `customer_id` = ?', [id]),
+      safeCount('SELECT COUNT(*) AS cnt FROM `solar_boms` WHERE `customer_id` = ?', [id]),
+      safeCount("SELECT COUNT(*) AS cnt FROM `solar_sales_returns` WHERE `party_id` = ? AND `target_type` = 'CUSTOMER_INVOICE'", [id]),
+      safeCount('SELECT COUNT(*) AS cnt FROM `solar_service_tickets` WHERE `customer_id` = ?', [id]),
+      safeCount('SELECT COUNT(*) AS cnt FROM `solar_amc_contracts` WHERE `customer_id` = ?', [id]),
+      safeCount('SELECT COUNT(*) AS cnt FROM `solar_site_surveys` WHERE `customer_id` = ?', [id]),
+      safeCount("SELECT COUNT(DISTINCT `journal_id`) AS cnt FROM `solar_acc_journal_lines` WHERE `party_type` = 'CUSTOMER' AND `party_id` = ?", [id])
+    ]);
+
+    const links = {
+      projects,
+      quotations,
+      invoices,
+      receipts,
+      boms,
+      salesReturns,
+      serviceTickets,
+      amcContracts,
+      siteSurveys,
+      journalEntries
+    };
+    const totalLinked =
+      projects +
+      quotations +
+      invoices +
+      receipts +
+      boms +
+      salesReturns +
+      serviceTickets +
+      amcContracts +
+      siteSurveys +
+      journalEntries;
+
+    const parts: string[] = [];
+    if (projects > 0) parts.push(`${projects} project(s)`);
+    if (quotations > 0) parts.push(`${quotations} quotation(s)`);
+    if (invoices > 0) parts.push(`${invoices} sales invoice(s)`);
+    if (receipts > 0) parts.push(`${receipts} payment receipt(s)`);
+    if (boms > 0) parts.push(`${boms} BOM(s)`);
+    if (salesReturns > 0) parts.push(`${salesReturns} sales return(s)`);
+    if (serviceTickets > 0) parts.push(`${serviceTickets} service ticket(s)`);
+    if (amcContracts > 0) parts.push(`${amcContracts} AMC contract(s)`);
+    if (siteSurveys > 0) parts.push(`${siteSurveys} site survey(s)`);
+    if (journalEntries > 0) parts.push(`${journalEntries} ledger journal entry/entries`);
+
+    return {
+      customerId: id,
+      exists: Boolean(existing),
+      totalLinked,
+      hasLinks: totalLinked > 0,
+      links,
+      summaryText: parts.join(', ')
+    };
+  }
+
+  public async saveCustomer(cust: any, actor?: any, options?: { requireExisting?: boolean }): Promise<any> {
     this.assertDbConnected();
     const timestamp = new Date().toISOString();
     const id = String(cust.id || `cust-${Date.now()}`).trim();
@@ -1367,10 +1565,17 @@ class MySqlDatabaseManager {
     if (!item.createdAt) item.createdAt = timestamp;
 
     const existing = await this.getExistingRow('solar_customers', id);
+    if (options?.requireExisting && !existing) {
+      const err: any = new Error('Customer record not found.');
+      err.statusCode = 404;
+      err.code = 'CUSTOMER_NOT_FOUND';
+      throw err;
+    }
+
     const customerCode = item.customerCode ?? item.customer_code ?? existing?.customer_code ?? `CUST-${Date.now().toString().slice(-6)}`;
     const name = String(item.name ?? existing?.name ?? '').trim();
     const companyName = String(item.companyName ?? item.company_name ?? existing?.company_name ?? '').trim();
-    const customerType = item.customerType ?? item.customer_type ?? existing?.customer_type ?? 'Residential';
+    const customerType = String(item.customerType ?? item.customer_type ?? existing?.customer_type ?? 'Residential').trim() || 'Residential';
     const phone = String(item.phone ?? existing?.phone ?? '').trim();
     const email = String(item.email ?? existing?.email ?? '').trim();
     if (!name || !phone) {
@@ -1379,11 +1584,31 @@ class MySqlDatabaseManager {
       throw err;
     }
 
-    // Duplicate prevention against other records in solar_customers
     const normDigits = phone.replace(/\D/g, '');
-    const normEmail = email.toLowerCase();
+    if (normDigits.length < 7 || normDigits.length > 15) {
+      const err: any = new Error('Please enter a valid phone number (7 to 15 digits).');
+      err.statusCode = 400;
+      err.field = 'phone';
+      throw err;
+    }
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      const err: any = new Error('Please enter a valid email address.');
+      err.statusCode = 400;
+      err.field = 'email';
+      throw err;
+    }
+
     const gstNumber = String(item.gstNumber ?? item.gst_number ?? existing?.gst_number ?? '').trim().toUpperCase();
     const normGst = gstNumber.replace(/[\s-]/g, '');
+    if (normGst && (normGst.length !== 15 || !/^[0-9A-Z]{15}$/.test(normGst))) {
+      const err: any = new Error('GSTIN must be a valid 15-character alphanumeric code.');
+      err.statusCode = 400;
+      err.field = 'gstNumber';
+      throw err;
+    }
+
+    // Duplicate prevention against other records in solar_customers
+    const normEmail = email.toLowerCase();
 
     const [otherRows]: any = await this.pool!.query(
       'SELECT `id`, `name`, `phone`, `email`, `gst_number` FROM `solar_customers` WHERE `id` <> ?',
@@ -1399,6 +1624,7 @@ class MySqlDatabaseManager {
         const err: any = new Error(`A customer with phone number "${phone}" already exists (${row.name}).`);
         err.statusCode = 409;
         err.code = 'DUPLICATE_CUSTOMER_PHONE';
+        err.field = 'phone';
         throw err;
       }
       const rowEmail = String(row.email || '').trim().toLowerCase();
@@ -1406,6 +1632,7 @@ class MySqlDatabaseManager {
         const err: any = new Error(`A customer with email "${email}" already exists (${row.name}).`);
         err.statusCode = 409;
         err.code = 'DUPLICATE_CUSTOMER_EMAIL';
+        err.field = 'email';
         throw err;
       }
       const rowGst = String(row.gst_number || '').trim().toUpperCase().replace(/[\s-]/g, '');
@@ -1413,26 +1640,37 @@ class MySqlDatabaseManager {
         const err: any = new Error(`A customer with GSTIN "${gstNumber}" already exists (${row.name}).`);
         err.statusCode = 409;
         err.code = 'DUPLICATE_CUSTOMER_GST';
+        err.field = 'gstNumber';
         throw err;
       }
     }
 
-    let password = item.password ?? existing?.password ?? `Cust@${Date.now().toString().slice(-6)}`;
+    const hasExplicitPassword = typeof item.password === 'string' && item.password.trim().length > 0;
+    let password = hasExplicitPassword
+      ? item.password.trim()
+      : (existing?.password ?? `Cust@${Date.now().toString().slice(-6)}`);
     if (password && !password.startsWith('$2a$') && !password.startsWith('$2b$') && !password.startsWith('$2y$')) {
       password = await bcrypt.hash(password, 10);
     }
-    const siteAddress = item.siteAddress ?? item.site_address ?? existing?.site_address ?? 'Not specified';
-    const city = item.city ?? existing?.city ?? 'Ahmedabad';
-    const state = item.state ?? existing?.state ?? 'Gujarat';
-    const pincode = item.pincode ?? existing?.pincode ?? '';
+    const siteAddress = String(item.siteAddress ?? item.site_address ?? existing?.site_address ?? 'Not specified').trim();
+    const city = String(item.city ?? existing?.city ?? 'Ahmedabad').trim();
+    const state = String(item.state ?? existing?.state ?? 'Gujarat').trim();
+    const pincode = String(item.pincode ?? existing?.pincode ?? '').trim();
     const hasDefaultGstKey =
       Object.prototype.hasOwnProperty.call(item, 'defaultGstRate') ||
       Object.prototype.hasOwnProperty.call(item, 'default_gst_rate');
     const rawDefaultGst = hasDefaultGstKey ? (item.defaultGstRate ?? item.default_gst_rate) : existing?.default_gst_rate;
-    const defaultGstRate =
-      rawDefaultGst !== undefined && rawDefaultGst !== null && rawDefaultGst !== ''
-        ? Math.max(0, Math.min(100, Number(rawDefaultGst) || 0))
-        : null;
+    let defaultGstRate: number | null = null;
+    if (rawDefaultGst !== undefined && rawDefaultGst !== null && rawDefaultGst !== '') {
+      const parsedRate = Number(rawDefaultGst);
+      if (!Number.isFinite(parsedRate) || parsedRate < 0 || parsedRate > 100) {
+        const err: any = new Error('Default GST % must be between 0 and 100.');
+        err.statusCode = 400;
+        err.field = 'defaultGstRate';
+        throw err;
+      }
+      defaultGstRate = parsedRate;
+    }
     const gstApplicable =
       item.gstApplicable !== undefined
         ? (item.gstApplicable ? 1 : 0)
@@ -1440,9 +1678,11 @@ class MySqlDatabaseManager {
             ? (Number(item.gst_applicable) ? 1 : 0)
             : (existing?.gst_applicable !== undefined ? (Number(existing.gst_applicable) ? 1 : 0) : 1));
     const gstType = String(item.gstType ?? item.gst_type ?? existing?.gst_type ?? 'REGULAR').toUpperCase();
-    const electricityConsumerNo = item.electricityConsumerNo ?? item.electricity_consumer_no ?? existing?.electricity_consumer_no ?? '';
-    const sanctionedLoadKw = Number(item.sanctionedLoadKw ?? item.sanctioned_load_kw ?? existing?.sanctioned_load_kw) || 0;
-    const status = item.status ?? existing?.status ?? 'ACTIVE';
+    const electricityConsumerNo = String(item.electricityConsumerNo ?? item.electricity_consumer_no ?? existing?.electricity_consumer_no ?? '').trim();
+    const sanctionedLoadKw = Math.max(0, Number(item.sanctionedLoadKw ?? item.sanctioned_load_kw ?? existing?.sanctioned_load_kw) || 0);
+    const allowedStatuses = new Set(['ACTIVE', 'INACTIVE', 'DISABLED', 'COMPLETED', 'ON HOLD', 'CANCELLED']);
+    const rawStatus = String(item.status ?? existing?.status ?? 'ACTIVE').trim().toUpperCase();
+    const status = allowedStatuses.has(rawStatus) ? rawStatus : 'ACTIVE';
     const activeProjectId = item.activeProjectId ?? item.active_project_id ?? existing?.active_project_id ?? null;
 
     const sql = `
@@ -1456,7 +1696,8 @@ class MySqlDatabaseManager {
       ON DUPLICATE KEY UPDATE
         \`name\` = VALUES(\`name\`), \`company_name\` = VALUES(\`company_name\`),
         \`customer_type\` = VALUES(\`customer_type\`), \`phone\` = VALUES(\`phone\`),
-        \`email\` = VALUES(\`email\`), \`password\` = VALUES(\`password\`),
+        \`email\` = VALUES(\`email\`),
+        ${hasExplicitPassword ? '`password` = VALUES(`password`),' : ''}
         \`site_address\` = VALUES(\`site_address\`), \`city\` = VALUES(\`city\`),
         \`state\` = VALUES(\`state\`), \`pincode\` = VALUES(\`pincode\`),
         \`gst_number\` = VALUES(\`gst_number\`), \`default_gst_rate\` = VALUES(\`default_gst_rate\`),
@@ -1488,46 +1729,88 @@ class MySqlDatabaseManager {
       activeProjectId
     ]);
 
-    // Synchronize customer credentials to centralized solar_auth_credentials
+    const credStatus = ['INACTIVE', 'DISABLED', 'CANCELLED'].includes(status) ? 'DISABLED' : 'ACTIVE';
     if (this.pool && email) {
       try {
         await authService.setCredential(this.pool, {
           userId: `usr-${id}`,
           email,
-          password: password,
+          password: (hasExplicitPassword || !existing) ? password : undefined,
           role: 'Customer',
           accountType: 'CUSTOMER',
           linkedEntityId: id,
-          status
+          status: credStatus
         });
       } catch (err: any) {
         console.warn('[DB Manager] Notice syncing customer credential:', err.message);
       }
     }
+    if (this.pool && credStatus === 'DISABLED') {
+      await this.pool.query(
+        'DELETE FROM `solar_auth_sessions` WHERE `user_id` = ? OR `linked_entity_id` = ?',
+        [`usr-${id}`, id]
+      ).catch(() => {});
+    }
 
-    const savedCustomer = {
-      ...item,
+    const updatedRow = await this.getExistingRow('solar_customers', id);
+    const savedCustomer = updatedRow
+      ? this.mapCustomerRow(updatedRow)
+      : {
+          ...item,
+          id,
+          customerCode,
+          name,
+          companyName,
+          customerType,
+          phone,
+          email,
+          siteAddress,
+          city,
+          state,
+          pincode,
+          gstNumber,
+          defaultGstRate,
+          gstApplicable: Boolean(gstApplicable),
+          gstType,
+          electricityConsumerNo,
+          sanctionedLoadKw,
+          status,
+          activeProjectId
+        };
+
+    await this.logCustomerAudit(
+      existing ? 'UPDATE_CUSTOMER' : 'CREATE_CUSTOMER',
       id,
-      customerCode,
-      name,
-      companyName,
-      customerType,
-      phone,
-      email,
-      siteAddress,
-      city,
-      state,
-      pincode,
-      gstNumber,
-      defaultGstRate,
-      gstApplicable: Boolean(gstApplicable),
-      gstType,
-      electricityConsumerNo,
-      sanctionedLoadKw,
-      status,
-      activeProjectId
-    };
-    delete savedCustomer.password;
+      `${customerCode} · ${name}`,
+      existing
+        ? `Updated customer profile for ${name} (${customerCode})`
+        : `Created customer profile for ${name} (${customerCode})`,
+      actor,
+      existing
+        ? {
+            before: {
+              name: existing.name,
+              companyName: existing.company_name,
+              phone: existing.phone,
+              email: existing.email,
+              city: existing.city,
+              gstNumber: existing.gst_number,
+              defaultGstRate: existing.default_gst_rate,
+              status: existing.status
+            },
+            after: {
+              name,
+              companyName,
+              phone,
+              email,
+              city,
+              gstNumber,
+              defaultGstRate,
+              status
+            }
+          }
+        : { name, companyName, phone, email, city, gstNumber, status }
+    );
 
     const items = this.getFallbackItems('customers');
     const idx = items.findIndex(c => c.id === id);
@@ -1537,19 +1820,117 @@ class MySqlDatabaseManager {
     return savedCustomer;
   }
 
-  public async deleteCustomer(id: string): Promise<boolean> {
+  public async updateCustomerStatus(id: string, nextStatus: string, actor?: any): Promise<any> {
     this.assertDbConnected();
-    if (this.pool) {
-      await this.pool.query('DELETE FROM `solar_customers` WHERE `id` = ?', [id]);
-      await this.pool.query('DELETE FROM `solar_auth_credentials` WHERE `user_id` = ? OR `linked_entity_id` = ?', [`usr-${id}`, id]).catch(() => {});
-      await this.pool.query('DELETE FROM `solar_auth_sessions` WHERE `user_id` = ? OR `linked_entity_id` = ?', [`usr-${id}`, id]).catch(() => {});
+    const existing = await this.getExistingRow('solar_customers', id);
+    if (!existing) {
+      const err: any = new Error('Customer record not found.');
+      err.statusCode = 404;
+      err.code = 'CUSTOMER_NOT_FOUND';
+      throw err;
     }
+
+    const normalized = String(nextStatus || '').trim().toUpperCase();
+    const allowed = new Set(['ACTIVE', 'INACTIVE', 'DISABLED', 'COMPLETED', 'ON HOLD', 'CANCELLED']);
+    if (!allowed.has(normalized)) {
+      const err: any = new Error(`Invalid customer status "${nextStatus}".`);
+      err.statusCode = 400;
+      throw err;
+    }
+
+    await this.pool!.query('UPDATE `solar_customers` SET `status` = ? WHERE `id` = ?', [normalized, id]);
+    const credStatus = ['INACTIVE', 'DISABLED', 'CANCELLED'].includes(normalized) ? 'DISABLED' : 'ACTIVE';
+    await this.pool!.query(
+      'UPDATE `solar_auth_credentials` SET `status` = ? WHERE `user_id` = ? OR `linked_entity_id` = ?',
+      [credStatus, `usr-${id}`, id]
+    ).catch(() => {});
+
+    if (credStatus === 'DISABLED') {
+      await this.pool!.query(
+        'DELETE FROM `solar_auth_sessions` WHERE `user_id` = ? OR `linked_entity_id` = ?',
+        [`usr-${id}`, id]
+      ).catch(() => {});
+    }
+
+    const updatedRow = await this.getExistingRow('solar_customers', id);
+    const updatedCustomer = updatedRow ? this.mapCustomerRow(updatedRow) : { ...this.mapCustomerRow(existing), status: normalized };
+
+    const auditAction =
+      credStatus === 'DISABLED'
+        ? 'DEACTIVATE_CUSTOMER'
+        : normalized === 'ACTIVE'
+        ? 'REACTIVATE_CUSTOMER'
+        : 'UPDATE_CUSTOMER_STATUS';
+    await this.logCustomerAudit(
+      auditAction,
+      id,
+      `${updatedCustomer.customerCode || id} · ${updatedCustomer.name}`,
+      `${credStatus === 'DISABLED' ? 'Deactivated' : 'Updated status to ' + normalized + ' for'} customer ${updatedCustomer.name}`,
+      actor,
+      { previousStatus: existing.status, newStatus: normalized }
+    );
+
+    const items = this.getFallbackItems('customers');
+    const idx = items.findIndex(c => c.id === id);
+    if (idx >= 0) items[idx] = { ...items[idx], ...updatedCustomer };
+    this.setFallbackItems('customers', items);
+    return updatedCustomer;
+  }
+
+  public async deleteCustomer(id: string, actor?: any): Promise<boolean> {
+    this.assertDbConnected();
+    const existing = await this.getExistingRow('solar_customers', id);
+    if (!existing) {
+      const err: any = new Error('Customer record not found.');
+      err.statusCode = 404;
+      err.code = 'CUSTOMER_NOT_FOUND';
+      throw err;
+    }
+
+    const deps = await this.getCustomerDependencies(id);
+    if (deps.totalLinked > 0) {
+      const err: any = new Error(
+        `Cannot permanently delete "${existing.name}" because it has linked records (${deps.summaryText}). Deactivate this customer instead to preserve historical data.`
+      );
+      err.statusCode = 409;
+      err.code = 'CUSTOMER_HAS_LINKED_RECORDS';
+      err.links = deps.links;
+      err.totalLinked = deps.totalLinked;
+      throw err;
+    }
+
+    const custEmail = String(existing.email || '').trim().toLowerCase();
+    await this.pool!.query('DELETE FROM `solar_customers` WHERE `id` = ?', [id]);
+    await this.pool!.query(
+      `DELETE FROM \`solar_auth_credentials\` WHERE \`user_id\` = ? OR \`linked_entity_id\` = ?${custEmail ? ' OR LOWER(`email`) = ?' : ''}`,
+      custEmail ? [`usr-${id}`, id, custEmail] : [`usr-${id}`, id]
+    ).catch(() => {});
+    await this.pool!.query(
+      'DELETE FROM `solar_auth_sessions` WHERE `user_id` = ? OR `linked_entity_id` = ?',
+      [`usr-${id}`, id]
+    ).catch(() => {});
+
+    await this.logCustomerAudit(
+      'DELETE_CUSTOMER',
+      id,
+      `${existing.customer_code || id} · ${existing.name}`,
+      `Permanently deleted customer "${existing.name}" (${existing.customer_code || id}) with zero linked records`,
+      actor,
+      {
+        name: existing.name,
+        companyName: existing.company_name,
+        phone: existing.phone,
+        email: existing.email,
+        city: existing.city
+      }
+    );
+
     const items = this.getFallbackItems('customers').filter(c => c.id !== id);
     this.setFallbackItems('customers', items);
     return true;
   }
 
-  public async updateCustomerPassword(customerId: string, newPass: string): Promise<boolean> {
+  public async updateCustomerPassword(customerId: string, newPass: string, actor?: any): Promise<boolean> {
     const clean = newPass.trim();
     const hashed = (clean.startsWith('$2a$') || clean.startsWith('$2b$') || clean.startsWith('$2y$'))
       ? clean
@@ -1565,8 +1946,21 @@ class MySqlDatabaseManager {
     if (!this.isConnected || !this.pool) return true;
 
     this.assertDbConnected();
+    const existing = await this.getExistingRow('solar_customers', customerId);
+    if (!existing) {
+      const err: any = new Error('Customer record not found.');
+      err.statusCode = 404;
+      throw err;
+    }
     await this.pool.query('UPDATE `solar_customers` SET `password` = ? WHERE `id` = ?', [hashed, customerId]);
     await authService.updatePassword(this.pool, `usr-${customerId}`, clean);
+    await this.logCustomerAudit(
+      'UPDATE_CUSTOMER_PASSWORD',
+      customerId,
+      `${existing.customer_code || customerId} · ${existing.name}`,
+      `Updated Customer Portal password for ${existing.name}`,
+      actor
+    );
     return true;
   }
 
@@ -13078,7 +13472,7 @@ class MySqlDatabaseManager {
   // ==========================================================
   // DISPATCHER: SAVE & DELETE BY COLLECTION KEY
   // ==========================================================
-  public async saveItem(collection: string, item: any): Promise<any> {
+  public async saveItem(collection: string, item: any, actor?: any): Promise<any> {
     if (!item || (!item.id && collection !== 'settings' && collection !== 'acl_config')) {
       throw new Error(`Invalid item payload for collection ${collection}`);
     }
@@ -13086,7 +13480,7 @@ class MySqlDatabaseManager {
     this.assertDbConnected();
 
     switch (collection) {
-      case 'customers': return this.saveCustomer(item);
+      case 'customers': return this.saveCustomer(item, actor);
       case 'leads': return this.saveLead(item);
       case 'projects': return this.saveProject(item);
       case 'employee':
@@ -13120,12 +13514,12 @@ class MySqlDatabaseManager {
     }
   }
 
-  public async deleteItem(collection: string, id: string): Promise<boolean> {
+  public async deleteItem(collection: string, id: string, actor?: any): Promise<boolean> {
     if (!id) return false;
     this.assertDbConnected();
 
     switch (collection.toLowerCase()) {
-      case 'customers': return this.deleteCustomer(id);
+      case 'customers': return this.deleteCustomer(id, actor);
       case 'leads': return this.deleteLead(id);
       case 'projects': return this.deleteProject(id);
       case 'employee':

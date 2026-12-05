@@ -3,6 +3,7 @@ import {
   ProjectAssignmentRole,
   ProjectUserAssignment,
   Customer,
+  CustomerType,
   Lead,
   ProjectStage,
   PaymentRecord,
@@ -745,12 +746,20 @@ class StorageService {
   createCustomerAndProject(customerData: {
     name: string;
     companyName?: string;
-    customerType?: 'Residential' | 'Commercial' | 'Industrial';
+    customerType?: CustomerType;
     phone: string;
     email?: string;
     password?: string;
     siteAddress?: string;
     city?: string;
+    state?: string;
+    pincode?: string;
+    gstType?: 'REGULAR' | 'COMPOSITION' | 'UNREGISTERED' | 'EXEMPT' | string;
+    gstNumber?: string;
+    gstApplicable?: boolean;
+    defaultGstRate?: number | string | null;
+    electricityConsumerNo?: string;
+    sanctionedLoadKw?: number | string;
     capacityKw?: number;
     estimatedValue?: number;
   }, createdByName: string = 'System Admin', role: string = 'Admin'): { customer: Customer; project: SolarProject } {
@@ -761,6 +770,7 @@ class StorageService {
         companyName: customerData.companyName,
         phone: customerData.phone,
         email: customerData.email,
+        gstNumber: customerData.gstNumber,
         city: customerData.city
       },
       this.getCustomers()
@@ -771,6 +781,12 @@ class StorageService {
     const projectId = `proj-${Date.now()}`;
     const capacityKw = Number(customerData.capacityKw) || 10;
     const estimatedValue = Number(customerData.estimatedValue) || capacityKw * 50000;
+    const parsedDefaultGst =
+      customerData.defaultGstRate !== undefined &&
+      customerData.defaultGstRate !== null &&
+      String(customerData.defaultGstRate).trim() !== ''
+        ? Number(customerData.defaultGstRate)
+        : null;
 
     const newCustomer: Customer = {
       id: customerId,
@@ -782,8 +798,14 @@ class StorageService {
       password: customerData.password || `Cust@${Date.now().toString().slice(-6)}`,
       siteAddress: customerData.siteAddress || '',
       city: customerData.city || 'Ahmedabad',
-      state: 'Gujarat',
-      pincode: '380001',
+      state: customerData.state || 'Gujarat',
+      pincode: customerData.pincode || '380001',
+      gstType: (customerData.gstType as any) || 'REGULAR',
+      gstNumber: (customerData.gstNumber || '').trim().toUpperCase(),
+      gstApplicable: customerData.gstApplicable !== undefined ? Boolean(customerData.gstApplicable) : true,
+      defaultGstRate: parsedDefaultGst !== null && Number.isFinite(parsedDefaultGst) ? parsedDefaultGst : null,
+      electricityConsumerNo: customerData.electricityConsumerNo || '',
+      sanctionedLoadKw: Number(customerData.sanctionedLoadKw) || 0,
       status: 'ACTIVE',
       activeProjectId: projectId,
       createdAt: new Date().toISOString(),
@@ -850,7 +872,7 @@ class StorageService {
     this.set(STORAGE_KEYS.CUSTOMERS, customers, customer);
   }
 
-  async searchCustomersAsync(params: { q?: string; page?: number; limit?: number } = {}): Promise<{
+  async searchCustomersAsync(params: { q?: string; page?: number; limit?: number; activeOnly?: boolean; status?: string } = {}): Promise<{
     data: Customer[];
     pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
   }> {
@@ -884,7 +906,7 @@ class StorageService {
       id: candidateId,
       customerCode: customerData.customerCode || existing?.customerCode,
       name: customerData.name.trim(),
-      companyName: (customerData.companyName ?? existing?.companyName ?? customerData.name).trim(),
+      companyName: (customerData.companyName ?? existing?.companyName ?? '').trim(),
       customerType: (customerData.customerType || existing?.customerType || 'Residential') as any,
       phone: customerData.phone.trim(),
       email: (customerData.email ?? existing?.email ?? '').trim(),
@@ -900,12 +922,12 @@ class StorageService {
       electricityConsumerNo: (customerData.electricityConsumerNo ?? existing?.electricityConsumerNo ?? '').trim(),
       sanctionedLoadKw: Number(customerData.sanctionedLoadKw ?? existing?.sanctionedLoadKw ?? 0) || 0,
       status: customerData.status || existing?.status || 'ACTIVE',
-      activeProjectId: customerData.activeProjectId || existing?.activeProjectId,
+      activeProjectId: customerData.activeProjectId ?? existing?.activeProjectId,
       createdAt: existing?.createdAt || now,
       updatedAt: now
     };
 
-    const committedCustomer = (await apiClient.saveCustomer(payload)) as Customer;
+    const committedCustomer = (await apiClient.saveCustomer(payload, Boolean(existing))) as Customer;
     const savedCustomer: Customer = {
       ...payload,
       ...committedCustomer,
@@ -958,6 +980,25 @@ class StorageService {
 
     this.notifyStorageUpdated();
     return { customer: savedCustomer, project: createdProject };
+  }
+
+  async getCustomerDependenciesAsync(id: string) {
+    return apiClient.getCustomerDependencies(id);
+  }
+
+  async setCustomerStatusAsync(id: string, status: string): Promise<Customer> {
+    const updated = (await apiClient.updateCustomerStatus(id, status)) as Customer;
+    const nextCustomers = this.getCustomers().map(c => (c.id === id ? { ...c, ...updated } : c));
+    this.memStore.set(STORAGE_KEYS.CUSTOMERS, nextCustomers);
+    this.notifyStorageUpdated();
+    return updated;
+  }
+
+  async deleteCustomerAsync(id: string): Promise<void> {
+    await apiClient.deleteCustomer(id);
+    const customers = this.getCustomers().filter(c => c.id !== id);
+    this.memStore.set(STORAGE_KEYS.CUSTOMERS, customers);
+    this.notifyStorageUpdated();
   }
 
   deleteCustomer(id: string): void {

@@ -372,6 +372,8 @@ class ApiClient {
     q?: string;
     page?: number;
     limit?: number;
+    activeOnly?: boolean;
+    status?: string;
   } = {}): Promise<{
     data: any[];
     pagination: {
@@ -386,6 +388,8 @@ class ApiClient {
     if (params.q !== undefined && params.q !== '') qs.set('q', params.q);
     if (params.page !== undefined) qs.set('page', String(params.page));
     if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    if (params.activeOnly) qs.set('activeOnly', 'true');
+    if (params.status && params.status !== 'ALL') qs.set('status', params.status);
     const queryStr = qs.toString();
     const url = `${this.baseUrl}/customers/search${queryStr ? `?${queryStr}` : ''}`;
     const res = await this.request(url, {
@@ -414,13 +418,54 @@ class ApiClient {
     return { data: rows, pagination: pg };
   }
 
-  async saveCustomer(cust: any): Promise<any> {
-    const res = await this.request(`${this.baseUrl}/customers`, {
-      method: 'POST',
+  async getCustomerDependencies(id: string): Promise<{
+    customerId: string;
+    exists: boolean;
+    totalLinked: number;
+    hasLinks: boolean;
+    links: {
+      projects: number;
+      quotations: number;
+      invoices: number;
+      receipts: number;
+      boms: number;
+      salesReturns: number;
+      serviceTickets: number;
+      amcContracts: number;
+      siteSurveys: number;
+      journalEntries: number;
+    };
+    summaryText: string;
+  }> {
+    const res = await this.request(`${this.baseUrl}/customers/${encodeURIComponent(id)}/dependencies`, {
+      headers: this.getAuthHeaders()
+    });
+    const data = await this.parseJsonResponse(res, 'Failed to check linked customer records');
+    return data?.data || data;
+  }
+
+  async saveCustomer(cust: any, isEdit = false): Promise<any> {
+    const usePut = isEdit && Boolean(cust?.id);
+    const url = usePut
+      ? `${this.baseUrl}/customers/${encodeURIComponent(cust.id)}`
+      : `${this.baseUrl}/customers`;
+    const res = await this.request(url, {
+      method: usePut ? 'PUT' : 'POST',
       headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(cust)
     });
-    return await this.handleResponse(res);
+    const parsed = await this.parseJsonResponse(res, usePut ? 'Failed to update customer' : 'Failed to create customer');
+    return parsed?.data || parsed;
+  }
+
+  async updateCustomerStatus(id: string, status: string): Promise<any> {
+    const res = await this.request(`${this.baseUrl}/customers/${encodeURIComponent(id)}/status`, {
+      method: 'PATCH',
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ status })
+    });
+    const parsed = await this.parseJsonResponse(res, 'Failed to update customer status');
+    return parsed?.data || parsed;
   }
 
   async importCustomers(customers: any[]): Promise<{
@@ -448,9 +493,24 @@ class ApiClient {
 
   async deleteCustomer(id: string): Promise<boolean> {
     const res = await this.request(`${this.baseUrl}/customers/${encodeURIComponent(id)}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      headers: this.getAuthHeaders()
     });
-    await this.handleResponse(res);
+    const text = await res.text().catch(() => '');
+    let data: any = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    if (!res.ok || data?.success === false) {
+      const err: any = new Error(data?.message || data?.error || `Failed to delete customer (HTTP ${res.status})`);
+      err.status = res.status;
+      if (data?.code) err.code = data.code;
+      if (data?.links) err.links = data.links;
+      if (typeof data?.totalLinked === 'number') err.totalLinked = data.totalLinked;
+      throw err;
+    }
     return true;
   }
 

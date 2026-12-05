@@ -77,7 +77,8 @@ export const SearchableCustomerSelect: React.FC<SearchableCustomerSelectProps> =
         const res = await storageService.searchCustomersAsync({
           q: searchTerm,
           page: nextPage,
-          limit: PAGE_LIMIT
+          limit: PAGE_LIMIT,
+          activeOnly: true
         });
         if (reqId !== searchReqIdRef.current) return;
         setRemoteRows(prev => {
@@ -117,7 +118,16 @@ export const SearchableCustomerSelect: React.FC<SearchableCustomerSelectProps> =
     const q = query.trim().toLowerCase();
     const digitsOnly = q.replace(/\D/g, '');
 
+    const isCustomerSelectable = (c: Customer) => {
+      const st = String(c.status || 'ACTIVE').toUpperCase();
+      if (['INACTIVE', 'DISABLED', 'CANCELLED'].includes(st)) {
+        return c.id === value;
+      }
+      return true;
+    };
+
     const matchesCustomer = (c: Customer) => {
+      if (!isCustomerSelectable(c)) return false;
       if (!q) return true;
       const fields = [
         c.name,
@@ -152,7 +162,7 @@ export const SearchableCustomerSelect: React.FC<SearchableCustomerSelectProps> =
     }
 
     return Array.from(byId.values());
-  }, [customers, remoteRows, query]);
+  }, [customers, remoteRows, query, value]);
 
   // Reset highlight index when list changes
   useEffect(() => {

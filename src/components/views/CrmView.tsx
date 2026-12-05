@@ -9,6 +9,7 @@ import { QuotationModal } from '../crm/QuotationModal';
 import { QuotationPdfPreviewModal } from '../crm/QuotationPdfPreviewModal';
 import { generateQuotationPdf } from '../../utils/quotationPdfGenerator';
 import { formatINR } from '../../utils/indianNumberWords';
+import { extractStateCodeFromGstin, INDIAN_GST_STATE_CODES } from '../../utils/gstTaxUtils';
 import {
   Users,
   Building2,
@@ -33,7 +34,14 @@ import {
   KeyRound,
   Pencil,
   Copy,
-  Trash2
+  Trash2,
+  AlertTriangle,
+  Ban,
+  RotateCcw,
+  Loader2,
+  ChevronLeft,
+  ChevronRight,
+  Hash
 } from 'lucide-react';
 
 export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATIONS' }> = ({
@@ -115,22 +123,52 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
   const [leadFormError, setLeadFormError] = useState('');
   const [leadForm, setLeadForm] = useState(emptyLeadForm);
 
-  // New Customer Modal state
-  const [isNewCustomerOpen, setIsNewCustomerOpen] = useState(false);
-  const [showCreatePassword, setShowCreatePassword] = useState(false);
-  const [customerErrors, setCustomerErrors] = useState<Record<string, string>>({});
-  const [customerForm, setCustomerForm] = useState({
+  // Create / Edit Customer Modal state
+  const emptyCustomerForm = {
     name: '',
     companyName: '',
-    customerType: 'Commercial' as 'Residential' | 'Commercial' | 'Industrial',
+    customerType: 'Commercial' as 'Residential' | 'Commercial' | 'Industrial' | 'Agricultural',
     phone: '',
     email: '',
     password: '',
     siteAddress: '',
     city: 'Ahmedabad',
+    state: 'Gujarat',
+    pincode: '',
+    gstType: 'REGULAR' as 'REGULAR' | 'UNREGISTERED' | 'EXEMPT' | 'COMPOSITION',
+    gstNumber: '',
+    gstApplicable: true,
+    defaultGstRate: '',
+    electricityConsumerNo: '',
+    sanctionedLoadKw: '',
+    status: 'ACTIVE' as Customer['status'],
     capacityKw: 25,
     estimatedValue: 1250000
-  });
+  };
+  const [isNewCustomerOpen, setIsNewCustomerOpen] = useState(false);
+  const [editingCustomer, setEditingCustomer] = useState<Customer | null>(null);
+  const [isSavingCustomer, setIsSavingCustomer] = useState(false);
+  const [showCreatePassword, setShowCreatePassword] = useState(false);
+  const [customerErrors, setCustomerErrors] = useState<Record<string, string>>({});
+  const [customerForm, setCustomerForm] = useState(emptyCustomerForm);
+
+  // Customer Directory filters & pagination
+  const [customerStatusFilter, setCustomerStatusFilter] = useState<'ALL' | 'ACTIVE' | 'INACTIVE' | 'ON HOLD' | 'COMPLETED'>('ALL');
+  const [customerTypeFilter, setCustomerTypeFilter] = useState<'ALL' | 'Commercial' | 'Industrial' | 'Residential' | 'Agricultural'>('ALL');
+  const [customerPage, setCustomerPage] = useState(1);
+  const CUSTOMERS_PER_PAGE = 9;
+
+  // Delete / Deactivate Customer Confirmation Modal state
+  const [deleteModalCustomer, setDeleteModalCustomer] = useState<Customer | null>(null);
+  const [isCheckingCustomerDeps, setIsCheckingCustomerDeps] = useState(false);
+  const [customerDeps, setCustomerDeps] = useState<{
+    totalLinked: number;
+    hasLinks: boolean;
+    summaryText: string;
+    links: Record<string, number>;
+  } | null>(null);
+  const [deleteDepsError, setDeleteDepsError] = useState('');
+  const [isProcessingDelete, setIsProcessingDelete] = useState(false);
 
   // Update Customer Password Modal state
   const [isUpdatePasswordOpen, setIsUpdatePasswordOpen] = useState(false);
@@ -164,13 +202,54 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
 
   const filteredCustomers = useMemo(() => {
     const term = (searchTerm || '').toLowerCase().trim();
-    if (!term) return customers;
-    return customers.filter(c =>
-      (c.name || '').toLowerCase().includes(term) ||
-      (c.phone || '').includes(term) ||
-      ((c.city || '').toLowerCase().includes(term))
-    );
-  }, [customers, searchTerm]);
+    const digitsOnly = term.replace(/\D/g, '');
+    return customers.filter(c => {
+      const st = String(c.status || 'ACTIVE').toUpperCase();
+      const isInactive = ['INACTIVE', 'DISABLED', 'CANCELLED'].includes(st);
+      if (customerStatusFilter === 'INACTIVE' && !isInactive) return false;
+      if (customerStatusFilter === 'ACTIVE' && st !== 'ACTIVE') return false;
+      if (customerStatusFilter === 'ON HOLD' && st !== 'ON HOLD') return false;
+      if (customerStatusFilter === 'COMPLETED' && st !== 'COMPLETED') return false;
+      if (customerTypeFilter !== 'ALL' && c.customerType !== customerTypeFilter) return false;
+
+      if (!term) return true;
+      const textFields = [
+        c.name,
+        c.companyName,
+        c.customerCode,
+        c.phone,
+        c.email,
+        c.city,
+        c.state,
+        c.gstNumber
+      ]
+        .filter(Boolean)
+        .map(v => String(v).toLowerCase());
+      if (textFields.some(f => f.includes(term))) return true;
+      if (digitsOnly.length >= 3) {
+        const pDigits = String(c.phone || '').replace(/\D/g, '');
+        if (pDigits.includes(digitsOnly)) return true;
+      }
+      return false;
+    });
+  }, [customers, searchTerm, customerStatusFilter, customerTypeFilter]);
+
+  const totalCustomerPages = Math.max(1, Math.ceil(filteredCustomers.length / CUSTOMERS_PER_PAGE));
+
+  useEffect(() => {
+    setCustomerPage(1);
+  }, [searchTerm, customerStatusFilter, customerTypeFilter]);
+
+  useEffect(() => {
+    if (customerPage > totalCustomerPages) {
+      setCustomerPage(totalCustomerPages);
+    }
+  }, [customerPage, totalCustomerPages]);
+
+  const paginatedCustomers = useMemo(() => {
+    const start = (customerPage - 1) * CUSTOMERS_PER_PAGE;
+    return filteredCustomers.slice(start, start + CUSTOMERS_PER_PAGE);
+  }, [filteredCustomers, customerPage]);
 
   const filteredQuotations = useMemo(() => {
     const term = (searchTerm || '').toLowerCase().trim();
@@ -322,26 +401,224 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
     }
   };
 
-  const handleCreateCustomerAndProject = (e: React.FormEvent) => {
+  const openCreateCustomerModal = () => {
+    setEditingCustomer(null);
+    setCustomerForm({
+      ...emptyCustomerForm,
+      phone: '+91 '
+    });
+    setShowCreatePassword(false);
+    setCustomerErrors({});
+    setIsNewCustomerOpen(true);
+  };
+
+  const openEditCustomerModal = (cust: Customer) => {
+    setEditingCustomer(cust);
+    setCustomerForm({
+      name: cust.name || '',
+      companyName: cust.companyName || '',
+      customerType: (cust.customerType as any) || 'Commercial',
+      phone: cust.phone || '',
+      email: cust.email || '',
+      password: '',
+      siteAddress: cust.siteAddress || '',
+      city: cust.city || '',
+      state: cust.state || 'Gujarat',
+      pincode: cust.pincode || '',
+      gstType: (cust.gstType as any) || 'REGULAR',
+      gstNumber: cust.gstNumber || '',
+      gstApplicable: cust.gstApplicable !== false,
+      defaultGstRate:
+        cust.defaultGstRate !== undefined && cust.defaultGstRate !== null
+          ? String(cust.defaultGstRate)
+          : '',
+      electricityConsumerNo: cust.electricityConsumerNo || '',
+      sanctionedLoadKw:
+        cust.sanctionedLoadKw !== undefined && cust.sanctionedLoadKw !== null && cust.sanctionedLoadKw !== 0
+          ? String(cust.sanctionedLoadKw)
+          : '',
+      status: (cust.status as Customer['status']) || 'ACTIVE',
+      capacityKw: Number(cust.sanctionedLoadKw) || 25,
+      estimatedValue: (Number(cust.sanctionedLoadKw) || 25) * 50000
+    });
+    setShowCreatePassword(false);
+    setCustomerErrors({});
+    setIsNewCustomerOpen(true);
+  };
+
+  const openDeleteCustomerModal = async (cust: Customer) => {
+    setDeleteModalCustomer(cust);
+    setCustomerDeps(null);
+    setDeleteDepsError('');
+    setIsCheckingCustomerDeps(true);
+    try {
+      const deps = await storageService.getCustomerDependenciesAsync(cust.id);
+      setCustomerDeps({
+        totalLinked: Number(deps?.totalLinked || 0),
+        hasLinks: Boolean(deps?.hasLinks),
+        summaryText: deps?.summaryText || '',
+        links: deps?.links || {}
+      });
+    } catch (err: any) {
+      setDeleteDepsError(err?.message || 'Could not verify linked records before deletion.');
+    } finally {
+      setIsCheckingCustomerDeps(false);
+    }
+  };
+
+  const handleConfirmPermanentDelete = async () => {
+    if (!deleteModalCustomer || isProcessingDelete) return;
+    setIsProcessingDelete(true);
+    setDeleteDepsError('');
+    try {
+      await storageService.deleteCustomerAsync(deleteModalCustomer.id);
+      showToast(`Customer "${deleteModalCustomer.name}" permanently deleted from MySQL`, 'info');
+      setDeleteModalCustomer(null);
+      triggerRefresh();
+    } catch (err: any) {
+      if (err?.code === 'CUSTOMER_HAS_LINKED_RECORDS' || err?.status === 409) {
+        const links = err?.links || {};
+        setCustomerDeps({
+          totalLinked: Number(err?.totalLinked || Object.values(links).reduce((a: number, b: any) => a + (Number(b) || 0), 0) || 1),
+          hasLinks: true,
+          summaryText: err?.message || 'Linked records exist',
+          links
+        });
+        setDeleteDepsError(err?.message || 'Customer has linked records and cannot be permanently deleted.');
+      } else {
+        setDeleteDepsError(err?.message || 'Failed to delete customer from MySQL.');
+        showToast(err?.message || 'Failed to delete customer', 'error');
+      }
+    } finally {
+      setIsProcessingDelete(false);
+    }
+  };
+
+  const handleDeactivateCustomerFromModal = async () => {
+    if (!deleteModalCustomer || isProcessingDelete) return;
+    setIsProcessingDelete(true);
+    setDeleteDepsError('');
+    try {
+      await storageService.setCustomerStatusAsync(deleteModalCustomer.id, 'INACTIVE');
+      showToast(`Customer "${deleteModalCustomer.name}" safely deactivated. Historical records preserved.`, 'success');
+      setDeleteModalCustomer(null);
+      triggerRefresh();
+    } catch (err: any) {
+      setDeleteDepsError(err?.message || 'Failed to deactivate customer in MySQL.');
+      showToast(err?.message || 'Failed to deactivate customer', 'error');
+    } finally {
+      setIsProcessingDelete(false);
+    }
+  };
+
+  const handleReactivateCustomer = async (cust: Customer) => {
+    try {
+      await storageService.setCustomerStatusAsync(cust.id, 'ACTIVE');
+      showToast(`Customer "${cust.name}" reactivated successfully.`, 'success');
+      triggerRefresh();
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to reactivate customer', 'error');
+    }
+  };
+
+  const handleSaveCustomerForm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingCustomer) return;
     setCustomerErrors({});
 
     const errs: Record<string, string> = {};
-    if (!customerForm.name.trim()) errs.name = 'Customer name is required';
-    if (!customerForm.phone.trim()) errs.phone = 'Phone number is required';
-    if (!customerForm.password.trim()) errs.password = 'Portal login password is required';
+    const trimmedName = customerForm.name.trim();
+    const trimmedPhone = customerForm.phone.trim();
+    const trimmedEmail = customerForm.email.trim();
+    const cleanGst = customerForm.gstNumber.trim().toUpperCase();
+
+    if (!trimmedName) errs.name = 'Customer name is required';
+    if (!trimmedPhone || trimmedPhone.replace(/\D/g, '').length < 7) {
+      errs.phone = 'Valid phone number (at least 7 digits) is required';
+    }
+    if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      errs.email = 'Please enter a valid email address';
+    }
+    if (cleanGst && !/^[0-9A-Z]{15}$/.test(cleanGst.replace(/[\s-]/g, ''))) {
+      errs.gstNumber = 'GSTIN must be 15 alphanumeric characters';
+    }
+    if (customerForm.defaultGstRate.trim() !== '') {
+      const r = Number(customerForm.defaultGstRate);
+      if (!Number.isFinite(r) || r < 0 || r > 100) {
+        errs.defaultGstRate = 'Default GST % must be between 0 and 100';
+      }
+    }
+    if (!editingCustomer && !customerForm.password.trim()) {
+      errs.password = 'Portal login password is required';
+    }
 
     if (Object.keys(errs).length > 0) {
       setCustomerErrors(errs);
-      showToast('Please fill all required customer details including portal password', 'error');
+      showToast('Please fix the highlighted customer form fields.', 'error');
       return;
     }
 
     // Duplicate validation
-    const validation = validateCustomer(customerForm, customers);
+    const validation = validateCustomer(
+      {
+        name: trimmedName,
+        companyName: customerForm.companyName.trim(),
+        phone: trimmedPhone,
+        email: trimmedEmail,
+        gstNumber: cleanGst,
+        city: customerForm.city.trim(),
+        defaultGstRate:
+          customerForm.defaultGstRate.trim() !== ''
+            ? Number(customerForm.defaultGstRate)
+            : null
+      },
+      customers,
+      editingCustomer?.id
+    );
     if (!validation.valid) {
       setCustomerErrors({ [validation.field || 'general']: validation.message || 'Duplicate customer details detected' });
       showToast(validation.message || 'Duplicate customer details detected', 'error');
+      return;
+    }
+
+    if (editingCustomer) {
+      setIsSavingCustomer(true);
+      try {
+        const parsedGstRate =
+          customerForm.defaultGstRate.trim() !== ''
+            ? Number(customerForm.defaultGstRate)
+            : (!customerForm.gstApplicable || customerForm.gstType === 'EXEMPT' ? 0 : null);
+
+        await storageService.saveCustomerAsync({
+          ...editingCustomer,
+          name: trimmedName,
+          companyName: customerForm.companyName.trim(),
+          customerType: customerForm.customerType,
+          phone: trimmedPhone,
+          email: trimmedEmail,
+          siteAddress: customerForm.siteAddress.trim(),
+          city: customerForm.city.trim(),
+          state: customerForm.state.trim() || 'Gujarat',
+          pincode: customerForm.pincode.trim(),
+          gstType: customerForm.gstType,
+          gstNumber: cleanGst,
+          gstApplicable: customerForm.gstApplicable,
+          defaultGstRate: parsedGstRate,
+          electricityConsumerNo: customerForm.electricityConsumerNo.trim(),
+          sanctionedLoadKw: Number(customerForm.sanctionedLoadKw) || 0,
+          status: customerForm.status || 'ACTIVE'
+        });
+        showToast(`Customer "${trimmedName}" updated in MySQL`, 'success');
+        setIsNewCustomerOpen(false);
+        setEditingCustomer(null);
+        triggerRefresh();
+      } catch (err: any) {
+        const msg = err?.message || 'Failed to update customer in MySQL';
+        setCustomerErrors({ [err?.field || 'general']: msg });
+        showToast(msg, 'error');
+      } finally {
+        setIsSavingCustomer(false);
+      }
       return;
     }
 
@@ -454,24 +731,9 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
 
           {activeTab === 'CUSTOMERS' && canManageCustomers && (
             <button
-              onClick={() => {
-                setCustomerForm({
-                  name: '',
-                  companyName: '',
-                  customerType: 'Commercial',
-                  phone: '+91 ',
-                  email: '',
-                  password: '',
-                  siteAddress: '',
-                  city: 'Ahmedabad',
-                  capacityKw: 25,
-                  estimatedValue: 1250000
-                });
-                setShowCreatePassword(false);
-                setCustomerErrors({});
-                setIsNewCustomerOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-amber-500 hover:bg-amber-600 rounded-xl transition-all shadow-2xs"
+              type="button"
+              onClick={openCreateCustomerModal}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-amber-500 hover:bg-amber-600 rounded-xl transition-all shadow-2xs cursor-pointer"
             >
               <Plus className="w-4 h-4" />
               <span>Add Customer</span>
@@ -823,121 +1085,286 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
 
       {/* TAB 2: CUSTOMERS DIRECTORY */}
       {activeTab === 'CUSTOMERS' && (
-        filteredCustomers.length === 0 ? (
-          <div className="bg-white rounded-2xl p-12 text-center border border-slate-200/80 shadow-2xs">
-            <Building2 className="w-12 h-12 text-slate-300 mx-auto mb-3" />
-            <h3 className="text-sm font-bold text-slate-800">No Customers Found</h3>
-            <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-              No customers match your search criteria. Add a customer or convert an existing solar lead to get started.
-            </p>
+        <div className="space-y-4">
+          {/* Customer Directory Filter Bar */}
+          <div className="bg-white rounded-2xl p-3.5 border border-slate-200/80 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-bold text-slate-500 mr-1 inline-flex items-center gap-1">
+                <Filter className="w-3.5 h-3.5" />
+                Status:
+              </span>
+              {(
+                [
+                  { key: 'ALL', label: 'All' },
+                  { key: 'ACTIVE', label: 'Active' },
+                  { key: 'INACTIVE', label: 'Inactive' },
+                  { key: 'ON HOLD', label: 'On Hold' },
+                  { key: 'COMPLETED', label: 'Completed' }
+                ] as const
+              ).map(opt => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setCustomerStatusFilter(opt.key)}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer ${
+                    customerStatusFilter === opt.key
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex items-center gap-1.5">
+                <label className="text-[11px] font-bold text-slate-500">Type:</label>
+                <select
+                  value={customerTypeFilter}
+                  onChange={e => setCustomerTypeFilter(e.target.value as any)}
+                  className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-800 font-medium"
+                >
+                  <option value="ALL">All Types</option>
+                  <option value="Commercial">Commercial</option>
+                  <option value="Industrial">Industrial</option>
+                  <option value="Residential">Residential</option>
+                  <option value="Agricultural">Agricultural</option>
+                </select>
+              </div>
+              <span className="text-xs font-medium text-slate-500 px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg">
+                {filteredCustomers.length} customer{filteredCustomers.length === 1 ? '' : 's'}
+              </span>
+            </div>
           </div>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {filteredCustomers.map((cust) => (
-            <div
-              key={cust.id}
-              onClick={() => openCustomerControlCenter(cust.id, cust.activeProjectId)}
-              className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-2xs hover:border-amber-400 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between group"
-            >
-              <div>
-                <div className="flex items-start justify-between gap-2 mb-2">
-                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-sm bg-blue-50 text-blue-700 border border-blue-200 uppercase">
-                    {cust.customerType}
+
+          {filteredCustomers.length === 0 ? (
+            <div className="bg-white rounded-2xl p-12 text-center border border-slate-200/80 shadow-2xs">
+              <Building2 className="w-12 h-12 text-slate-300 mx-auto mb-3" />
+              <h3 className="text-sm font-bold text-slate-800">No Customers Found</h3>
+              <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
+                No customers match your search or filter criteria. Adjust filters or add a customer to get started.
+              </p>
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+                {paginatedCustomers.map((cust) => {
+                  const st = String(cust.status || 'ACTIVE').toUpperCase();
+                  const isInactive = ['INACTIVE', 'DISABLED', 'CANCELLED'].includes(st);
+                  const statusBadgeCls = isInactive
+                    ? 'bg-slate-100 text-slate-600 border-slate-300'
+                    : st === 'ON HOLD'
+                    ? 'bg-amber-50 text-amber-800 border-amber-200'
+                    : st === 'COMPLETED'
+                    ? 'bg-blue-50 text-blue-700 border-blue-200'
+                    : 'bg-emerald-50 text-emerald-700 border-emerald-200';
+
+                  return (
+                    <div
+                      key={cust.id}
+                      onClick={() => openCustomerControlCenter(cust.id, cust.activeProjectId)}
+                      className={`bg-white rounded-2xl p-5 border shadow-2xs hover:border-amber-400 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between group ${
+                        isInactive ? 'border-slate-200/90 opacity-85 bg-slate-50/40' : 'border-slate-200/80'
+                      }`}
+                    >
+                      <div>
+                        <div className="flex items-start justify-between gap-2 mb-2.5 flex-wrap">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-sm bg-blue-50 text-blue-700 border border-blue-200 uppercase">
+                              {cust.customerType}
+                            </span>
+                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-sm border uppercase ${statusBadgeCls}`}>
+                              {st}
+                            </span>
+                          </div>
+                          <span className="text-xs font-bold text-amber-700 group-hover:underline flex items-center gap-1 shrink-0">
+                            <span>Control Center</span>
+                            <ArrowRight className="w-3 h-3" />
+                          </span>
+                        </div>
+
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <h3 className="font-bold text-base text-slate-900 group-hover:text-amber-700 transition-colors truncate">
+                              {cust.name}
+                            </h3>
+                            {cust.companyName && (
+                              <p className="text-xs text-slate-500 mt-0.5 truncate">{cust.companyName}</p>
+                            )}
+                          </div>
+                          {cust.customerCode && (
+                            <span className="inline-flex items-center gap-0.5 text-[10px] font-mono font-semibold text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded shrink-0">
+                              <Hash className="w-2.5 h-2.5" />
+                              {cust.customerCode}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="space-y-1.5 mt-3.5 text-xs text-slate-600">
+                          <p className="flex items-center gap-2 truncate">
+                            <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            <span className="tabular-nums">{cust.phone}</span>
+                          </p>
+                          <p className="flex items-center gap-2 truncate">
+                            <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            <span className="truncate">{cust.email || 'No portal email'}</span>
+                          </p>
+                          <p className="flex items-center gap-2 truncate">
+                            <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            <span className="truncate">
+                              {[cust.siteAddress, cust.city, cust.state].filter(Boolean).join(', ')}
+                            </span>
+                          </p>
+                          {(cust.gstNumber || (cust.defaultGstRate !== null && cust.defaultGstRate !== undefined)) && (
+                            <p className="flex items-center gap-2 text-[11px] text-slate-500 truncate pt-0.5">
+                              {cust.gstNumber && <span className="font-mono">GSTIN: {cust.gstNumber}</span>}
+                              {cust.defaultGstRate !== null && cust.defaultGstRate !== undefined && (
+                                <span className="text-emerald-700 font-semibold">GST {cust.defaultGstRate}%</span>
+                              )}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="pt-3.5 mt-4 border-t border-slate-100 flex items-center justify-between text-xs gap-2 flex-wrap">
+                        <span className="text-slate-500 text-[11px]">
+                          Load: {cust.sanctionedLoadKw ? `${cust.sanctionedLoadKw} kW` : '—'}
+                        </span>
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openEmailModal({
+                                recipientEmail: cust.email || '',
+                                recipientName: cust.name,
+                                type: 'CUSTOMER_MESSAGE'
+                              });
+                            }}
+                            className="p-1.5 text-blue-600 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-xl transition-colors cursor-pointer"
+                            title="Send Email via Gmail"
+                          >
+                            <Mail className="w-3.5 h-3.5" />
+                          </button>
+
+                          {canManageCustomers && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openEditCustomerModal(cust);
+                                }}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 border border-slate-200 rounded-xl transition-colors cursor-pointer"
+                                title="Edit Customer Details"
+                              >
+                                <Pencil className="w-3 h-3" />
+                                <span>Edit</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPasswordModalCustomer(cust);
+                                  setNewCustomerPassword('');
+                                  setConfirmCustomerPassword('');
+                                  setPasswordError('');
+                                  setShowUpdatePassword(false);
+                                  setIsUpdatePasswordOpen(true);
+                                }}
+                                className="p-1.5 text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-xl transition-all cursor-pointer"
+                                title="Update Customer Portal Password"
+                              >
+                                <KeyRound className="w-3.5 h-3.5 text-amber-600" />
+                              </button>
+
+                              {isInactive ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void handleReactivateCustomer(cust);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl transition-colors cursor-pointer"
+                                  title="Reactivate Customer"
+                                >
+                                  <RotateCcw className="w-3 h-3" />
+                                  <span>Activate</span>
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void openDeleteCustomerModal(cust);
+                                  }}
+                                  className="p-1.5 text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl transition-colors cursor-pointer"
+                                  title="Delete or Deactivate Customer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+
+                              {isInactive && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void openDeleteCustomerModal(cust);
+                                  }}
+                                  className="p-1.5 text-rose-600 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-xl transition-colors cursor-pointer"
+                                  title="Delete Customer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Pagination Controls */}
+              {totalCustomerPages > 1 && (
+                <div className="bg-white rounded-2xl px-4 py-3 border border-slate-200/80 shadow-2xs flex flex-col sm:flex-row items-center justify-between gap-3">
+                  <span className="text-xs text-slate-600">
+                    Showing {(customerPage - 1) * CUSTOMERS_PER_PAGE + 1}–
+                    {Math.min(customerPage * CUSTOMERS_PER_PAGE, filteredCustomers.length)} of{' '}
+                    <strong>{filteredCustomers.length}</strong> customers
                   </span>
                   <div className="flex items-center gap-1.5">
-                    {canManageCustomers && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setPasswordModalCustomer(cust);
-                          setNewCustomerPassword('');
-                          setConfirmCustomerPassword('');
-                          setPasswordError('');
-                          setShowUpdatePassword(false);
-                          setIsUpdatePasswordOpen(true);
-                        }}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-slate-700 bg-slate-100 hover:bg-amber-100 hover:text-amber-900 rounded-lg transition-colors border border-slate-200/80 cursor-pointer"
-                        title="Update portal login password"
-                      >
-                        <KeyRound className="w-3 h-3 text-amber-600" />
-                        <span>Password</span>
-                      </button>
-                    )}
-                    <span className="text-xs font-bold text-amber-700 group-hover:underline flex items-center gap-1">
-                      <span>Control Center</span>
-                      <ArrowRight className="w-3 h-3" />
-                    </span>
-                  </div>
-                </div>
-
-                <h3 className="font-bold text-base text-slate-900 group-hover:text-amber-700 transition-colors">
-                  {cust.name}
-                </h3>
-                {cust.companyName && (
-                  <p className="text-xs text-slate-500 mt-0.5">{cust.companyName}</p>
-                )}
-
-                <div className="space-y-1.5 mt-4 text-xs text-slate-600">
-                  <p className="flex items-center gap-2 truncate">
-                    <Phone className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    <span>{cust.phone}</span>
-                  </p>
-                  <p className="flex items-center gap-2 truncate">
-                    <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    <span>{cust.email || 'No portal email'}</span>
-                  </p>
-                  <p className="flex items-center gap-2 truncate">
-                    <MapPin className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                    <span>{cust.siteAddress}, {cust.city}</span>
-                  </p>
-                </div>
-              </div>
-
-              <div className="pt-4 mt-4 border-t border-slate-100 flex items-center justify-between text-xs gap-2">
-                <span className="text-slate-500">
-                  Sanctioned: {cust.sanctionedLoadKw ? `${cust.sanctionedLoadKw} kW` : 'Not specified'}
-                </span>
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      openEmailModal({
-                        recipientEmail: cust.email || '',
-                        recipientName: cust.name,
-                        type: 'CUSTOMER_MESSAGE'
-                      });
-                    }}
-                    className="p-1.5 text-blue-600 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-xl transition-colors cursor-pointer"
-                    title="Send Email via Gmail"
-                  >
-                    <Mail className="w-3.5 h-3.5" />
-                  </button>
-                  {canManageCustomers && (
                     <button
                       type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setPasswordModalCustomer(cust);
-                        setNewCustomerPassword('');
-                        setConfirmCustomerPassword('');
-                        setPasswordError('');
-                        setShowUpdatePassword(false);
-                        setIsUpdatePasswordOpen(true);
-                      }}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-xl transition-all cursor-pointer"
+                      disabled={customerPage <= 1}
+                      onClick={() => setCustomerPage(p => Math.max(1, p - 1))}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold border border-slate-200 rounded-lg bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
                     >
-                      <KeyRound className="w-3.5 h-3.5 text-amber-600" />
-                      <span>Update Password</span>
+                      <ChevronLeft className="w-3.5 h-3.5" />
+                      Prev
                     </button>
-                  )}
+                    <span className="text-xs font-bold text-slate-700 px-2.5">
+                      Page {customerPage} / {totalCustomerPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={customerPage >= totalCustomerPages}
+                      onClick={() => setCustomerPage(p => Math.min(totalCustomerPages, p + 1))}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-semibold border border-slate-200 rounded-lg bg-white text-slate-700 hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                    >
+                      Next
+                      <ChevronRight className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
                 </div>
-              </div>
-            </div>
-          ))}
+              )}
+            </>
+          )}
         </div>
-        )
       )}
 
       {/* TAB 3: QUOTATIONS & PROPOSALS */}
@@ -1473,28 +1900,47 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
         quotation={previewQuotation}
       />
 
-      {/* NEW CUSTOMER MODAL */}
+      {/* CREATE / EDIT CUSTOMER MODAL */}
       {isNewCustomerOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in">
-          <div className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 backdrop-blur-xs animate-in fade-in overflow-y-auto">
+          <div className="w-full max-w-2xl bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden my-auto">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 bg-slate-50">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2.5">
                 <Building2 className="w-5 h-5 text-amber-500" />
-                <h3 className="font-bold text-base text-slate-900">Add New Commercial / Industrial Customer</h3>
+                <div>
+                  <h3 className="font-bold text-base text-slate-900">
+                    {editingCustomer
+                      ? `Edit Customer — ${editingCustomer.name}`
+                      : 'Add New Commercial / Industrial Customer'}
+                  </h3>
+                  {editingCustomer?.customerCode && (
+                    <p className="text-[11px] font-mono text-slate-500">
+                      Code: {editingCustomer.customerCode}
+                    </p>
+                  )}
+                </div>
               </div>
-              <button onClick={() => setIsNewCustomerOpen(false)} className="text-slate-400 hover:text-slate-600">
+              <button
+                type="button"
+                disabled={isSavingCustomer}
+                onClick={() => {
+                  setIsNewCustomerOpen(false);
+                  setEditingCustomer(null);
+                }}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleCreateCustomerAndProject} className="p-5 space-y-4">
+            <form onSubmit={handleSaveCustomerForm} className="p-5 space-y-4 max-h-[82vh] overflow-y-auto">
               {customerErrors.general && (
                 <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl flex items-center gap-2">
                   <span className="font-bold">Error:</span> {customerErrors.general}
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Customer / Contact Person *</label>
                   <input
@@ -1534,7 +1980,7 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Phone Number *</label>
                   <input
@@ -1574,60 +2020,62 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
                 </div>
               </div>
 
-              {/* Portal Login Password Input */}
-              <div className="p-3.5 bg-amber-50/60 rounded-2xl border border-amber-200/80 space-y-2">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-1.5">
-                    <KeyRound className="w-3.5 h-3.5 text-amber-600" />
-                    <label className="block text-xs font-bold text-slate-800">
-                      Customer Portal Login Password *
-                    </label>
+              {/* Portal Login Password Input (Create Mode Only) */}
+              {!editingCustomer && (
+                <div className="p-3.5 bg-amber-50/60 rounded-2xl border border-amber-200/80 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <div className="flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-amber-600" />
+                      <label className="block text-xs font-bold text-slate-800">
+                        Customer Portal Login Password *
+                      </label>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const gen = 'Rejoy@' + Math.floor(1000 + Math.random() * 9000);
+                        setCustomerForm({ ...customerForm, password: gen });
+                        setShowCreatePassword(true);
+                        if (customerErrors.password) setCustomerErrors({ ...customerErrors, password: '' });
+                      }}
+                      className="text-[11px] font-bold text-amber-700 hover:text-amber-800 hover:underline cursor-pointer"
+                    >
+                      Generate Random
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const gen = 'Rejoy@' + Math.floor(1000 + Math.random() * 9000);
-                      setCustomerForm({ ...customerForm, password: gen });
-                      setShowCreatePassword(true);
-                      if (customerErrors.password) setCustomerErrors({ ...customerErrors, password: '' });
-                    }}
-                    className="text-[11px] font-bold text-amber-700 hover:text-amber-800 hover:underline cursor-pointer"
-                  >
-                    Generate Random
-                  </button>
+                  <div className="relative">
+                    <input
+                      type={showCreatePassword ? 'text' : 'password'}
+                      required
+                      value={customerForm.password}
+                      onChange={e => {
+                        setCustomerForm({ ...customerForm, password: e.target.value });
+                        if (customerErrors.password) setCustomerErrors({ ...customerErrors, password: '' });
+                      }}
+                      className={`w-full text-xs border bg-white rounded-xl p-2.5 pr-8 focus:ring-2 focus:ring-amber-500 ${
+                        customerErrors.password ? 'border-red-400 bg-red-50/50' : 'border-slate-200'
+                      }`}
+                      placeholder="Set customer portal login password (min 6 chars)"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowCreatePassword(!showCreatePassword)}
+                      className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                      title={showCreatePassword ? 'Hide password' : 'Show password'}
+                    >
+                      {showCreatePassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                  {customerErrors.password && (
+                    <p className="text-[11px] text-red-600 font-medium">{customerErrors.password}</p>
+                  )}
+                  <p className="text-[11px] text-slate-500 leading-normal">
+                    The customer will use their email and this password to sign into the Customer Portal to view project timelines and documents.
+                  </p>
                 </div>
-                <div className="relative">
-                  <input
-                    type={showCreatePassword ? 'text' : 'password'}
-                    required
-                    value={customerForm.password}
-                    onChange={e => {
-                      setCustomerForm({ ...customerForm, password: e.target.value });
-                      if (customerErrors.password) setCustomerErrors({ ...customerErrors, password: '' });
-                    }}
-                    className={`w-full text-xs border bg-white rounded-xl p-2.5 pr-8 focus:ring-2 focus:ring-amber-500 ${
-                      customerErrors.password ? 'border-red-400 bg-red-50/50' : 'border-slate-200'
-                    }`}
-                    placeholder="Set customer portal login password (min 6 chars)"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowCreatePassword(!showCreatePassword)}
-                    className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
-                    title={showCreatePassword ? 'Hide password' : 'Show password'}
-                  >
-                    {showCreatePassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  </button>
-                </div>
-                {customerErrors.password && (
-                  <p className="text-[11px] text-red-600 font-medium">{customerErrors.password}</p>
-                )}
-                <p className="text-[11px] text-slate-500 leading-normal">
-                  The customer will use their email and this password to sign into the Customer Portal to view project timelines and documents.
-                </p>
-              </div>
+              )}
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Customer Type</label>
                   <select
@@ -1638,9 +2086,25 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
                     <option value="Commercial">Commercial</option>
                     <option value="Industrial">Industrial</option>
                     <option value="Residential">Residential</option>
+                    <option value="Agricultural">Agricultural</option>
                   </select>
                 </div>
-                <div>
+                {editingCustomer && (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Account Status</label>
+                    <select
+                      value={customerForm.status}
+                      onChange={e => setCustomerForm({ ...customerForm, status: e.target.value as Customer['status'] })}
+                      className="w-full text-xs border border-slate-200 rounded-xl p-2.5 bg-white font-semibold"
+                    >
+                      <option value="ACTIVE">ACTIVE</option>
+                      <option value="INACTIVE">INACTIVE</option>
+                      <option value="ON HOLD">ON HOLD</option>
+                      <option value="COMPLETED">COMPLETED</option>
+                    </select>
+                  </div>
+                )}
+                <div className={editingCustomer ? '' : 'sm:col-span-2'}>
                   <label className="block text-xs font-bold text-slate-700 mb-1">City / Region</label>
                   <input
                     type="text"
@@ -1652,57 +2116,335 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Site / Factory Address</label>
-                <input
-                  type="text"
-                  value={customerForm.siteAddress}
-                  onChange={e => setCustomerForm({ ...customerForm, siteAddress: e.target.value })}
-                  className="w-full text-xs border border-slate-200 rounded-xl p-2.5"
-                  placeholder="Plot No. 42, GIDC Phase II"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Site / Factory Address</label>
+                  <input
+                    type="text"
+                    value={customerForm.siteAddress}
+                    onChange={e => setCustomerForm({ ...customerForm, siteAddress: e.target.value })}
+                    className="w-full text-xs border border-slate-200 rounded-xl p-2.5"
+                    placeholder="Plot No. 42, GIDC Phase II"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">State</label>
+                    <input
+                      type="text"
+                      value={customerForm.state}
+                      onChange={e => setCustomerForm({ ...customerForm, state: e.target.value })}
+                      className="w-full text-xs border border-slate-200 rounded-xl p-2.5"
+                      placeholder="Gujarat"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Pincode</label>
+                    <input
+                      type="text"
+                      maxLength={10}
+                      value={customerForm.pincode}
+                      onChange={e => setCustomerForm({ ...customerForm, pincode: e.target.value })}
+                      className="w-full text-xs border border-slate-200 rounded-xl p-2.5 tabular-nums"
+                      placeholder="380001"
+                    />
+                  </div>
+                </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Solar Plant Capacity (kW)</label>
-                  <input
-                    type="number"
-                    value={customerForm.capacityKw}
-                    onChange={e => {
-                      const kw = Number(e.target.value);
-                      setCustomerForm({ ...customerForm, capacityKw: kw, estimatedValue: kw * 50000 });
-                    }}
-                    className="w-full text-xs border border-slate-200 rounded-xl p-2.5 font-bold"
-                  />
+              {editingCustomer && (
+                <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-xs font-bold text-slate-800">GST, Billing &amp; DISCOM Details</span>
+                    <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={customerForm.gstApplicable}
+                        onChange={e => {
+                          const checked = e.target.checked;
+                          setCustomerForm(prev => ({
+                            ...prev,
+                            gstApplicable: checked,
+                            defaultGstRate: checked ? prev.defaultGstRate : '0'
+                          }));
+                        }}
+                        className="rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                      />
+                      GST Applicable
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">GST Type</label>
+                      <select
+                        value={customerForm.gstType}
+                        onChange={e => {
+                          const nextType = e.target.value as any;
+                          setCustomerForm(prev => ({
+                            ...prev,
+                            gstType: nextType,
+                            gstApplicable: nextType === 'EXEMPT' ? false : (nextType === 'REGULAR' ? true : prev.gstApplicable),
+                            defaultGstRate: nextType === 'EXEMPT' ? '0' : prev.defaultGstRate
+                          }));
+                        }}
+                        className="w-full text-xs border border-slate-200 rounded-xl p-2 bg-white"
+                      >
+                        <option value="REGULAR">Regular (Taxable)</option>
+                        <option value="UNREGISTERED">Unregistered / B2C</option>
+                        <option value="COMPOSITION">Composition</option>
+                        <option value="EXEMPT">GST Exempt (0%)</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">GSTIN (15-Char)</label>
+                      <input
+                        type="text"
+                        maxLength={15}
+                        value={customerForm.gstNumber}
+                        onChange={e => {
+                          const clean = e.target.value.toUpperCase().replace(/\s+/g, '');
+                          const code = extractStateCodeFromGstin(clean);
+                          setCustomerForm(prev => ({
+                            ...prev,
+                            gstNumber: clean,
+                            state: code && INDIAN_GST_STATE_CODES[code] ? INDIAN_GST_STATE_CODES[code] : prev.state
+                          }));
+                          if (customerErrors.gstNumber) setCustomerErrors({ ...customerErrors, gstNumber: '' });
+                        }}
+                        className={`w-full text-xs font-mono border rounded-xl p-2 uppercase bg-white ${
+                          customerErrors.gstNumber ? 'border-red-400' : 'border-slate-200'
+                        }`}
+                        placeholder="24AABCU9603R1ZM"
+                      />
+                      {customerErrors.gstNumber && (
+                        <p className="text-[11px] text-red-600 mt-0.5">{customerErrors.gstNumber}</p>
+                      )}
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">Default GST % (0–100)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        step="0.01"
+                        value={customerForm.defaultGstRate}
+                        onChange={e => {
+                          setCustomerForm({ ...customerForm, defaultGstRate: e.target.value });
+                          if (customerErrors.defaultGstRate) setCustomerErrors({ ...customerErrors, defaultGstRate: '' });
+                        }}
+                        className={`w-full text-xs border rounded-xl p-2 tabular-nums bg-white ${
+                          customerErrors.defaultGstRate ? 'border-red-400' : 'border-slate-200'
+                        }`}
+                        placeholder="Optional (e.g. 13.8, 18)"
+                      />
+                      {customerErrors.defaultGstRate && (
+                        <p className="text-[11px] text-red-600 mt-0.5">{customerErrors.defaultGstRate}</p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">Electricity Consumer No.</label>
+                      <input
+                        type="text"
+                        value={customerForm.electricityConsumerNo}
+                        onChange={e => setCustomerForm({ ...customerForm, electricityConsumerNo: e.target.value })}
+                        className="w-full text-xs border border-slate-200 rounded-xl p-2 bg-white"
+                        placeholder="e.g. 10045829103"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">Sanctioned Load (kW)</label>
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.1"
+                        value={customerForm.sanctionedLoadKw}
+                        onChange={e => setCustomerForm({ ...customerForm, sanctionedLoadKw: e.target.value })}
+                        className="w-full text-xs border border-slate-200 rounded-xl p-2 tabular-nums bg-white"
+                        placeholder="e.g. 25"
+                      />
+                    </div>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Contract Value (₹)</label>
-                  <input
-                    type="number"
-                    value={customerForm.estimatedValue}
-                    onChange={e => setCustomerForm({ ...customerForm, estimatedValue: Number(e.target.value) })}
-                    className="w-full text-xs border border-slate-200 rounded-xl p-2.5"
-                  />
+              )}
+
+              {!editingCustomer && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Solar Plant Capacity (kW)</label>
+                    <input
+                      type="number"
+                      value={customerForm.capacityKw}
+                      onChange={e => {
+                        const kw = Number(e.target.value);
+                        setCustomerForm({ ...customerForm, capacityKw: kw, estimatedValue: kw * 50000 });
+                      }}
+                      className="w-full text-xs border border-slate-200 rounded-xl p-2.5 font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1">Contract Value (₹)</label>
+                    <input
+                      type="number"
+                      value={customerForm.estimatedValue}
+                      onChange={e => setCustomerForm({ ...customerForm, estimatedValue: Number(e.target.value) })}
+                      className="w-full text-xs border border-slate-200 rounded-xl p-2.5"
+                    />
+                  </div>
                 </div>
-              </div>
+              )}
 
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
                 <button
                   type="button"
-                  onClick={() => setIsNewCustomerOpen(false)}
-                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-800"
+                  disabled={isSavingCustomer}
+                  onClick={() => {
+                    setIsNewCustomerOpen(false);
+                    setEditingCustomer(null);
+                  }}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-800 cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 text-xs font-bold text-white bg-amber-500 hover:bg-amber-600 rounded-xl shadow-2xs"
+                  disabled={isSavingCustomer}
+                  className="inline-flex items-center gap-1.5 px-5 py-2 text-xs font-bold text-white bg-amber-500 hover:bg-amber-600 disabled:opacity-60 rounded-xl shadow-2xs cursor-pointer"
                 >
-                  Create Customer & Project
+                  {isSavingCustomer && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                  {editingCustomer ? 'Save Customer Changes' : 'Create Customer & Project'}
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* DELETE / DEACTIVATE CUSTOMER CONFIRMATION MODAL */}
+      {deleteModalCustomer && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in">
+          <div className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 bg-rose-50/70">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-rose-100 border border-rose-200 flex items-center justify-center text-rose-700">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-base text-slate-900">Delete Customer</h3>
+                  <p className="text-[11px] text-slate-600">Data Integrity &amp; Linked Records Verification</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isProcessingDelete}
+                onClick={() => setDeleteModalCustomer(null)}
+                className="text-slate-400 hover:text-slate-600 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="p-3.5 bg-slate-50 rounded-xl border border-slate-200 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-sm text-slate-900">{deleteModalCustomer.name}</span>
+                  {deleteModalCustomer.customerCode && (
+                    <span className="font-mono text-[11px] bg-white px-2 py-0.5 border border-slate-200 rounded text-slate-600">
+                      {deleteModalCustomer.customerCode}
+                    </span>
+                  )}
+                </div>
+                {deleteModalCustomer.companyName && (
+                  <p className="text-slate-600">{deleteModalCustomer.companyName}</p>
+                )}
+                <p className="text-slate-500 tabular-nums">
+                  {deleteModalCustomer.phone}{deleteModalCustomer.email ? ` · ${deleteModalCustomer.email}` : ''}
+                </p>
+              </div>
+
+              <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-amber-900 leading-relaxed">
+                <strong>Warning:</strong> Deleting a customer can affect linked projects, quotations, invoices, receipts, and accounting ledgers.
+              </div>
+
+              {isCheckingCustomerDeps ? (
+                <div className="py-5 flex items-center justify-center gap-2 text-slate-600">
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-500" />
+                  <span>Checking linked projects, quotations, invoices, and ledger entries in MySQL...</span>
+                </div>
+              ) : customerDeps ? (
+                customerDeps.hasLinks ? (
+                  <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl space-y-2.5">
+                    <p className="font-bold text-rose-800">
+                      Permanent deletion blocked — {customerDeps.totalLinked} linked record(s) found:
+                    </p>
+                    <div className="grid grid-cols-2 gap-1.5 text-[11px] text-rose-900">
+                      {customerDeps.links.projects > 0 && <span>• Projects: <strong>{customerDeps.links.projects}</strong></span>}
+                      {customerDeps.links.quotations > 0 && <span>• Quotations: <strong>{customerDeps.links.quotations}</strong></span>}
+                      {customerDeps.links.invoices > 0 && <span>• Sales Invoices: <strong>{customerDeps.links.invoices}</strong></span>}
+                      {customerDeps.links.receipts > 0 && <span>• Payment Receipts: <strong>{customerDeps.links.receipts}</strong></span>}
+                      {customerDeps.links.boms > 0 && <span>• BOMs: <strong>{customerDeps.links.boms}</strong></span>}
+                      {customerDeps.links.salesReturns > 0 && <span>• Sales Returns: <strong>{customerDeps.links.salesReturns}</strong></span>}
+                      {customerDeps.links.serviceTickets > 0 && <span>• Service Tickets: <strong>{customerDeps.links.serviceTickets}</strong></span>}
+                      {customerDeps.links.amcContracts > 0 && <span>• AMC Contracts: <strong>{customerDeps.links.amcContracts}</strong></span>}
+                      {customerDeps.links.siteSurveys > 0 && <span>• Site Surveys: <strong>{customerDeps.links.siteSurveys}</strong></span>}
+                      {customerDeps.links.journalEntries > 0 && <span>• Ledger Journals: <strong>{customerDeps.links.journalEntries}</strong></span>}
+                    </div>
+                    <p className="text-[11px] text-slate-700 pt-1">
+                      To preserve historical invoices, payments, projects, and accounting integrity, deactivate this customer instead of deleting permanently.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="p-3 bg-emerald-50 border border-emerald-200 rounded-xl text-emerald-800">
+                    No linked projects, quotations, invoices, payments, or ledger entries were found. This customer record can be safely deleted permanently.
+                  </div>
+                )
+              ) : null}
+
+              {deleteDepsError && (
+                <div className="p-3 bg-red-50 border border-red-200 text-red-700 rounded-xl">
+                  {deleteDepsError}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={isProcessingDelete}
+                  onClick={() => setDeleteModalCustomer(null)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-600 hover:text-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+
+                {!isCheckingCustomerDeps &&
+                  !['INACTIVE', 'DISABLED', 'CANCELLED'].includes(String(deleteModalCustomer.status || '').toUpperCase()) && (
+                    <button
+                      type="button"
+                      disabled={isProcessingDelete}
+                      onClick={handleDeactivateCustomerFromModal}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-xl disabled:opacity-50 cursor-pointer"
+                    >
+                      {isProcessingDelete ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Ban className="w-3.5 h-3.5" />}
+                      Deactivate Customer
+                    </button>
+                  )}
+
+                {!isCheckingCustomerDeps && customerDeps && !customerDeps.hasLinks && (
+                  <button
+                    type="button"
+                    disabled={isProcessingDelete}
+                    onClick={handleConfirmPermanentDelete}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl shadow-2xs disabled:opacity-50 cursor-pointer"
+                  >
+                    {isProcessingDelete ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Trash2 className="w-3.5 h-3.5" />}
+                    Confirm Permanent Delete
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}

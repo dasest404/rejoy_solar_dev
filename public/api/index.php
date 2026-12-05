@@ -1763,24 +1763,192 @@ function mapCustomerRowPhp($r) {
     ];
 }
 
-function saveCustomerToDb($pdo, $item) {
+function hasCustomerPermissionPhp($pdo, $role, $permissionId) {
+    $cleanRole = trim((string)$role);
+    $roleUpper = strtoupper($cleanRole);
+    if ($roleUpper === '') return false;
+    if (in_array($roleUpper, ['ADMIN', 'SUPER ADMIN'], true)) return true;
+    if (in_array($roleUpper, ['CUSTOMER', 'CLIENT'], true)) return false;
+
+    try {
+        $stmt = $pdo->prepare("SELECT `config_json` FROM `solar_acl_config` WHERE `id` = 'master_acl_config' LIMIT 1");
+        $stmt->execute();
+        $rawJson = $stmt->fetchColumn();
+        if ($rawJson) {
+            $parsed = is_string($rawJson) ? json_decode($rawJson, true) : $rawJson;
+            if (is_array($parsed)) {
+                foreach ($parsed as $k => $perms) {
+                    if (strtoupper((string)$k) === $roleUpper && is_array($perms)) {
+                        if ($permissionId === 'crm.customers.view') {
+                            return !empty($perms['crm.customers.view']) || !empty($perms['crm.customers.manage']);
+                        }
+                        return !empty($perms[$permissionId]);
+                    }
+                }
+            }
+        }
+    } catch (Exception $e) {}
+
+    if ($permissionId === 'crm.customers.view') {
+        return in_array($roleUpper, ['PROJECT MANAGER', 'SALES MANAGER', 'SALES EXECUTIVE', 'ACCOUNTANT'], true);
+    }
+    return in_array($roleUpper, ['SALES MANAGER', 'SALES EXECUTIVE'], true);
+}
+
+function requireCustomerReadPhp($pdo) {
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Access denied: Insufficient privileges.']);
+        exit;
+    }
+    return $actor;
+}
+
+function requireCustomerManagePhp($pdo) {
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Access denied: Insufficient privileges.']);
+        exit;
+    }
+    if (!hasCustomerPermissionPhp($pdo, $actor['role'] ?? '', 'crm.customers.manage')) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Access denied: You do not have permission to manage customer records.']);
+        exit;
+    }
+    return $actor;
+}
+
+function logCustomerAuditPhp($pdo, $action, $custId, $custRef, $summary, $actor = null, $details = null) {
+    try {
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `solar_acc_audit_logs` (
+                `id` VARCHAR(64) PRIMARY KEY,
+                `actor_id` VARCHAR(64) NOT NULL,
+                `actor_name` VARCHAR(255) NOT NULL,
+                `actor_role` VARCHAR(64) NOT NULL,
+                `module` VARCHAR(64) NOT NULL,
+                `action` VARCHAR(64) NOT NULL,
+                `entity_id` VARCHAR(64) DEFAULT '',
+                `entity_ref` VARCHAR(128) DEFAULT '',
+                `summary` TEXT NOT NULL,
+                `details_json` LONGTEXT,
+                `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                INDEX `idx_acc_audit_module` (`module`),
+                INDEX `idx_acc_audit_created` (`created_at`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        ");
+        $id = 'audit-cust-' . round(microtime(true) * 1000) . '-' . rand(100, 999);
+        $stmt = $pdo->prepare("
+            INSERT INTO `solar_acc_audit_logs`
+            (`id`, `actor_id`, `actor_name`, `actor_role`, `module`, `action`, `entity_id`, `entity_ref`, `summary`, `details_json`)
+            VALUES (?, ?, ?, ?, 'CRM_CUSTOMERS', ?, ?, ?, ?, ?)
+        ");
+        $stmt->execute([
+            $id,
+            (string)($actor['id'] ?? 'system'),
+            (string)($actor['name'] ?? ($actor['email'] ?? 'System')),
+            (string)($actor['role'] ?? 'Admin'),
+            $action,
+            (string)$custId,
+            substr((string)$custRef, 0, 128),
+            $summary,
+            $details !== null ? json_encode($details) : null
+        ]);
+    } catch (Exception $e) {}
+}
+
+function getCustomerDependenciesPhp($pdo, $id) {
+    $ex = fetchExistingRowPhp($pdo, 'solar_customers', $id);
+    $safeCount = function ($sql, $params) use ($pdo) {
+        try {
+            $st = $pdo->prepare($sql);
+            $st->execute($params);
+            return intval($st->fetchColumn() ?: 0);
+        } catch (Exception $e) {
+            return 0;
+        }
+    };
+
+    $projects = $safeCount('SELECT COUNT(*) FROM `solar_projects` WHERE `customer_id` = ?', [$id]);
+    $quotations = $safeCount('SELECT COUNT(*) FROM `solar_quotations` WHERE `customer_id` = ?', [$id]);
+    $invoices = $safeCount('SELECT COUNT(*) FROM `solar_sales_invoices` WHERE `customer_id` = ?', [$id]);
+    $receipts = $safeCount('SELECT COUNT(*) FROM `solar_payments` WHERE `customer_id` = ?', [$id]);
+    $boms = $safeCount('SELECT COUNT(*) FROM `solar_boms` WHERE `customer_id` = ?', [$id]);
+    $salesReturns = $safeCount("SELECT COUNT(*) FROM `solar_sales_returns` WHERE `party_id` = ? AND `target_type` = 'CUSTOMER_INVOICE'", [$id]);
+    $serviceTickets = $safeCount('SELECT COUNT(*) FROM `solar_service_tickets` WHERE `customer_id` = ?', [$id]);
+    $amcContracts = $safeCount('SELECT COUNT(*) FROM `solar_amc_contracts` WHERE `customer_id` = ?', [$id]);
+    $siteSurveys = $safeCount('SELECT COUNT(*) FROM `solar_site_surveys` WHERE `customer_id` = ?', [$id]);
+    $journalEntries = $safeCount("SELECT COUNT(DISTINCT `journal_id`) FROM `solar_acc_journal_lines` WHERE `party_type` = 'CUSTOMER' AND `party_id` = ?", [$id]);
+
+    $links = [
+        'projects' => $projects,
+        'quotations' => $quotations,
+        'invoices' => $invoices,
+        'receipts' => $receipts,
+        'boms' => $boms,
+        'salesReturns' => $salesReturns,
+        'serviceTickets' => $serviceTickets,
+        'amcContracts' => $amcContracts,
+        'siteSurveys' => $siteSurveys,
+        'journalEntries' => $journalEntries
+    ];
+    $totalLinked = array_sum($links);
+    $parts = [];
+    if ($projects > 0) $parts[] = "$projects project(s)";
+    if ($quotations > 0) $parts[] = "$quotations quotation(s)";
+    if ($invoices > 0) $parts[] = "$invoices sales invoice(s)";
+    if ($receipts > 0) $parts[] = "$receipts payment receipt(s)";
+    if ($boms > 0) $parts[] = "$boms BOM(s)";
+    if ($salesReturns > 0) $parts[] = "$salesReturns sales return(s)";
+    if ($serviceTickets > 0) $parts[] = "$serviceTickets service ticket(s)";
+    if ($amcContracts > 0) $parts[] = "$amcContracts AMC contract(s)";
+    if ($siteSurveys > 0) $parts[] = "$siteSurveys site survey(s)";
+    if ($journalEntries > 0) $parts[] = "$journalEntries ledger journal entry/entries";
+
+    return [
+        'customerId' => $id,
+        'exists' => (bool)$ex,
+        'totalLinked' => $totalLinked,
+        'hasLinks' => $totalLinked > 0,
+        'links' => $links,
+        'summaryText' => implode(', ', $parts)
+    ];
+}
+
+function saveCustomerToDb($pdo, $item, $actor = null, $requireExisting = false) {
     if (empty($item['id'])) $item['id'] = 'cust-' . round(microtime(true) * 1000);
     $id = trim((string)$item['id']);
     $ex = fetchExistingRowPhp($pdo, 'solar_customers', $id);
+    if ($requireExisting && !$ex) {
+        throw new Exception('Customer record not found.', 404);
+    }
+
     $customerCode = $item['customerCode'] ?? $item['customer_code'] ?? ($ex['customer_code'] ?? ('CUST-' . rand(100, 999)));
     $name = trim((string)($item['name'] ?? ($ex['name'] ?? '')));
     $companyName = trim((string)($item['companyName'] ?? $item['company_name'] ?? ($ex['company_name'] ?? '')));
-    $customerType = $item['customerType'] ?? $item['customer_type'] ?? ($ex['customer_type'] ?? 'Residential');
+    $customerType = trim((string)($item['customerType'] ?? $item['customer_type'] ?? ($ex['customer_type'] ?? 'Residential'))) ?: 'Residential';
     $phone = trim((string)($item['phone'] ?? ($ex['phone'] ?? '')));
     $email = trim((string)($item['email'] ?? ($ex['email'] ?? '')));
     if ($name === '' || $phone === '') {
         throw new Exception('Customer name and phone number are required.', 400);
     }
 
-    $gstNumber = strtoupper(trim((string)($item['gstNumber'] ?? $item['gst_number'] ?? ($ex['gst_number'] ?? ''))));
     $normDigits = preg_replace('/\D/', '', $phone);
+    if (strlen($normDigits) < 7 || strlen($normDigits) > 15) {
+        throw new Exception('Please enter a valid phone number (7 to 15 digits).', 400);
+    }
+    if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        throw new Exception('Please enter a valid email address.', 400);
+    }
+
+    $gstNumber = strtoupper(trim((string)($item['gstNumber'] ?? $item['gst_number'] ?? ($ex['gst_number'] ?? ''))));
     $normEmail = strtolower($email);
     $normGst = preg_replace('/[\s-]/', '', $gstNumber);
+    if ($normGst !== '' && (strlen($normGst) !== 15 || !preg_match('/^[0-9A-Z]{15}$/', $normGst))) {
+        throw new Exception('GSTIN must be a valid 15-character alphanumeric code.', 400);
+    }
 
     $dupStmt = $pdo->prepare('SELECT `id`, `name`, `phone`, `email`, `gst_number` FROM `solar_customers` WHERE `id` <> ?');
     $dupStmt->execute([$id]);
@@ -1810,26 +1978,32 @@ function saveCustomerToDb($pdo, $item) {
     } else {
         $password = password_hash('Cust@' . substr(bin2hex(random_bytes(3)), 0, 6), PASSWORD_BCRYPT, ['cost' => 10]);
     }
-    $siteAddress = $item['siteAddress'] ?? $item['site_address'] ?? ($ex['site_address'] ?? 'Not specified');
-    $city = $item['city'] ?? ($ex['city'] ?? 'Ahmedabad');
-    $state = $item['state'] ?? ($ex['state'] ?? 'Gujarat');
-    $pincode = $item['pincode'] ?? ($ex['pincode'] ?? '');
+    $siteAddress = trim((string)($item['siteAddress'] ?? $item['site_address'] ?? ($ex['site_address'] ?? 'Not specified')));
+    $city = trim((string)($item['city'] ?? ($ex['city'] ?? 'Ahmedabad')));
+    $state = trim((string)($item['state'] ?? ($ex['state'] ?? 'Gujarat')));
+    $pincode = trim((string)($item['pincode'] ?? ($ex['pincode'] ?? '')));
     $hasDefaultGst = array_key_exists('defaultGstRate', $item) || array_key_exists('default_gst_rate', $item);
     $rawDefaultGst = $hasDefaultGst ? ($item['defaultGstRate'] ?? $item['default_gst_rate'] ?? null) : ($ex['default_gst_rate'] ?? null);
-    $defaultGstRate = ($rawDefaultGst !== null && $rawDefaultGst !== '')
-        ? max(0.0, min(100.0, floatval($rawDefaultGst)))
-        : null;
+    $defaultGstRate = null;
+    if ($rawDefaultGst !== null && $rawDefaultGst !== '') {
+        if (!is_numeric($rawDefaultGst) || floatval($rawDefaultGst) < 0 || floatval($rawDefaultGst) > 100) {
+            throw new Exception('Default GST % must be between 0 and 100.', 400);
+        }
+        $defaultGstRate = floatval($rawDefaultGst);
+    }
     $gstApplicable = array_key_exists('gstApplicable', $item)
         ? (!empty($item['gstApplicable']) ? 1 : 0)
         : (array_key_exists('gst_applicable', $item)
             ? (!empty($item['gst_applicable']) ? 1 : 0)
             : (isset($ex['gst_applicable']) ? (!empty($ex['gst_applicable']) ? 1 : 0) : 1));
     $gstType = strtoupper(trim((string)($item['gstType'] ?? $item['gst_type'] ?? ($ex['gst_type'] ?? 'REGULAR'))));
-    $electricityConsumerNo = $item['electricityConsumerNo'] ?? $item['electricity_consumer_no'] ?? ($ex['electricity_consumer_no'] ?? '');
-    $sanctionedLoadKw = array_key_exists('sanctionedLoadKw', $item) || array_key_exists('sanctioned_load_kw', $item)
+    $electricityConsumerNo = trim((string)($item['electricityConsumerNo'] ?? $item['electricity_consumer_no'] ?? ($ex['electricity_consumer_no'] ?? '')));
+    $sanctionedLoadKw = max(0.0, array_key_exists('sanctionedLoadKw', $item) || array_key_exists('sanctioned_load_kw', $item)
         ? floatval($item['sanctionedLoadKw'] ?? $item['sanctioned_load_kw'] ?? 0)
-        : floatval($ex['sanctioned_load_kw'] ?? 0);
-    $status = $item['status'] ?? ($ex['status'] ?? 'ACTIVE');
+        : floatval($ex['sanctioned_load_kw'] ?? 0));
+    $rawStatus = strtoupper(trim((string)($item['status'] ?? ($ex['status'] ?? 'ACTIVE'))));
+    $allowedStatuses = ['ACTIVE', 'INACTIVE', 'DISABLED', 'COMPLETED', 'ON HOLD', 'CANCELLED'];
+    $status = in_array($rawStatus, $allowedStatuses, true) ? $rawStatus : 'ACTIVE';
     $activeProjectId = array_key_exists('activeProjectId', $item) || array_key_exists('active_project_id', $item)
         ? ($item['activeProjectId'] ?? $item['active_project_id'])
         : ($ex['active_project_id'] ?? null);
@@ -1870,13 +2044,44 @@ function saveCustomerToDb($pdo, $item) {
         $electricityConsumerNo, $sanctionedLoadKw,
         $status, $activeProjectId
     ]);
+    $rawCustId = preg_replace('/^usr-/', '', (string)$id);
+    $credStatus = in_array($status, ['DISABLED', 'INACTIVE', 'CANCELLED'], true) ? 'DISABLED' : 'ACTIVE';
     if (!empty($email)) {
-        $rawCustId = preg_replace('/^usr-/', '', (string)$id);
-        $credStatus = in_array(strtoupper((string)$status), ['DISABLED', 'INACTIVE'], true) ? 'DISABLED' : 'ACTIVE';
         $passToSync = ($hasExplicitCustomerPass || !$ex) ? $password : null;
         syncAuthCredentialPhp($pdo, 'usr-' . $rawCustId, $email, $passToSync, 'Customer', 'CUSTOMER', $rawCustId, $credStatus);
     }
-    $res = array_merge($item, [
+    if ($credStatus === 'DISABLED') {
+        try {
+            $pdo->prepare('DELETE FROM `solar_auth_sessions` WHERE `user_id` = ? OR `linked_entity_id` = ?')
+                ->execute(['usr-' . $rawCustId, $rawCustId]);
+        } catch (Exception $e) {}
+    }
+
+    logCustomerAuditPhp(
+        $pdo,
+        $ex ? 'UPDATE_CUSTOMER' : 'CREATE_CUSTOMER',
+        $id,
+        "$customerCode · $name",
+        $ex ? "Updated customer profile for $name ($customerCode)" : "Created customer profile for $name ($customerCode)",
+        $actor,
+        $ex ? [
+            'before' => [
+                'name' => $ex['name'] ?? '',
+                'phone' => $ex['phone'] ?? '',
+                'email' => $ex['email'] ?? '',
+                'status' => $ex['status'] ?? 'ACTIVE'
+            ],
+            'after' => [
+                'name' => $name,
+                'phone' => $phone,
+                'email' => $email,
+                'status' => $status
+            ]
+        ] : ['name' => $name, 'phone' => $phone, 'email' => $email, 'status' => $status]
+    );
+
+    $fresh = fetchExistingRowPhp($pdo, 'solar_customers', $id);
+    return $fresh ? mapCustomerRowPhp($fresh) : array_merge($item, [
         'id' => $id,
         'customerCode' => $customerCode,
         'name' => $name,
@@ -1897,8 +2102,75 @@ function saveCustomerToDb($pdo, $item) {
         'status' => $status,
         'activeProjectId' => $activeProjectId
     ]);
-    unset($res['password']);
-    return $res;
+}
+
+function updateCustomerStatusPhp($pdo, $id, $nextStatus, $actor = null) {
+    $ex = fetchExistingRowPhp($pdo, 'solar_customers', $id);
+    if (!$ex) {
+        throw new Exception('Customer record not found.', 404);
+    }
+    $norm = strtoupper(trim((string)$nextStatus));
+    $allowed = ['ACTIVE', 'INACTIVE', 'DISABLED', 'COMPLETED', 'ON HOLD', 'CANCELLED'];
+    if (!in_array($norm, $allowed, true)) {
+        throw new Exception("Invalid customer status \"$nextStatus\".", 400);
+    }
+    $pdo->prepare('UPDATE `solar_customers` SET `status` = ? WHERE `id` = ?')->execute([$norm, $id]);
+    $rawCustId = preg_replace('/^usr-/', '', (string)$id);
+    $credStatus = in_array($norm, ['INACTIVE', 'DISABLED', 'CANCELLED'], true) ? 'DISABLED' : 'ACTIVE';
+    try {
+        $pdo->prepare('UPDATE `solar_auth_credentials` SET `status` = ? WHERE `user_id` = ? OR `linked_entity_id` = ?')
+            ->execute([$credStatus, 'usr-' . $rawCustId, $rawCustId]);
+    } catch (Exception $e) {}
+    if ($credStatus === 'DISABLED') {
+        try {
+            $pdo->prepare('DELETE FROM `solar_auth_sessions` WHERE `user_id` = ? OR `linked_entity_id` = ?')
+                ->execute(['usr-' . $rawCustId, $rawCustId]);
+        } catch (Exception $e) {}
+    }
+
+    $fresh = fetchExistingRowPhp($pdo, 'solar_customers', $id);
+    $mapped = $fresh ? mapCustomerRowPhp($fresh) : array_merge(mapCustomerRowPhp($ex), ['status' => $norm]);
+    $auditAction = $credStatus === 'DISABLED' ? 'DEACTIVATE_CUSTOMER' : ($norm === 'ACTIVE' ? 'REACTIVATE_CUSTOMER' : 'UPDATE_CUSTOMER_STATUS');
+    logCustomerAuditPhp(
+        $pdo,
+        $auditAction,
+        $id,
+        ($mapped['customerCode'] ?? $id) . ' · ' . ($mapped['name'] ?? ''),
+        ($credStatus === 'DISABLED' ? 'Deactivated' : 'Updated status to ' . $norm . ' for') . ' customer ' . ($mapped['name'] ?? $id),
+        $actor,
+        ['previousStatus' => $ex['status'] ?? 'ACTIVE', 'newStatus' => $norm]
+    );
+    return $mapped;
+}
+
+function deleteCustomerWithIntegrityPhp($pdo, $id, $actor = null) {
+    $ex = fetchExistingRowPhp($pdo, 'solar_customers', $id);
+    if (!$ex) {
+        throw new Exception('Customer record not found.', 404);
+    }
+    $deps = getCustomerDependenciesPhp($pdo, $id);
+    if ($deps['totalLinked'] > 0) {
+        $msg = "Cannot permanently delete \"{$ex['name']}\" because it has linked records ({$deps['summaryText']}). Deactivate this customer instead to preserve historical data.";
+        throw new Exception($msg, 409);
+    }
+    $custEmail = strtolower(trim((string)($ex['email'] ?? '')));
+    $pdo->prepare('DELETE FROM `solar_customers` WHERE `id` = ?')->execute([$id]);
+    $rawCustId = preg_replace('/^usr-/', '', (string)$id);
+    $cWhere = '`user_id` = ? OR `user_id` = ? OR `linked_entity_id` = ?' . (!empty($custEmail) ? ' OR LOWER(`email`) = ?' : '');
+    $cParams = [$id, 'usr-' . $rawCustId, $rawCustId];
+    if (!empty($custEmail)) $cParams[] = $custEmail;
+    try { $pdo->prepare("DELETE FROM `solar_auth_credentials` WHERE $cWhere")->execute($cParams); } catch (Exception $e) {}
+    try { $pdo->prepare("DELETE FROM `solar_auth_sessions` WHERE $cWhere")->execute($cParams); } catch (Exception $e) {}
+    logCustomerAuditPhp(
+        $pdo,
+        'DELETE_CUSTOMER',
+        $id,
+        ($ex['customer_code'] ?? $id) . ' · ' . ($ex['name'] ?? ''),
+        "Permanently deleted customer \"{$ex['name']}\" with zero linked records",
+        $actor,
+        ['name' => $ex['name'] ?? '', 'phone' => $ex['phone'] ?? '', 'email' => $ex['email'] ?? '']
+    );
+    return true;
 }
 
 // Helper: Leads
@@ -7685,7 +7957,7 @@ function saveAclAuditLogToDb($pdo, $item) {
 // Master Save Dispatcher
 function saveItemToDb($pdo, $collection, $item, $actor = null) {
     switch ($collection) {
-        case 'customers': return saveCustomerToDb($pdo, $item);
+        case 'customers': return saveCustomerToDb($pdo, $item, $actor);
         case 'leads': return saveLeadToDb($pdo, $item);
         case 'projects': return saveProjectToDb($pdo, $item);
         case 'employees': return saveEmployeeToDb($pdo, $item, $actor);
@@ -8066,21 +8338,8 @@ function deleteItemFromDb($pdo, $collection, $id, $actor = null) {
         }
 
         logSolarUsersAuditPhp('DELETE', "deleteItemFromDb($normCollection)", $id, $matchedEmails[0] ?? '', $actor);
-    } elseif ($collection === 'customers') {
-        $custEmail = '';
-        try {
-            $cStmt = $pdo->prepare('SELECT email FROM `solar_customers` WHERE `id` = ? LIMIT 1');
-            $cStmt->execute([$id]);
-            if ($row = $cStmt->fetch(PDO::FETCH_ASSOC)) {
-                $custEmail = strtolower(trim((string)($row['email'] ?? '')));
-            }
-        } catch (Exception $e) {}
-        $pdo->prepare('DELETE FROM `solar_customers` WHERE `id` = ?')->execute([$id]);
-        $cWhere = '`user_id` = ? OR `linked_entity_id` = ?' . (!empty($custEmail) ? ' OR LOWER(`email`) = ?' : '');
-        $cParams = [$id, $id];
-        if (!empty($custEmail)) $cParams[] = $custEmail;
-        try { $pdo->prepare("DELETE FROM `solar_auth_credentials` WHERE $cWhere")->execute($cParams); } catch (Exception $e) {}
-        try { $pdo->prepare("DELETE FROM `solar_auth_sessions` WHERE $cWhere")->execute($cParams); } catch (Exception $e) {}
+    } elseif ($collection === 'customers' || $collection === 'solar_customers') {
+        deleteCustomerWithIntegrityPhp($pdo, $id, $actor);
     } elseif ($collection === 'warehouses') {
         $exWh = fetchExistingRowPhp($pdo, 'solar_warehouses', $id);
         if ($exWh && !empty($exWh['is_default'])) {
@@ -8954,9 +9213,9 @@ if ($method === 'PUT' && preg_match('#^/customers/([^/]+)/password/?$#', $cleanP
     ensureRequiredTables($pdo);
     $actor = requireAuthUserPhp($pdo);
     $actorRoleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
-    $isActorAdmin = in_array($actorRoleUpper, ['ADMIN', 'SUPER ADMIN'], true);
+    $isActorAuthorized = hasCustomerPermissionPhp($pdo, $actor['role'] ?? '', 'crm.customers.manage');
     $actorCustId = preg_replace('/^usr-/', '', (string)($actor['customerId'] ?? $actor['id'] ?? ''));
-    if (!$isActorAdmin && $actorCustId !== $rawCustId) {
+    if (!$isActorAuthorized && $actorCustId !== $rawCustId) {
         http_response_code(403);
         echo json_encode(['success' => false, 'message' => 'Access denied: Cannot update another customer password.']);
         exit;
@@ -9633,6 +9892,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/admin/update-employee-account'
 if ($method === 'POST' && in_array($cleanPath, ['/customers/import', '/customers/import/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    requireCustomerManagePhp($pdo);
 
     $customers = $body['customers'] ?? ($body['rows'] ?? []);
     if (!is_array($customers) || empty($customers)) {
@@ -11185,6 +11445,12 @@ if ($method === 'POST' && in_array($cleanPath, ['/sync/push', '/sync/push/'])) {
         if (!in_array($actorRole, ['Admin', 'Super Admin', 'HR Manager'], true)) {
             http_response_code(403);
             echo json_encode(['success' => false, 'error' => 'Forbidden: Only Administrators or HR Managers can modify employee directory records.']);
+            exit;
+        }
+    } elseif (in_array($normCol, ['customers', 'solar_customers'], true)) {
+        if (!hasCustomerPermissionPhp($pdo, $actorRole, 'crm.customers.manage')) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'error' => 'Forbidden: You do not have permission to create, edit, or delete customer records.']);
             exit;
         }
     }
@@ -13103,15 +13369,25 @@ if (preg_match('#^/leads/([^/]+)/?$#', $cleanPath, $matches)) {
 if (in_array($cleanPath, ['/customers/search', '/customers/search/'], true)) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    requireCustomerReadPhp($pdo);
 
     if ($method === 'GET') {
         $q = trim((string)($_GET['q'] ?? ''));
         $page = max(1, intval($_GET['page'] ?? 1));
         $limit = min(50, max(1, intval($_GET['limit'] ?? 20)));
         $offset = ($page - 1) * $limit;
+        $activeOnly = isset($_GET['activeOnly']) && in_array(strtolower((string)$_GET['activeOnly']), ['1', 'true'], true);
+        $statusFilter = strtoupper(trim((string)($_GET['status'] ?? '')));
 
-        $whereSql = '';
+        $whereClauses = [];
         $params = [];
+        if ($activeOnly) {
+            $whereClauses[] = "UPPER(COALESCE(`status`, 'ACTIVE')) NOT IN ('INACTIVE', 'DISABLED', 'CANCELLED')";
+        } elseif ($statusFilter !== '' && $statusFilter !== 'ALL') {
+            $whereClauses[] = "UPPER(COALESCE(`status`, 'ACTIVE')) = ?";
+            $params[] = $statusFilter;
+        }
+
         if ($q !== '') {
             $lowerQ = '%' . strtolower($q) . '%';
             $digitsOnly = preg_replace('/\D/', '', $q);
@@ -13121,15 +13397,18 @@ if (in_array($cleanPath, ['/customers/search', '/customers/search/'], true)) {
                 "LOWER(COALESCE(`customer_code`, '')) LIKE ?",
                 "LOWER(COALESCE(`id`, '')) LIKE ?",
                 "LOWER(COALESCE(`gst_number`, '')) LIKE ?",
-                "LOWER(COALESCE(`phone`, '')) LIKE ?"
+                "LOWER(COALESCE(`phone`, '')) LIKE ?",
+                "LOWER(COALESCE(`email`, '')) LIKE ?",
+                "LOWER(COALESCE(`city`, '')) LIKE ?"
             ];
-            $params = [$lowerQ, $lowerQ, $lowerQ, $lowerQ, $lowerQ, $lowerQ];
+            array_push($params, $lowerQ, $lowerQ, $lowerQ, $lowerQ, $lowerQ, $lowerQ, $lowerQ, $lowerQ);
             if (strlen($digitsOnly) >= 3) {
                 $clauses[] = "REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '+', ''), '(', '') LIKE ?";
                 $params[] = '%' . $digitsOnly . '%';
             }
-            $whereSql = 'WHERE (' . implode(' OR ', $clauses) . ')';
+            $whereClauses[] = '(' . implode(' OR ', $clauses) . ')';
         }
+        $whereSql = !empty($whereClauses) ? ('WHERE ' . implode(' AND ', $whereClauses)) : '';
 
         $cntStmt = $pdo->prepare("SELECT COUNT(*) FROM `solar_customers` $whereSql");
         $cntStmt->execute($params);
@@ -13158,11 +13437,70 @@ if (in_array($cleanPath, ['/customers/search', '/customers/search/'], true)) {
     }
 }
 
+if ($method === 'GET' && preg_match('#^/customers/([^/]+)/dependencies/?$#', $cleanPath, $matches)) {
+    $custId = urldecode($matches[1]);
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    requireCustomerReadPhp($pdo);
+    $deps = getCustomerDependenciesPhp($pdo, $custId);
+    if (!$deps['exists']) {
+        http_response_code(404);
+        echo json_encode(['success' => false, 'code' => 'CUSTOMER_NOT_FOUND', 'message' => 'Customer record not found.']);
+        exit;
+    }
+    http_response_code(200);
+    echo json_encode(['success' => true, 'data' => $deps]);
+    exit;
+}
+
+if ($method === 'PATCH' && preg_match('#^/customers/([^/]+)/status/?$#', $cleanPath, $matches)) {
+    $custId = urldecode($matches[1]);
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireCustomerManagePhp($pdo);
+    $nextStatus = $body['status'] ?? '';
+    if ($nextStatus === '') {
+        http_response_code(400);
+        echo json_encode(['success' => false, 'message' => 'Status is required.']);
+        exit;
+    }
+    try {
+        $updated = updateCustomerStatusPhp($pdo, $custId, $nextStatus, $actor);
+        http_response_code(200);
+        echo json_encode(['success' => true, 'data' => $updated, 'message' => "Customer status updated to {$updated['status']} in MySQL."]);
+        exit;
+    } catch (Exception $e) {
+        $code = intval($e->getCode());
+        http_response_code(($code >= 400 && $code < 600) ? $code : 400);
+        echo json_encode(['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()]);
+        exit;
+    }
+}
+
+if ($method === 'POST' && preg_match('#^/customers/([^/]+)/deactivate/?$#', $cleanPath, $matches)) {
+    $custId = urldecode($matches[1]);
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireCustomerManagePhp($pdo);
+    try {
+        $updated = updateCustomerStatusPhp($pdo, $custId, 'INACTIVE', $actor);
+        http_response_code(200);
+        echo json_encode(['success' => true, 'data' => $updated, 'message' => 'Customer safely deactivated in MySQL. Historical records preserved.']);
+        exit;
+    } catch (Exception $e) {
+        $code = intval($e->getCode());
+        http_response_code(($code >= 400 && $code < 600) ? $code : 400);
+        echo json_encode(['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()]);
+        exit;
+    }
+}
+
 if (in_array($cleanPath, ['/customers', '/customers/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
 
     if ($method === 'GET') {
+        requireCustomerReadPhp($pdo);
         $stmt = $pdo->query('SELECT * FROM `solar_customers` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
         $customers = array_map('mapCustomerRowPhp', $rows ?: []);
@@ -13172,13 +13510,14 @@ if (in_array($cleanPath, ['/customers', '/customers/'])) {
     }
 
     if ($method === 'POST') {
+        $actor = requireCustomerManagePhp($pdo);
         if (empty($body['name']) || empty($body['phone'])) {
             http_response_code(400);
             echo json_encode(['success' => false, 'message' => 'Customer name and phone are required.']);
             exit;
         }
         try {
-            $saved = saveCustomerToDb($pdo, $body);
+            $saved = saveCustomerToDb($pdo, $body, $actor, false);
             http_response_code(201);
             echo json_encode(['success' => true, 'data' => $saved]);
             exit;
@@ -13198,11 +13537,12 @@ if (preg_match('#^/customers/([^/]+)/?$#', $cleanPath, $matches)) {
     ensureRequiredTables($pdo);
 
     if ($method === 'PUT') {
+        $actor = requireCustomerManagePhp($pdo);
         $body['id'] = $custId;
         try {
-            $saved = saveCustomerToDb($pdo, $body);
+            $saved = saveCustomerToDb($pdo, $body, $actor, true);
             http_response_code(200);
-            echo json_encode(['success' => true, 'data' => $saved]);
+            echo json_encode(['success' => true, 'data' => $saved, 'message' => 'Customer details updated in MySQL.']);
             exit;
         } catch (Exception $e) {
             $code = intval($e->getCode());
@@ -13214,10 +13554,26 @@ if (preg_match('#^/customers/([^/]+)/?$#', $cleanPath, $matches)) {
     }
 
     if ($method === 'DELETE') {
-        deleteItemFromDb($pdo, 'customers', $custId);
-        http_response_code(200);
-        echo json_encode(['success' => true, 'message' => 'Customer deleted from MySQL.']);
-        exit;
+        $actor = requireCustomerManagePhp($pdo);
+        try {
+            deleteCustomerWithIntegrityPhp($pdo, $custId, $actor);
+            http_response_code(200);
+            echo json_encode(['success' => true, 'message' => 'Customer permanently deleted from MySQL.']);
+            exit;
+        } catch (Exception $e) {
+            $code = intval($e->getCode());
+            $httpCode = ($code >= 400 && $code < 600) ? $code : 400;
+            $payload = ['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()];
+            if ($httpCode === 409) {
+                $deps = getCustomerDependenciesPhp($pdo, $custId);
+                $payload['code'] = 'CUSTOMER_HAS_LINKED_RECORDS';
+                $payload['links'] = $deps['links'];
+                $payload['totalLinked'] = $deps['totalLinked'];
+            }
+            http_response_code($httpCode);
+            echo json_encode($payload);
+            exit;
+        }
     }
 }
 
