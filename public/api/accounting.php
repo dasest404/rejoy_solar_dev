@@ -68,6 +68,180 @@ function accGetTableColumnsPhp($pdo, $table) {
     }
 }
 
+function accGetValidMasterGroupsPhp() {
+    return ['ACCOUNT_TYPE', 'REGISTER_TYPE', 'ENTRY_TYPE', 'ASSET_CATEGORY'];
+}
+
+function accGetDefaultMasterOptionsPhp() {
+    return [
+        ['id' => 'mo-acc-asset', 'option_group' => 'ACCOUNT_TYPE', 'code' => 'ASSET', 'label' => 'Asset', 'metadata' => ['baseGroup' => 'ASSET', 'normalBalance' => 'DEBIT']],
+        ['id' => 'mo-acc-liability', 'option_group' => 'ACCOUNT_TYPE', 'code' => 'LIABILITY', 'label' => 'Liability', 'metadata' => ['baseGroup' => 'LIABILITY', 'normalBalance' => 'CREDIT']],
+        ['id' => 'mo-acc-equity', 'option_group' => 'ACCOUNT_TYPE', 'code' => 'EQUITY', 'label' => 'Equity', 'metadata' => ['baseGroup' => 'EQUITY', 'normalBalance' => 'CREDIT']],
+        ['id' => 'mo-acc-revenue', 'option_group' => 'ACCOUNT_TYPE', 'code' => 'REVENUE', 'label' => 'Revenue', 'metadata' => ['baseGroup' => 'REVENUE', 'normalBalance' => 'CREDIT']],
+        ['id' => 'mo-acc-expense', 'option_group' => 'ACCOUNT_TYPE', 'code' => 'EXPENSE', 'label' => 'Expense', 'metadata' => ['baseGroup' => 'EXPENSE', 'normalBalance' => 'DEBIT']],
+        ['id' => 'mo-reg-bank', 'option_group' => 'REGISTER_TYPE', 'code' => 'BANK', 'label' => 'Bank Account', 'metadata' => ['baseBehavior' => 'BANK']],
+        ['id' => 'mo-reg-cash', 'option_group' => 'REGISTER_TYPE', 'code' => 'CASH', 'label' => 'Cash Register', 'metadata' => ['baseBehavior' => 'CASH']],
+        ['id' => 'mo-ent-direct', 'option_group' => 'ENTRY_TYPE', 'code' => 'DIRECT_EXPENSE', 'label' => 'Direct Expense', 'metadata' => ['requiresEmployee' => false, 'requireApproval' => false]],
+        ['id' => 'mo-ent-reimb', 'option_group' => 'ENTRY_TYPE', 'code' => 'REIMBURSEMENT', 'label' => 'Employee Reimbursement', 'metadata' => ['requiresEmployee' => true, 'requireApproval' => true]],
+        ['id' => 'mo-ast-tools', 'option_group' => 'ASSET_CATEGORY', 'code' => 'TOOLS_TESTING_EQUIPMENT', 'label' => 'Tools & Testing Equipment', 'metadata' => new stdClass()],
+        ['id' => 'mo-ast-vehicles', 'option_group' => 'ASSET_CATEGORY', 'code' => 'VEHICLES_LOGISTICS', 'label' => 'Vehicles & Logistics', 'metadata' => new stdClass()],
+        ['id' => 'mo-ast-it', 'option_group' => 'ASSET_CATEGORY', 'code' => 'IT_COMPUTERS', 'label' => 'IT & Computers', 'metadata' => new stdClass()],
+        ['id' => 'mo-ast-machinery', 'option_group' => 'ASSET_CATEGORY', 'code' => 'MACHINERY_PLANT', 'label' => 'Machinery & Plant', 'metadata' => new stdClass()],
+        ['id' => 'mo-ast-furniture', 'option_group' => 'ASSET_CATEGORY', 'code' => 'OFFICE_FURNITURE_FIXTURES', 'label' => 'Office Furniture & Fixtures', 'metadata' => new stdClass()],
+    ];
+}
+
+function accMapMasterOptionRowPhp($r) {
+    $metadata = [];
+    if (!empty($r['metadata_json'])) {
+        $decoded = json_decode((string)$r['metadata_json'], true);
+        if (is_array($decoded)) $metadata = $decoded;
+    }
+    return [
+        'id' => $r['id'],
+        'optionGroup' => $r['option_group'],
+        'code' => $r['code'],
+        'label' => $r['label'],
+        'metadata' => empty($metadata) ? new stdClass() : $metadata,
+        'isSystem' => !empty($r['is_system']),
+        'isActive' => intval($r['is_active'] ?? 1) !== 0,
+        'createdBy' => $r['created_by'] ?? '',
+        'createdAt' => $r['created_at'] ?? null,
+        'updatedAt' => $r['updated_at'] ?? null,
+    ];
+}
+
+function accGetMasterOptionsPhp($pdo, $optionGroup = '') {
+    ensureAccountingTablesPhp($pdo);
+    $cleanGroup = strtoupper(trim((string)($optionGroup ?? '')));
+    if ($cleanGroup !== '') {
+        if (!in_array($cleanGroup, accGetValidMasterGroupsPhp(), true)) {
+            throw new Exception('Invalid finance master option group.', 400);
+        }
+        $stmt = $pdo->prepare('SELECT * FROM `solar_acc_master_options` WHERE `option_group` = ? AND `is_active` = 1 ORDER BY `is_system` DESC, `label` ASC');
+        $stmt->execute([$cleanGroup]);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    } else {
+        $rows = $pdo->query('SELECT * FROM `solar_acc_master_options` WHERE `is_active` = 1 ORDER BY `option_group` ASC, `is_system` DESC, `label` ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+    return array_map('accMapMasterOptionRowPhp', $rows);
+}
+
+function accCreateMasterOptionPhp($pdo, $data, $actor) {
+    ensureAccountingTablesPhp($pdo);
+    $optionGroup = strtoupper(trim((string)($data['optionGroup'] ?? '')));
+    if (!in_array($optionGroup, accGetValidMasterGroupsPhp(), true)) {
+        throw new Exception('Invalid master option group requested.', 400);
+    }
+
+    $label = preg_replace('/\s+/', ' ', trim((string)($data['label'] ?? '')));
+    if ($label === '' || strlen($label) < 2) {
+        throw new Exception('Name / Label is required (at least 2 characters).', 400);
+    }
+    if (strlen($label) > 100) {
+        throw new Exception('Name / Label must be 100 characters or fewer.', 400);
+    }
+
+    if (strtoupper(trim((string)($data['code'] ?? ''))) === '__CREATE_NEW__') {
+        throw new Exception('Reserved code cannot be used.', 400);
+    }
+
+    $rawBase = trim((string)($data['code'] ?? ''));
+    if ($rawBase === '') $rawBase = $label;
+    $rawCodeInput = substr(trim(preg_replace('/[^A-Z0-9]+/', '_', strtoupper($rawBase)), '_'), 0, 60);
+
+    if ($rawCodeInput === '' || !preg_match('/^[A-Z0-9][A-Z0-9_]*$/', $rawCodeInput)) {
+        throw new Exception('Code must contain alphanumeric characters.', 400);
+    }
+    if ($rawCodeInput === '__CREATE_NEW__') {
+        throw new Exception('Reserved code cannot be used.', 400);
+    }
+
+    $exStmt = $pdo->prepare('SELECT `id`, `code`, `label` FROM `solar_acc_master_options` WHERE `option_group` = ?');
+    $exStmt->execute([$optionGroup]);
+    $existingRows = $exStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $lowerLabel = strtolower($label);
+    foreach ($existingRows as $ex) {
+        if (strtoupper((string)($ex['code'] ?? '')) === $rawCodeInput) {
+            throw new Exception("Code \"{$rawCodeInput}\" already exists in this list.", 409);
+        }
+        if (strtolower(trim((string)($ex['label'] ?? ''))) === $lowerLabel) {
+            throw new Exception("\"{$label}\" already exists in this list.", 409);
+        }
+    }
+
+    if ($optionGroup === 'ASSET_CATEGORY') {
+        $catStmt = $pdo->prepare('SELECT DISTINCT `category` FROM `solar_acc_fixed_assets` WHERE LOWER(TRIM(`category`)) = ? LIMIT 1');
+        $catStmt->execute([$lowerLabel]);
+        if ($catStmt->fetch(PDO::FETCH_ASSOC)) {
+            throw new Exception("Asset category \"{$label}\" already exists.", 409);
+        }
+    }
+
+    $rawMeta = (isset($data['metadata']) && is_array($data['metadata'])) ? $data['metadata'] : [];
+    $metadata = [];
+    if ($optionGroup === 'ACCOUNT_TYPE') {
+        $baseGroup = strtoupper(trim((string)($rawMeta['baseGroup'] ?? 'EXPENSE')));
+        if (!in_array($baseGroup, ['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'], true)) {
+            throw new Exception('Account classification group must be ASSET, LIABILITY, EQUITY, REVENUE, or EXPENSE.', 400);
+        }
+        $defaultNormal = ($baseGroup === 'ASSET' || $baseGroup === 'EXPENSE') ? 'DEBIT' : 'CREDIT';
+        $reqNorm = strtoupper(trim((string)($rawMeta['normalBalance'] ?? '')));
+        $normalBalance = ($reqNorm === 'DEBIT' || $reqNorm === 'CREDIT') ? $reqNorm : $defaultNormal;
+        $metadata = ['baseGroup' => $baseGroup, 'normalBalance' => $normalBalance];
+    } elseif ($optionGroup === 'REGISTER_TYPE') {
+        $baseBehavior = (strtoupper(trim((string)($rawMeta['baseBehavior'] ?? 'BANK'))) === 'CASH') ? 'CASH' : 'BANK';
+        $metadata = ['baseBehavior' => $baseBehavior];
+    } elseif ($optionGroup === 'ENTRY_TYPE') {
+        $metadata = [
+            'requiresEmployee' => !empty($rawMeta['requiresEmployee']),
+            'requireApproval' => !empty($rawMeta['requireApproval']),
+        ];
+    } elseif ($optionGroup === 'ASSET_CATEGORY') {
+        $metadata = [
+            'description' => substr(trim((string)($rawMeta['description'] ?? '')), 0, 200),
+        ];
+    }
+
+    $id = 'mo-' . strtolower(substr($optionGroup, 0, 4)) . '-' . round(microtime(true) * 1000) . '-' . strtolower(accRandHex(2));
+    $actorName = (string)($actor['name'] ?? $actor['email'] ?? 'Admin');
+    $ins = $pdo->prepare("INSERT INTO `solar_acc_master_options` (`id`, `option_group`, `code`, `label`, `metadata_json`, `is_system`, `is_active`, `created_by`) VALUES (?, ?, ?, ?, ?, 0, 1, ?)");
+    $ins->execute([$id, $optionGroup, $rawCodeInput, $label, json_encode($metadata), $actorName]);
+
+    accLogAuditPhp(
+        $pdo,
+        $actor,
+        'MASTER_OPTIONS',
+        'CREATE_' . $optionGroup,
+        $id,
+        $rawCodeInput,
+        'Created ' . strtolower(str_replace('_', ' ', $optionGroup)) . ": {$label} ({$rawCodeInput})"
+    );
+
+    $sel = $pdo->prepare('SELECT * FROM `solar_acc_master_options` WHERE `id` = ? LIMIT 1');
+    $sel->execute([$id]);
+    $created = $sel->fetch(PDO::FETCH_ASSOC);
+    return accMapMasterOptionRowPhp($created);
+}
+
+function accGetRegisterBaseBehaviorPhp($pdo, $accountType) {
+    $norm = strtoupper(trim((string)($accountType ?? 'BANK')));
+    if ($norm === 'CASH') return 'CASH';
+    if ($norm === 'BANK' || $norm === '') return 'BANK';
+    try {
+        $stmt = $pdo->prepare("SELECT `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE' AND `code` = ? LIMIT 1");
+        $stmt->execute([$norm]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row && !empty($row['metadata_json'])) {
+            $meta = json_decode((string)$row['metadata_json'], true);
+            if (is_array($meta) && strtoupper(trim((string)($meta['baseBehavior'] ?? 'BANK'))) === 'CASH') {
+                return 'CASH';
+            }
+        }
+    } catch (Exception $e) {}
+    return 'BANK';
+}
+
 function ensureAccountingTablesPhp($pdo) {
     static $accReady = false;
     if ($accReady) return;
@@ -620,6 +794,31 @@ function ensureAccountingTablesPhp($pdo) {
     }
 
     $pdo->exec("INSERT IGNORE INTO `solar_acc_settings` (`id`,`fiscal_year_start_month`,`active_fiscal_year`,`currency`,`approval_threshold`) VALUES ('default', 4, '2026-27', 'INR', 10000.00)");
+
+    $pdo->exec("CREATE TABLE IF NOT EXISTS `solar_acc_master_options` (
+        `id` VARCHAR(64) PRIMARY KEY,
+        `option_group` VARCHAR(48) NOT NULL,
+        `code` VARCHAR(64) NOT NULL,
+        `label` VARCHAR(128) NOT NULL,
+        `metadata_json` TEXT,
+        `is_system` TINYINT(1) NOT NULL DEFAULT 0,
+        `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+        `created_by` VARCHAR(255) DEFAULT '',
+        `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY `uq_master_group_code` (`option_group`, `code`),
+        INDEX `idx_master_group_active` (`option_group`, `is_active`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+    try { $pdo->exec("ALTER TABLE `solar_acc_accounts` MODIFY COLUMN `account_type` VARCHAR(64) NOT NULL"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE `solar_acc_bank_accounts` MODIFY COLUMN `account_type` VARCHAR(64) NOT NULL DEFAULT 'BANK'"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE `solar_expenses` MODIFY COLUMN `expense_type` VARCHAR(64) DEFAULT 'DIRECT_EXPENSE'"); } catch (Exception $e) {}
+
+    $moIns = $pdo->prepare("INSERT IGNORE INTO `solar_acc_master_options` (`id`, `option_group`, `code`, `label`, `metadata_json`, `is_system`, `is_active`, `created_by`) VALUES (?, ?, ?, ?, ?, 1, 1, 'System')");
+    foreach (accGetDefaultMasterOptionsPhp() as $defMo) {
+        $moIns->execute([$defMo['id'], $defMo['option_group'], $defMo['code'], $defMo['label'], json_encode($defMo['metadata'])]);
+    }
+
     $accReady = true;
 }
 
@@ -687,6 +886,35 @@ function accLogAuditPhp($pdo, $actor, $module, $action, $entityId, $entityRef, $
 
 function accRecalcBalancesPhp($pdo) {
     $accounts = $pdo->query('SELECT `id`, `account_type`, `opening_balance` FROM `solar_acc_accounts`')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $debitNormalMap = [
+        'ASSET' => true,
+        'EXPENSE' => true,
+        'LIABILITY' => false,
+        'EQUITY' => false,
+        'REVENUE' => false,
+    ];
+    try {
+        $optRows = $pdo->query("SELECT `code`, `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'ACCOUNT_TYPE'")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        foreach ($optRows as $opt) {
+            $c = strtoupper(trim((string)($opt['code'] ?? '')));
+            if ($c === '') continue;
+            $meta = [];
+            if (!empty($opt['metadata_json'])) {
+                $dec = json_decode((string)$opt['metadata_json'], true);
+                if (is_array($dec)) $meta = $dec;
+            }
+            $norm = strtoupper(trim((string)($meta['normalBalance'] ?? '')));
+            $bg = strtoupper(trim((string)($meta['baseGroup'] ?? '')));
+            if ($norm === 'DEBIT' || $norm === 'CREDIT') {
+                $debitNormalMap[$c] = ($norm === 'DEBIT');
+            } elseif ($bg === 'ASSET' || $bg === 'EXPENSE') {
+                $debitNormalMap[$c] = true;
+            } elseif ($bg !== '') {
+                $debitNormalMap[$c] = false;
+            }
+        }
+    } catch (Exception $e) {}
+
     $sums = $pdo->query("SELECT l.`account_id`, SUM(l.`debit`) AS sd, SUM(l.`credit`) AS sc FROM `solar_acc_journal_lines` l INNER JOIN `solar_acc_journal_entries` e ON e.`id` = l.`journal_id` WHERE e.`status` IN ('POSTED','REVERSED') GROUP BY l.`account_id`")->fetchAll(PDO::FETCH_ASSOC) ?: [];
     $map = [];
     foreach ($sums as $s) {
@@ -696,7 +924,8 @@ function accRecalcBalancesPhp($pdo) {
     foreach ($accounts as $a) {
         $op = floatval($a['opening_balance']);
         $t = $map[$a['id']] ?? ['d' => 0, 'c' => 0];
-        $isDr = ($a['account_type'] === 'ASSET' || $a['account_type'] === 'EXPENSE');
+        $accTypeKey = strtoupper(trim((string)($a['account_type'] ?? '')));
+        $isDr = $debitNormalMap[$accTypeKey] ?? false;
         $bal = $isDr ? accRound2($op + $t['d'] - $t['c']) : accRound2($op + $t['c'] - $t['d']);
         $upd->execute([$bal, $a['id']]);
     }
@@ -778,6 +1007,7 @@ function accGetWorkspacePhp($pdo) {
     $depLogs = $pdo->query('SELECT * FROM `solar_acc_asset_depreciation` ORDER BY `run_date` DESC, `created_at` DESC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
     $sRow = accGetSettingsRowPhp($pdo);
     $audits = $pdo->query('SELECT * FROM `solar_acc_audit_logs` ORDER BY `created_at` DESC LIMIT 200')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $masterOptionsRows = $pdo->query('SELECT * FROM `solar_acc_master_options` WHERE `is_active` = 1 ORDER BY `option_group` ASC, `is_system` DESC, `label` ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
     $linesByJ = [];
     foreach ($lines as $l) {
@@ -956,7 +1186,8 @@ function accGetWorkspacePhp($pdo) {
                 'module' => $l['module'], 'action' => $l['action'], 'entityId' => $l['entity_id'] ?? '',
                 'entityRef' => $l['entity_ref'] ?? '', 'summary' => $l['summary'], 'details' => $det, 'createdAt' => $l['created_at']
             ];
-        }, $audits)
+        }, $audits),
+        'masterOptions' => array_map('accMapMasterOptionRowPhp', $masterOptionsRows)
     ];
 }
 
@@ -1011,7 +1242,7 @@ function accResolveBankAccountTxPhp($pdo, $bankAccountId, $settings, $paymentMod
     if (isset($bank['is_active']) && intval($bank['is_active']) === 0) {
         throw new Exception("Cash/Bank account \"{$bank['account_name']}\" is inactive.");
     }
-    $isCash = ($bank['account_type'] === 'CASH') || (stripos((string)$paymentMode, 'cash') !== false);
+    $isCash = (accGetRegisterBaseBehaviorPhp($pdo, $bank['account_type'] ?? 'BANK') === 'CASH') || (stripos((string)$paymentMode, 'cash') !== false);
     $coaId = !empty($bank['coa_account_id'])
         ? $bank['coa_account_id']
         : ($isCash ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($settings['default_bank_account_id'] ?? 'acc-1020'));
@@ -1026,7 +1257,7 @@ function accResolveBankCoaTxPhp($pdo, $bankAccountId, $settings) {
     if (!$b) return $settings['default_bank_account_id'] ?? 'acc-1020';
     return !empty($b['coa_account_id'])
         ? $b['coa_account_id']
-        : ($b['account_type'] === 'CASH' ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($settings['default_bank_account_id'] ?? 'acc-1020'));
+        : (accGetRegisterBaseBehaviorPhp($pdo, $b['account_type'] ?? 'BANK') === 'CASH' ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($settings['default_bank_account_id'] ?? 'acc-1020'));
 }
 
 function accEnsureSalesInvoiceJournalTxPhp($pdo, $inv, $settings, $actor) {
@@ -2788,9 +3019,30 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
             exit;
         }
 
+        if ($cleanPath === '/accounting/master-options' && $method === 'GET') {
+            $optionGroup = isset($_GET['group']) ? (string)$_GET['group'] : '';
+            $items = accGetMasterOptionsPhp($pdo, $optionGroup);
+            echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
+            exit;
+        }
+
+        if ($cleanPath === '/accounting/master-options' && $method === 'POST') {
+            $optGroup = strtoupper(trim((string)($body['optionGroup'] ?? '')));
+            $role = trim((string)($actor['role'] ?? ''));
+            if ($optGroup !== 'ENTRY_TYPE' && !in_array($role, ['Admin', 'Super Admin', 'Accountant'], true)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'message' => 'Access denied: Admin or Accountant authorization required to create this master option.']);
+                exit;
+            }
+            $created = accCreateMasterOptionPhp($pdo, is_array($body) ? $body : [], $actor);
+            http_response_code(201);
+            echo json_encode(['success' => true, 'data' => $created]);
+            exit;
+        }
+
         if ($cleanPath === '/accounting/expenses' && $method === 'POST') {
             $amt = accRound2($body['amount'] ?? 0);
-            if ($amt <= 0) throw new Exception('Expense amount must be positive.');
+            if ($amt <= 0) throw new Exception('Expense amount must be positive.', 400);
             $pdo->beginTransaction();
             try {
                 $settings = accGetSettingsRowPhp($pdo);
@@ -2801,19 +3053,38 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 $exStmt->execute([$id]);
                 $existing = $exStmt->fetch(PDO::FETCH_ASSOC);
                 if ($existing && ($existing['status'] === 'PAID' || !empty($existing['journal_entry_id']))) {
-                    throw new Exception('Disbursed expenses posted to the General Ledger cannot be edited.');
+                    throw new Exception('Disbursed expenses posted to the General Ledger cannot be edited.', 400);
                 }
 
                 $expNo = !empty($body['expenseNumber']) ? $body['expenseNumber'] : ($existing['expense_number'] ?? ('EXP-' . substr($expDate, 0, 4) . '-' . accRandDigits(4)));
                 $gst = accRound2($body['gstAmount'] ?? 0);
                 $itc = (!empty($body['itcEligible']) && $gst > 0) ? 1 : 0;
-                $type = (($body['expenseType'] ?? '') === 'REIMBURSEMENT') ? 'REIMBURSEMENT' : 'DIRECT_EXPENSE';
+
+                $rawEntryType = strtoupper(trim((string)($body['expenseType'] ?? 'DIRECT_EXPENSE')));
+                $type = $rawEntryType !== '' ? $rawEntryType : 'DIRECT_EXPENSE';
+                $requiresEmployee = ($type === 'REIMBURSEMENT');
+                $customRequireApproval = ($type === 'REIMBURSEMENT');
+
+                if ($type !== 'DIRECT_EXPENSE' && $type !== 'REIMBURSEMENT') {
+                    $entStmt = $pdo->prepare("SELECT `code`, `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'ENTRY_TYPE' AND `code` = ? AND `is_active` = 1 LIMIT 1");
+                    $entStmt->execute([$type]);
+                    $entRow = $entStmt->fetch(PDO::FETCH_ASSOC);
+                    if (!$entRow) {
+                        throw new Exception("Entry type \"{$type}\" is not registered or active.", 400);
+                    }
+                    $meta = !empty($entRow['metadata_json']) ? json_decode((string)$entRow['metadata_json'], true) : [];
+                    if (is_array($meta)) {
+                        $requiresEmployee = !empty($meta['requiresEmployee']);
+                        $customRequireApproval = !empty($meta['requireApproval']) || $requiresEmployee;
+                    }
+                }
+
                 $needsApproval = !empty($settings['require_expense_approval']) && $amt >= floatval($settings['approval_threshold'] ?? 0);
                 $status = (!empty($body['status']) && $body['status'] !== 'PAID') ? $body['status'] : '';
                 if (!$status || ($existing && $existing['status'] === 'REJECTED')) {
-                    $status = ($type === 'REIMBURSEMENT' || $needsApproval) ? 'PENDING_APPROVAL' : 'APPROVED';
+                    $status = ($customRequireApproval || $needsApproval) ? 'PENDING_APPROVAL' : 'APPROVED';
                 }
-                $expAcc = $body['expenseAccountId'] ?? ($type === 'REIMBURSEMENT' ? 'acc-5040' : 'acc-5050');
+                $expAcc = !empty($body['expenseAccountId']) ? $body['expenseAccountId'] : ($requiresEmployee ? 'acc-5040' : 'acc-5050');
 
                 $stmt = $pdo->prepare("INSERT INTO `solar_expenses` (`id`,`expense_number`,`project_id`,`project_code`,`vendor_name`,`category`,`amount`,`expense_date`,`payment_mode`,`reference_no`,`notes`,`receipt_url`,`approved_by`,`expense_type`,`status`,`employee_id`,`employee_name`,`gst_amount`,`itc_eligible`,`bank_account_id`,`expense_account_id`,`rejection_reason`,`tally_sync_status`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','NOT SYNCED') ON DUPLICATE KEY UPDATE `project_id`=VALUES(`project_id`),`project_code`=VALUES(`project_code`),`vendor_name`=VALUES(`vendor_name`),`category`=VALUES(`category`),`amount`=VALUES(`amount`),`expense_date`=VALUES(`expense_date`),`payment_mode`=VALUES(`payment_mode`),`reference_no`=VALUES(`reference_no`),`notes`=VALUES(`notes`),`receipt_url`=VALUES(`receipt_url`),`approved_by`=VALUES(`approved_by`),`expense_type`=VALUES(`expense_type`),`status`=VALUES(`status`),`employee_id`=VALUES(`employee_id`),`employee_name`=VALUES(`employee_name`),`gst_amount`=VALUES(`gst_amount`),`itc_eligible`=VALUES(`itc_eligible`),`expense_account_id`=VALUES(`expense_account_id`),`rejection_reason`=''");
                 $stmt->execute([
@@ -2842,13 +3113,20 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
             $code = trim((string)($body['code'] ?? ''));
             $name = trim((string)($body['name'] ?? ''));
             $type = strtoupper(trim((string)($body['accountType'] ?? '')));
-            if (!$code || !$name || !in_array($type, ['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'], true)) {
-                throw new Exception('Account code, name, and valid account type are required.');
+            if (!$code || !$name || !$type) {
+                throw new Exception('Account code, name, and valid account type are required.', 400);
+            }
+            if (!in_array($type, ['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'], true)) {
+                $moAccStmt = $pdo->prepare("SELECT `id` FROM `solar_acc_master_options` WHERE `option_group` = 'ACCOUNT_TYPE' AND `code` = ? AND `is_active` = 1 LIMIT 1");
+                $moAccStmt->execute([$type]);
+                if (!$moAccStmt->fetch(PDO::FETCH_ASSOC)) {
+                    throw new Exception("Account type \"{$type}\" is not registered or active.", 400);
+                }
             }
             $id = !empty($body['id']) ? $body['id'] : ('acc-' . $code . '-' . round(microtime(true) * 1000));
             $dup = $pdo->prepare('SELECT `id` FROM `solar_acc_accounts` WHERE `code` = ? AND `id` <> ? LIMIT 1');
             $dup->execute([$code, $id]);
-            if ($dup->fetch()) throw new Exception("Account code {$code} is already in use.");
+            if ($dup->fetch()) throw new Exception("Account code \"{$code}\" is already in use.", 409);
             $op = accRound2($body['openingBalance'] ?? 0);
             $stmt = $pdo->prepare("INSERT INTO `solar_acc_accounts` (`id`,`code`,`name`,`account_type`,`sub_type`,`parent_id`,`description`,`opening_balance`,`current_balance`,`is_system`,`is_active`) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE `code`=VALUES(`code`),`name`=VALUES(`name`),`account_type`=VALUES(`account_type`),`sub_type`=VALUES(`sub_type`),`parent_id`=VALUES(`parent_id`),`description`=VALUES(`description`),`opening_balance`=VALUES(`opening_balance`),`is_active`=VALUES(`is_active`)");
             $stmt->execute([$id, $code, $name, $type, $body['subType'] ?? '', $body['parentId'] ?? null, $body['description'] ?? '', $op, $op, !empty($body['isSystem']) ? 1 : 0, (isset($body['isActive']) && $body['isActive'] === false) ? 0 : 1]);
@@ -3338,7 +3616,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 $bks->execute([$body['bankAccountId'] ?? '']);
                 $bank = $bks->fetch(PDO::FETCH_ASSOC);
                 if (!$bank) throw new Exception('Valid bank/cash account required.');
-                $bankCoa = $bank['coa_account_id'] ?: ($bank['account_type'] === 'CASH' ? 'acc-1010' : 'acc-1020');
+                $bankCoa = $bank['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $bank['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
 
                 $payId = 'vpay-' . round(microtime(true) * 1000) . '-' . accRandHex(3);
                 $payNo = !empty($body['paymentNumber']) ? $body['paymentNumber'] : ('VPAY-' . substr($payDate, 0, 4) . '-' . accRandDigits(4));
@@ -3443,21 +3721,34 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
         // Bank accounts, transfers, reconciliations
         if ($cleanPath === '/accounting/bank-accounts' && $method === 'POST') {
             $name = trim((string)($body['accountName'] ?? ''));
-            if (!$name) throw new Exception('Account name is required.');
+            if (!$name) throw new Exception('Account name is required.', 400);
             $id = !empty($body['id']) ? $body['id'] : ('bank-' . round(microtime(true) * 1000) . '-' . accRandHex(3));
-            $type = (($body['accountType'] ?? '') === 'CASH') ? 'CASH' : 'BANK';
+            $rawRegType = strtoupper(trim((string)($body['accountType'] ?? 'BANK')));
+            $type = $rawRegType !== '' ? $rawRegType : 'BANK';
+            $baseBehavior = ($type === 'CASH') ? 'CASH' : 'BANK';
+            if ($type !== 'CASH' && $type !== 'BANK') {
+                $regStmt = $pdo->prepare("SELECT `code`, `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE' AND `code` = ? AND `is_active` = 1 LIMIT 1");
+                $regStmt->execute([$type]);
+                $regRow = $regStmt->fetch(PDO::FETCH_ASSOC);
+                if (!$regRow) {
+                    throw new Exception("Register type \"{$type}\" is not registered or active.", 400);
+                }
+                $regMeta = !empty($regRow['metadata_json']) ? json_decode((string)$regRow['metadata_json'], true) : [];
+                $baseBehavior = (is_array($regMeta) && strtoupper(trim((string)($regMeta['baseBehavior'] ?? 'BANK'))) === 'CASH') ? 'CASH' : 'BANK';
+            }
+
             $op = accRound2($body['openingBalance'] ?? 0);
             $exStmt = $pdo->prepare('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1');
             $exStmt->execute([$id]);
             $ex = $exStmt->fetch(PDO::FETCH_ASSOC);
             $cur = $ex ? accRound2(floatval($ex['current_balance']) + ($op - accRound2(floatval($ex['opening_balance'])))) : $op;
-            $coaId = $body['coaAccountId'] ?? ($type === 'CASH' ? 'acc-1010' : 'acc-1020');
+            $coaId = !empty($body['coaAccountId']) ? $body['coaAccountId'] : ($baseBehavior === 'CASH' ? 'acc-1010' : 'acc-1020');
 
             if (!$ex && !empty($body['createCoaLedger'])) {
                 $code = '10' . accRandDigits(2);
                 $newCoaId = 'acc-' . $code . '-' . round(microtime(true) * 1000);
                 $pdo->prepare("INSERT INTO `solar_acc_accounts` (`id`,`code`,`name`,`account_type`,`sub_type`,`opening_balance`,`current_balance`,`is_system`,`is_active`) VALUES (?,?,?,'ASSET',?,?,?,0,1)")
-                    ->execute([$newCoaId, $code, $name, $type === 'CASH' ? 'Cash' : 'Bank', $op, $op]);
+                    ->execute([$newCoaId, $code, $name, $baseBehavior === 'CASH' ? 'Cash' : 'Bank', $op, $op]);
                 $coaId = $newCoaId;
             }
 
@@ -3520,8 +3811,8 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
 
                 $id = 'xfer-' . round(microtime(true) * 1000) . '-' . accRandHex(3);
                 $tNo = 'TRF-' . substr($tDate, 0, 4) . '-' . accRandDigits(4);
-                $fCoa = $fromAcc['coa_account_id'] ?: ($fromAcc['account_type'] === 'CASH' ? 'acc-1010' : 'acc-1020');
-                $tCoa = $toAcc['coa_account_id'] ?: ($toAcc['account_type'] === 'CASH' ? 'acc-1010' : 'acc-1020');
+                $fCoa = $fromAcc['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $fromAcc['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
+                $tCoa = $toAcc['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $toAcc['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
                 $jeId = '';
                 if ($fCoa !== $tCoa) {
                     $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $tDate, 'referenceType' => 'CONTRA_TRANSFER', 'referenceId' => $id, 'referenceNumber' => $tNo, 'narration' => "Contra transfer {$fromAcc['account_name']} -> {$toAcc['account_name']}", 'status' => 'POSTED', 'lines' => [['accountId' => $tCoa, 'debit' => $amt, 'credit' => 0], ['accountId' => $fCoa, 'debit' => 0, 'credit' => $amt]]], $actor);
@@ -3647,7 +3938,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 $gst = accRound2(floatval($exp['gst_amount'] ?? 0));
                 $itc = !empty($exp['itc_eligible']) && $gst > 0 && $gst < $amt;
                 $netExp = $itc ? accRound2($amt - $gst) : $amt;
-                $bankCoa = $bank['coa_account_id'] ?: ($bank['account_type'] === 'CASH' ? 'acc-1010' : 'acc-1020');
+                $bankCoa = $bank['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $bank['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
                 $lines = [['accountId' => $exp['expense_account_id'] ?: 'acc-5040', 'description' => $exp['category'], 'projectId' => $exp['project_id'] ?? '', 'debit' => $netExp, 'credit' => 0]];
                 if ($itc) $lines[] = ['accountId' => $settings['default_input_gst_account_id'] ?? 'acc-1150', 'description' => 'Input GST Credit', 'debit' => $gst, 'credit' => 0];
                 $lines[] = ['accountId' => $bankCoa, 'description' => "Paid via {$bank['account_name']}", 'debit' => 0, 'credit' => $amt];
@@ -3756,14 +4047,16 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 $pjId = $ex['purchase_journal_id'] ?? null;
                 $payBankId = $ex['payment_bank_account_id'] ?? '';
 
-                if (!$ex && !empty($body['postPurchaseJournal']) && !empty($body['paymentBankAccountId'])) {
+                $reqBankId = !empty($body['paymentBankAccountId']) ? $body['paymentBankAccountId'] : ($body['bankAccountId'] ?? '');
+                if (!$ex && !empty($body['postPurchaseJournal']) && !empty($reqBankId)) {
                     accAssertNotLockedPhp($pdo, $pDate);
                     $bs = $pdo->prepare('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1');
-                    $bs->execute([$body['paymentBankAccountId']]);
+                    $bs->execute([$reqBankId]);
                     $bank = $bs->fetch(PDO::FETCH_ASSOC);
                     if (!$bank) throw new Exception('Bank account not found.');
                     $payBankId = $bank['id'];
-                    $pjId = accInsertJournalTxPhp($pdo, ['entryDate' => $pDate, 'referenceType' => 'ASSET_PURCHASE', 'referenceId' => $id, 'referenceNumber' => $code, 'narration' => "Capitalization of {$code} - {$body['name']}", 'status' => 'POSTED', 'lines' => [['accountId' => $assetAcc, 'debit' => $cost, 'credit' => 0], ['accountId' => $bank['coa_account_id'] ?: 'acc-1020', 'debit' => 0, 'credit' => $cost]]], $actor);
+                    $bankCoa = $bank['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $bank['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
+                    $pjId = accInsertJournalTxPhp($pdo, ['entryDate' => $pDate, 'referenceType' => 'ASSET_PURCHASE', 'referenceId' => $id, 'referenceNumber' => $code, 'narration' => "Capitalization of {$code} - {$body['name']}", 'status' => 'POSTED', 'lines' => [['accountId' => $assetAcc, 'debit' => $cost, 'credit' => 0], ['accountId' => $bankCoa, 'debit' => 0, 'credit' => $cost]]], $actor);
                     $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?')->execute([$cost, $bank['id']]);
                 }
 

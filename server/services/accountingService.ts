@@ -878,6 +878,28 @@ class AccountingService {
     return this.mapMasterOptionRow(createdRows[0]);
   }
 
+  private async getRegisterBaseBehavior(
+    conn: mysql.Pool | mysql.PoolConnection,
+    accountType?: string
+  ): Promise<'CASH' | 'BANK'> {
+    const norm = String(accountType || 'BANK').trim().toUpperCase();
+    if (norm === 'CASH') return 'CASH';
+    if (!norm || norm === 'BANK') return 'BANK';
+    try {
+      const [rows]: any = await conn.query(
+        "SELECT `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE' AND `code` = ? LIMIT 1",
+        [norm]
+      );
+      if (rows?.[0]?.metadata_json) {
+        const meta = JSON.parse(rows[0].metadata_json);
+        if (String(meta?.baseBehavior || 'BANK').trim().toUpperCase() === 'CASH') {
+          return 'CASH';
+        }
+      }
+    } catch {}
+    return 'BANK';
+  }
+
   private async logAudit(
     conn: mysql.Pool | mysql.PoolConnection,
     actor: any,
@@ -2277,7 +2299,8 @@ class AccountingService {
       const bank = bankRows?.[0];
       if (!bank) throw new Error('Please select a valid Cash/Bank account.');
 
-      const bankCoaId = bank.coa_account_id || (bank.account_type === 'CASH' ? settings.default_cash_account_id : settings.default_bank_account_id);
+      const isCashBank = (await this.getRegisterBaseBehavior(conn, bank.account_type)) === 'CASH';
+      const bankCoaId = bank.coa_account_id || (isCashBank ? settings.default_cash_account_id : settings.default_bank_account_id);
       const payId = `vpay-${Date.now()}-${randHex(3)}`;
       const paymentNumber = data.paymentNumber || `VPAY-${payDate.slice(0, 4)}-${randDigits(4)}`;
 
@@ -2616,8 +2639,10 @@ class AccountingService {
       const id = `xfer-${Date.now()}-${randHex(3)}`;
       const transferNumber = `TRF-${transferDate.slice(0, 4)}-${randDigits(4)}`;
 
-      const fromCoa = fromAcc.coa_account_id || (fromAcc.account_type === 'CASH' ? 'acc-1010' : 'acc-1020');
-      const toCoa = toAcc.coa_account_id || (toAcc.account_type === 'CASH' ? 'acc-1010' : 'acc-1020');
+      const fromIsCash = (await this.getRegisterBaseBehavior(conn, fromAcc.account_type)) === 'CASH';
+      const toIsCash = (await this.getRegisterBaseBehavior(conn, toAcc.account_type)) === 'CASH';
+      const fromCoa = fromAcc.coa_account_id || (fromIsCash ? 'acc-1010' : 'acc-1020');
+      const toCoa = toAcc.coa_account_id || (toIsCash ? 'acc-1010' : 'acc-1020');
 
       let journalEntryId = '';
       if (fromCoa !== toCoa) {
@@ -2906,7 +2931,8 @@ class AccountingService {
       const itc = Boolean(exp.itc_eligible && gst > 0 && gst < amount);
       const netExp = itc ? round2(amount - gst) : amount;
       const expAccId = exp.expense_account_id || settings.default_cogs_account_id || 'acc-5040';
-      const bankCoaId = bank.coa_account_id || (bank.account_type === 'CASH' ? settings.default_cash_account_id : settings.default_bank_account_id);
+      const isCashBank = (await this.getRegisterBaseBehavior(conn, bank.account_type)) === 'CASH';
+      const bankCoaId = bank.coa_account_id || (isCashBank ? settings.default_cash_account_id : settings.default_bank_account_id);
 
       const jLines: any[] = [
         {
@@ -3104,12 +3130,14 @@ class AccountingService {
       let purchaseJournalId = existing?.purchase_journal_id || null;
       let paymentBankAccountId = existing?.payment_bank_account_id || '';
 
-      if (!existing && data.postPurchaseJournal && data.paymentBankAccountId) {
+      const reqBankId = data.paymentBankAccountId || data.bankAccountId;
+      if (!existing && data.postPurchaseJournal && reqBankId) {
         await this.assertNotLockedDate(conn, purchaseDate);
-        const [bankRows]: any = await conn.query('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1', [data.paymentBankAccountId]);
+        const [bankRows]: any = await conn.query('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1', [reqBankId]);
         const bank = bankRows?.[0];
         if (!bank) throw new Error('Selected payment bank account not found.');
-        const bankCoa = bank.coa_account_id || settings.default_bank_account_id || 'acc-1020';
+        const isCashBank = (await this.getRegisterBaseBehavior(conn, bank.account_type)) === 'CASH';
+        const bankCoa = bank.coa_account_id || (isCashBank ? (settings.default_cash_account_id || 'acc-1010') : (settings.default_bank_account_id || 'acc-1020'));
         paymentBankAccountId = bank.id;
 
         purchaseJournalId = await this.insertAndPostJournalTx(
@@ -3824,7 +3852,7 @@ class AccountingService {
     if (bank.is_active === 0) {
       throw new Error(`Cash/Bank account "${bank.account_name}" is inactive.`);
     }
-    const isCash = bank.account_type === 'CASH' || String(paymentMode || '').toLowerCase().includes('cash');
+    const isCash = (await this.getRegisterBaseBehavior(conn, bank.account_type)) === 'CASH' || String(paymentMode || '').toLowerCase().includes('cash');
     const coaId = bank.coa_account_id || (isCash ? (settings.default_cash_account_id || 'acc-1010') : (settings.default_bank_account_id || 'acc-1020'));
     return { bank, coaId };
   }
@@ -3833,7 +3861,9 @@ class AccountingService {
     const [rows]: any = await conn.query('SELECT `account_type`, `coa_account_id` FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1', [bankAccountId]);
     const b = rows?.[0];
     if (!b) return settings.default_bank_account_id || 'acc-1020';
-    return b.coa_account_id || (b.account_type === 'CASH' ? (settings.default_cash_account_id || 'acc-1010') : (settings.default_bank_account_id || 'acc-1020'));
+    if (b.coa_account_id) return b.coa_account_id;
+    const isCash = (await this.getRegisterBaseBehavior(conn, b.account_type)) === 'CASH';
+    return isCash ? (settings.default_cash_account_id || 'acc-1010') : (settings.default_bank_account_id || 'acc-1020');
   }
 
   private async ensureSalesInvoiceJournalTx(conn: mysql.PoolConnection, inv: any, settings: any, actor: any): Promise<string | null> {

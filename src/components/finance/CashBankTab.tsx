@@ -1,9 +1,50 @@
-import React, { useState, useMemo } from 'react';
-import { AccountingWorkspace, BankAccount, FinanceMasterOption } from '../../types/solar';
+import React, { useState, useMemo, useEffect } from 'react';
+import {
+  AccountingWorkspace,
+  BankAccount,
+  ExpenseRecord,
+  FinanceMasterOption,
+  JournalEntry,
+  PaymentRecord,
+  PurchaseOrder,
+  PurchaseReturn,
+  SalesInvoice,
+  SalesReturn,
+  VendorSalesInvoice
+} from '../../types/solar';
+import type { AppView, FinanceTab } from '../../context/AppContext';
 import { apiClient } from '../../services/apiClient';
-import { buildAccountLedger, formatINR, formatDateIN, round2 } from './accountingUtils';
+import { buildAccountLedger, formatINR, formatDateIN, round2, LedgerRow } from './accountingUtils';
 import { CreateMasterOptionModal } from './CreateMasterOptionModal';
-import { Plus, ArrowLeftRight, CheckCircle2, X, Landmark, Wallet, Trash2, AlertCircle } from 'lucide-react';
+import {
+  Plus,
+  ArrowLeftRight,
+  CheckCircle2,
+  X,
+  Landmark,
+  Wallet,
+  Trash2,
+  AlertCircle,
+  Search,
+  ExternalLink,
+  ChevronLeft,
+  ChevronRight
+} from 'lucide-react';
+
+interface ResolvedPaymentSource {
+  categoryKey: string;
+  sourceLabel: string;
+  sourceReference: string;
+  badgeClass: string;
+  isClickable: boolean;
+  sourceRecord: any | null;
+  journalEntry: JournalEntry | null;
+  targetNav?: {
+    kind: 'SUBTAB' | 'FINANCE_TAB' | 'APP_VIEW';
+    target: string;
+    label: string;
+  };
+}
 
 const resolveRegisterMeta = (
   code: string,
@@ -24,15 +65,33 @@ const resolveRegisterMeta = (
 
 interface CashBankTabProps {
   workspace: AccountingWorkspace;
+  payments?: PaymentRecord[];
+  expenses?: ExpenseRecord[];
+  salesInvoices?: SalesInvoice[];
+  vendorSalesInvoices?: VendorSalesInvoice[];
+  purchaseOrders?: PurchaseOrder[];
+  salesReturns?: SalesReturn[];
+  purchaseReturns?: PurchaseReturn[];
   canManage: boolean;
   onRefresh: () => Promise<void>;
+  onNavigateFinanceTab?: (tab: FinanceTab) => void;
+  onNavigateAppView?: (view: AppView) => void;
   showToast: (text: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
 }
 
 export const CashBankTab: React.FC<CashBankTabProps> = ({
   workspace,
+  payments = [],
+  expenses = [],
+  salesInvoices = [],
+  vendorSalesInvoices = [],
+  purchaseOrders = [],
+  salesReturns = [],
+  purchaseReturns = [],
   canManage,
   onRefresh,
+  onNavigateFinanceTab,
+  onNavigateAppView,
   showToast
 }) => {
   const [subTab, setSubTab] = useState<'ACCOUNTS' | 'CASH_BOOK' | 'TRANSFERS' | 'RECONCILIATION'>('ACCOUNTS');
@@ -105,10 +164,19 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
     notes: ''
   });
 
-  // Cash Book / Register selection
+  // Cash Book / Register selection + Search / Filter / Sort / Pagination
   const [selectedBankId, setSelectedBankId] = useState<string>(
     () => workspace.bankAccounts[0]?.id || ''
   );
+  const [cashBookSearch, setCashBookSearch] = useState('');
+  const [cashBookSourceFilter, setCashBookSourceFilter] = useState<string>('ALL');
+  const [cashBookSort, setCashBookSort] = useState<'DATE_ASC' | 'DATE_DESC' | 'SOURCE_ASC' | 'AMOUNT_DESC'>('DATE_ASC');
+  const [cashBookPage, setCashBookPage] = useState(1);
+  const [cashBookPageSize, setCashBookPageSize] = useState(25);
+  const [inspectedSource, setInspectedSource] = useState<{
+    row: LedgerRow;
+    source: ResolvedPaymentSource;
+  } | null>(null);
 
   // Reconciliation State
   const [reconBankId, setReconBankId] = useState<string>(
@@ -154,8 +222,377 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
     if (!selectedBank) return null;
     const coa = workspace.accounts.find(a => a.id === selectedBank.coaAccountId);
     if (!coa) return null;
-    return buildAccountLedger(coa, workspace.journals);
-  }, [selectedBank, workspace.accounts, workspace.journals]);
+    return buildAccountLedger(coa, workspace.journals, undefined, undefined, workspace.masterOptions);
+  }, [selectedBank, workspace.accounts, workspace.journals, workspace.masterOptions]);
+
+  // Verified database lookup maps (never infer or fabricate links from descriptions)
+  const sourceMaps = useMemo(() => {
+    const journalById = new Map((workspace.journals || []).map(j => [j.id, j]));
+    const paymentById = new Map((payments || []).map(p => [p.id, p]));
+    const expenseById = new Map((expenses || []).map(ex => [ex.id, ex]));
+    const vendorPaymentById = new Map((workspace.vendorPayments || []).map(vp => [vp.id, vp]));
+    const vendorBillById = new Map((workspace.vendorBills || []).map(vb => [vb.id, vb]));
+    const transferById = new Map((workspace.bankTransfers || []).map(t => [t.id, t]));
+    const assetById = new Map((workspace.fixedAssets || []).map(a => [a.id, a]));
+    const tdsById = new Map((workspace.tdsEntries || []).map(t => [t.id, t]));
+    const salesInvById = new Map((salesInvoices || []).map(i => [i.id, i]));
+    const vsiById = new Map((vendorSalesInvoices || []).map(v => [v.id, v]));
+    const vsiByNumber = new Map(
+      (vendorSalesInvoices || [])
+        .filter(v => Boolean(v.invoiceNumber))
+        .map(v => [String(v.invoiceNumber), v])
+    );
+    const poById = new Map((purchaseOrders || []).map(po => [po.id, po]));
+    const srById = new Map((salesReturns || []).map(sr => [sr.id, sr]));
+    const prById = new Map((purchaseReturns || []).map(pr => [pr.id, pr]));
+    const entryTypeByCode = new Map(
+      (workspace.masterOptions || [])
+        .filter(m => m.optionGroup === 'ENTRY_TYPE')
+        .map(m => [String(m.code || '').toUpperCase(), m])
+    );
+    return {
+      journalById,
+      paymentById,
+      expenseById,
+      vendorPaymentById,
+      vendorBillById,
+      transferById,
+      assetById,
+      tdsById,
+      salesInvById,
+      vsiById,
+      vsiByNumber,
+      poById,
+      srById,
+      prById,
+      entryTypeByCode
+    };
+  }, [
+    workspace.journals,
+    workspace.vendorPayments,
+    workspace.vendorBills,
+    workspace.bankTransfers,
+    workspace.fixedAssets,
+    workspace.tdsEntries,
+    workspace.masterOptions,
+    payments,
+    expenses,
+    salesInvoices,
+    vendorSalesInvoices,
+    purchaseOrders,
+    salesReturns,
+    purchaseReturns
+  ]);
+
+  const resolvePaymentSource = useMemo(() => {
+    return (row: LedgerRow): ResolvedPaymentSource => {
+      const refType = String(row.referenceType || '').trim().toUpperCase();
+      const refId = String(row.referenceId || '').trim();
+      const journalEntry = sourceMaps.journalById.get(row.journalId) || null;
+
+      if (refType === 'CUSTOMER_RECEIPT') {
+        const rec = refId ? sourceMaps.paymentById.get(refId) : undefined;
+        return {
+          categoryKey: 'CUSTOMER_RECEIPT',
+          sourceLabel: 'Customer Receipt',
+          sourceReference: rec?.receiptNumber || row.referenceNumber || rec?.invoiceNumber || '',
+          badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+          isClickable: Boolean(rec),
+          sourceRecord: rec || null,
+          journalEntry,
+          targetNav: { kind: 'FINANCE_TAB', target: 'receivables', label: 'Open Customer Payments' }
+        };
+      }
+
+      if (refType === 'VENDOR_SALES_RECEIPT') {
+        const refNum = String(row.referenceNumber || '').trim();
+        const vsi = refNum ? sourceMaps.vsiByNumber.get(refNum) : undefined;
+        return {
+          categoryKey: 'VENDOR_SALES_RECEIPT',
+          sourceLabel: 'Vendor Sales Receipt',
+          sourceReference: row.referenceNumber || vsi?.invoiceNumber || '',
+          badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+          isClickable: Boolean(vsi),
+          sourceRecord: vsi || null,
+          journalEntry,
+          targetNav: { kind: 'APP_VIEW', target: 'vendor_sales_invoices', label: 'Open Vendor Sales Invoices' }
+        };
+      }
+
+      if (refType === 'VENDOR_PAYMENT') {
+        const vp = refId ? sourceMaps.vendorPaymentById.get(refId) : undefined;
+        return {
+          categoryKey: 'VENDOR_PAYMENT',
+          sourceLabel: 'Vendor Payment',
+          sourceReference: vp?.paymentNumber || row.referenceNumber || vp?.billNumber || '',
+          badgeClass: 'bg-blue-50 text-blue-700 border-blue-200',
+          isClickable: Boolean(vp),
+          sourceRecord: vp || null,
+          journalEntry,
+          targetNav: { kind: 'FINANCE_TAB', target: 'payables', label: 'Open Vendor Payments' }
+        };
+      }
+
+      if (refType === 'VENDOR_BILL') {
+        const vb = refId ? sourceMaps.vendorBillById.get(refId) : undefined;
+        return {
+          categoryKey: 'VENDOR_BILL',
+          sourceLabel: 'Purchase Bill',
+          sourceReference: vb?.billNumber || row.referenceNumber || '',
+          badgeClass: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+          isClickable: Boolean(vb),
+          sourceRecord: vb || null,
+          journalEntry,
+          targetNav: { kind: 'FINANCE_TAB', target: 'payables', label: 'Open Vendor Bills' }
+        };
+      }
+
+      if (refType === 'EXPENSE_PAYMENT') {
+        const exp = refId ? sourceMaps.expenseById.get(refId) : undefined;
+        const expTypeCode = String(exp?.expenseType || '').trim().toUpperCase();
+        const opt = expTypeCode ? sourceMaps.entryTypeByCode.get(expTypeCode) : undefined;
+        const isReimb = Boolean(
+          exp &&
+            (expTypeCode === 'REIMBURSEMENT' ||
+              opt?.metadata?.requiresEmployee === true ||
+              Boolean(exp.employeeId))
+        );
+        return {
+          categoryKey: isReimb ? 'REIMBURSEMENT' : 'EXPENSE_PAYMENT',
+          sourceLabel: isReimb ? 'Employee Reimbursement' : 'Expense',
+          sourceReference: exp?.expenseNumber || row.referenceNumber || '',
+          badgeClass: isReimb
+            ? 'bg-violet-50 text-violet-700 border-violet-200'
+            : 'bg-amber-50 text-amber-800 border-amber-200',
+          isClickable: Boolean(exp),
+          sourceRecord: exp || null,
+          journalEntry,
+          targetNav: { kind: 'FINANCE_TAB', target: 'expenses', label: 'Open Expenses & Reimbursements' }
+        };
+      }
+
+      if (refType === 'CONTRA_TRANSFER') {
+        const tr = refId ? sourceMaps.transferById.get(refId) : undefined;
+        return {
+          categoryKey: 'CONTRA_TRANSFER',
+          sourceLabel: 'Bank Transfer / Contra',
+          sourceReference: tr?.transferNumber || row.referenceNumber || '',
+          badgeClass: 'bg-cyan-50 text-cyan-800 border-cyan-200',
+          isClickable: Boolean(tr),
+          sourceRecord: tr || null,
+          journalEntry,
+          targetNav: { kind: 'SUBTAB', target: 'TRANSFERS', label: 'Open Contra Transfers' }
+        };
+      }
+
+      if (refType === 'SALES_INVOICE') {
+        const inv = refId ? sourceMaps.salesInvById.get(refId) : undefined;
+        return {
+          categoryKey: 'SALES_INVOICE',
+          sourceLabel: 'Sales Invoice',
+          sourceReference: inv?.invoiceNumber || row.referenceNumber || '',
+          badgeClass: 'bg-teal-50 text-teal-800 border-teal-200',
+          isClickable: Boolean(inv),
+          sourceRecord: inv || null,
+          journalEntry,
+          targetNav: { kind: 'APP_VIEW', target: 'sales_invoices', label: 'Open Sales Invoices' }
+        };
+      }
+
+      if (refType === 'VENDOR_SALES_INVOICE') {
+        const vsi = refId ? sourceMaps.vsiById.get(refId) : undefined;
+        return {
+          categoryKey: 'VENDOR_SALES_INVOICE',
+          sourceLabel: 'Vendor Sales Invoice',
+          sourceReference: vsi?.invoiceNumber || row.referenceNumber || '',
+          badgeClass: 'bg-teal-50 text-teal-800 border-teal-200',
+          isClickable: Boolean(vsi),
+          sourceRecord: vsi || null,
+          journalEntry,
+          targetNav: { kind: 'APP_VIEW', target: 'vendor_sales_invoices', label: 'Open Vendor Sales Invoices' }
+        };
+      }
+
+      if (refType === 'SALES_RETURN' || refType === 'SALES_RETURN_REFUND') {
+        const sr = refId ? sourceMaps.srById.get(refId) : undefined;
+        return {
+          categoryKey: 'SALES_RETURN',
+          sourceLabel: refType === 'SALES_RETURN_REFUND' ? 'Sales Return Refund' : 'Sales Return',
+          sourceReference: sr?.returnNumber || row.referenceNumber || '',
+          badgeClass: 'bg-rose-50 text-rose-700 border-rose-200',
+          isClickable: Boolean(sr),
+          sourceRecord: sr || null,
+          journalEntry,
+          targetNav: { kind: 'APP_VIEW', target: 'sales_returns', label: 'Open Sales Returns' }
+        };
+      }
+
+      if (refType === 'PURCHASE_RETURN' || refType === 'PURCHASE_RETURN_REFUND') {
+        const pr = refId ? sourceMaps.prById.get(refId) : undefined;
+        return {
+          categoryKey: 'PURCHASE_RETURN',
+          sourceLabel: refType === 'PURCHASE_RETURN_REFUND' ? 'Purchase Return Refund' : 'Purchase Return',
+          sourceReference: pr?.returnNumber || row.referenceNumber || '',
+          badgeClass: 'bg-orange-50 text-orange-800 border-orange-200',
+          isClickable: Boolean(pr),
+          sourceRecord: pr || null,
+          journalEntry,
+          targetNav: { kind: 'APP_VIEW', target: 'purchase_returns', label: 'Open Purchase Returns' }
+        };
+      }
+
+      if (refType === 'ASSET_PURCHASE' || refType === 'ASSET_DISPOSAL' || refType === 'ASSET_DEPRECIATION') {
+        const ast = refId ? sourceMaps.assetById.get(refId) : undefined;
+        return {
+          categoryKey: 'ASSET',
+          sourceLabel:
+            refType === 'ASSET_PURCHASE'
+              ? 'Asset Purchase'
+              : refType === 'ASSET_DISPOSAL'
+                ? 'Asset Disposal'
+                : 'Asset Depreciation',
+          sourceReference: ast?.assetCode || row.referenceNumber || '',
+          badgeClass: 'bg-slate-100 text-slate-700 border-slate-200',
+          isClickable: Boolean(ast),
+          sourceRecord: ast || null,
+          journalEntry,
+          targetNav: { kind: 'FINANCE_TAB', target: 'assets', label: 'Open Fixed Assets' }
+        };
+      }
+
+      if (refType === 'TDS_CHALLAN') {
+        const tds = refId ? sourceMaps.tdsById.get(refId) : undefined;
+        return {
+          categoryKey: 'TDS_CHALLAN',
+          sourceLabel: 'TDS Challan Deposit',
+          sourceReference: tds?.challanNo || row.referenceNumber || tds?.sourceNumber || '',
+          badgeClass: 'bg-slate-100 text-slate-700 border-slate-200',
+          isClickable: Boolean(tds),
+          sourceRecord: tds || null,
+          journalEntry,
+          targetNav: { kind: 'FINANCE_TAB', target: 'gst', label: 'Open GST & TDS' }
+        };
+      }
+
+      if (refType === 'PAYROLL') {
+        return {
+          categoryKey: 'PAYROLL',
+          sourceLabel: 'Payroll Disbursement',
+          sourceReference: row.referenceNumber || '',
+          badgeClass: 'bg-purple-50 text-purple-700 border-purple-200',
+          isClickable: Boolean(refId && journalEntry),
+          sourceRecord: journalEntry ? { payrollId: refId, period: row.referenceNumber, journalEntry } : null,
+          journalEntry,
+          targetNav: { kind: 'APP_VIEW', target: 'hrms', label: 'Open HRMS & Payroll' }
+        };
+      }
+
+      if (refType === 'REVERSAL') {
+        const orig = refId ? sourceMaps.journalById.get(refId) : undefined;
+        return {
+          categoryKey: 'REVERSAL',
+          sourceLabel: 'Journal Reversal',
+          sourceReference: orig?.entryNumber || row.referenceNumber || '',
+          badgeClass: 'bg-rose-50 text-rose-700 border-rose-200',
+          isClickable: Boolean(orig),
+          sourceRecord: orig || null,
+          journalEntry,
+          targetNav: { kind: 'FINANCE_TAB', target: 'ledger', label: 'Open Accounts & Ledger' }
+        };
+      }
+
+      if (!refType || refType === 'MANUAL') {
+        return {
+          categoryKey: 'MANUAL',
+          sourceLabel: 'Manual Entry',
+          sourceReference: row.referenceNumber || '',
+          badgeClass: 'bg-slate-100 text-slate-600 border-slate-200',
+          isClickable: false,
+          sourceRecord: null,
+          journalEntry
+        };
+      }
+
+      return {
+        categoryKey: refType,
+        sourceLabel: refType.replace(/_/g, ' '),
+        sourceReference: row.referenceNumber || '',
+        badgeClass: 'bg-slate-100 text-slate-700 border-slate-200',
+        isClickable: false,
+        sourceRecord: null,
+        journalEntry
+      };
+    };
+  }, [sourceMaps]);
+
+  const enrichedCashBookRows = useMemo(() => {
+    const raw = cashBookLedger?.rows || [];
+    return raw.map((row, idx) => ({
+      row,
+      chronoIndex: idx,
+      source: resolvePaymentSource(row)
+    }));
+  }, [cashBookLedger, resolvePaymentSource]);
+
+  const availableSourceFilters = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of enrichedCashBookRows) {
+      if (!map.has(item.source.categoryKey)) {
+        map.set(item.source.categoryKey, item.source.sourceLabel);
+      }
+    }
+    return Array.from(map.entries()).map(([key, label]) => ({ key, label }));
+  }, [enrichedCashBookRows]);
+
+  const filteredSortedCashBookRows = useMemo(() => {
+    const q = cashBookSearch.trim().toLowerCase();
+    const list = enrichedCashBookRows.filter(({ row, source }) => {
+      if (cashBookSourceFilter !== 'ALL' && source.categoryKey !== cashBookSourceFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        row.entryNumber.toLowerCase().includes(q) ||
+        row.narration.toLowerCase().includes(q) ||
+        (row.partyName || '').toLowerCase().includes(q) ||
+        (row.projectTitle || '').toLowerCase().includes(q) ||
+        source.sourceLabel.toLowerCase().includes(q) ||
+        (source.sourceReference || '').toLowerCase().includes(q)
+      );
+    });
+
+    const sorted = list.slice();
+    if (cashBookSort === 'DATE_DESC') {
+      sorted.sort((a, b) => b.chronoIndex - a.chronoIndex);
+    } else if (cashBookSort === 'SOURCE_ASC') {
+      sorted.sort(
+        (a, b) =>
+          a.source.sourceLabel.localeCompare(b.source.sourceLabel) ||
+          (a.source.sourceReference || '').localeCompare(b.source.sourceReference || '') ||
+          a.chronoIndex - b.chronoIndex
+      );
+    } else if (cashBookSort === 'AMOUNT_DESC') {
+      sorted.sort(
+        (a, b) =>
+          Math.max(b.row.debit, b.row.credit) - Math.max(a.row.debit, a.row.credit) ||
+          b.chronoIndex - a.chronoIndex
+      );
+    } else {
+      sorted.sort((a, b) => a.chronoIndex - b.chronoIndex);
+    }
+    return sorted;
+  }, [enrichedCashBookRows, cashBookSearch, cashBookSourceFilter, cashBookSort]);
+
+  const cashBookTotalPages = Math.max(1, Math.ceil(filteredSortedCashBookRows.length / cashBookPageSize));
+  const safeCashBookPage = Math.min(cashBookPage, cashBookTotalPages);
+  const paginatedCashBookRows = useMemo(() => {
+    const start = (safeCashBookPage - 1) * cashBookPageSize;
+    return filteredSortedCashBookRows.slice(start, start + cashBookPageSize);
+  }, [filteredSortedCashBookRows, safeCashBookPage, cashBookPageSize]);
+
+  useEffect(() => {
+    setCashBookPage(1);
+  }, [selectedBankId, cashBookSearch, cashBookSourceFilter, cashBookSort, cashBookPageSize]);
 
   const reconBank = useMemo(
     () => workspace.bankAccounts.find(b => b.id === reconBankId) || workspace.bankAccounts[0] || null,
@@ -166,8 +603,8 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
     if (!reconBank) return null;
     const coa = workspace.accounts.find(a => a.id === reconBank.coaAccountId);
     if (!coa) return null;
-    return buildAccountLedger(coa, workspace.journals, undefined, statementDate);
-  }, [reconBank, workspace.accounts, workspace.journals, statementDate]);
+    return buildAccountLedger(coa, workspace.journals, undefined, statementDate, workspace.masterOptions);
+  }, [reconBank, workspace.accounts, workspace.journals, statementDate, workspace.masterOptions]);
 
   const clearedLedgerBalance = useMemo(() => {
     if (!reconBank || !reconLedger) return 0;
@@ -519,12 +956,12 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="min-w-0">
               <h3 className="text-sm font-bold text-slate-900">Cash & Bank Ledger Register</h3>
-              <p className="text-xs text-slate-500">Chronological inflows and outflows with running balance</p>
+              <p className="text-xs text-slate-500">Chronological inflows and outflows with verified payment source & running balance</p>
             </div>
             <select
               value={selectedBank?.id || ''}
               onChange={e => setSelectedBankId(e.target.value)}
-              className="w-full sm:w-auto max-w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
+              className="w-full sm:w-auto max-w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
             >
               {workspace.bankAccounts.map(b => (
                 <option key={b.id} value={b.id}>
@@ -534,14 +971,70 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
             </select>
           </div>
 
+          {/* Search, Source Filter, Sort & Page Size Bar */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5">
+            <div className="relative lg:col-span-5">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={cashBookSearch}
+                onChange={e => setCashBookSearch(e.target.value)}
+                placeholder="Search voucher, source ref #, party, particulars..."
+                className="w-full pl-8 pr-3 py-2 text-xs border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
+              />
+            </div>
+            <div className="lg:col-span-3">
+              <select
+                value={cashBookSourceFilter}
+                onChange={e => setCashBookSourceFilter(e.target.value)}
+                aria-label="Filter by Payment Source"
+                className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
+              >
+                <option value="ALL">All Payment Sources</option>
+                {availableSourceFilters.map(opt => (
+                  <option key={opt.key} value={opt.key}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="lg:col-span-2">
+              <select
+                value={cashBookSort}
+                onChange={e => setCashBookSort(e.target.value as any)}
+                aria-label="Sort register entries"
+                className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
+              >
+                <option value="DATE_ASC">Sort: Oldest First</option>
+                <option value="DATE_DESC">Sort: Newest First</option>
+                <option value="SOURCE_ASC">Sort: Payment Source</option>
+                <option value="AMOUNT_DESC">Sort: Highest Amount</option>
+              </select>
+            </div>
+            <div className="lg:col-span-2">
+              <select
+                value={cashBookPageSize}
+                onChange={e => setCashBookPageSize(Number(e.target.value) || 25)}
+                aria-label="Rows per page"
+                className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
+              >
+                <option value={25}>25 / page</option>
+                <option value={50}>50 / page</option>
+                <option value={100}>100 / page</option>
+              </select>
+            </div>
+          </div>
+
           <div className="md:hidden divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
-            {!cashBookLedger || cashBookLedger.rows.length === 0 ? (
+            {!cashBookLedger || paginatedCashBookRows.length === 0 ? (
               <div className="py-8 px-4 text-center text-xs text-slate-500">
-                No cash/bank entries posted to this register yet.
+                {cashBookLedger && cashBookLedger.rows.length > 0
+                  ? 'No entries match your search or payment source filter.'
+                  : 'No cash/bank entries posted to this register yet.'}
               </div>
             ) : (
-              cashBookLedger.rows.map(r => (
-                <div key={r.lineId} className="p-3.5 space-y-1.5 text-xs">
+              paginatedCashBookRows.map(({ row: r, source }) => (
+                <div key={r.lineId} className="p-3.5 space-y-2 text-xs">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <span className="font-mono font-semibold text-slate-900">{r.entryNumber}</span>
@@ -550,6 +1043,29 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
                     <span className="font-mono tabular-nums font-bold text-slate-900 shrink-0">
                       {formatINR(r.runningBalance)} {r.balanceOrientation}
                     </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {source.isClickable ? (
+                      <button
+                        type="button"
+                        onClick={() => setInspectedSource({ row: r, source })}
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-semibold hover:opacity-85 cursor-pointer ${source.badgeClass}`}
+                        title="View source transaction details"
+                      >
+                        <span>{source.sourceLabel}</span>
+                        {source.sourceReference && (
+                          <span className="font-mono">· {source.sourceReference}</span>
+                        )}
+                        <ExternalLink className="w-2.5 h-2.5 ml-0.5 shrink-0" />
+                      </button>
+                    ) : (
+                      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium ${source.badgeClass}`}>
+                        <span>{source.sourceLabel}</span>
+                        {source.sourceReference && (
+                          <span className="font-mono">· {source.sourceReference}</span>
+                        )}
+                      </span>
+                    )}
                   </div>
                   <div className="text-slate-700">{r.narration}</div>
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
@@ -565,11 +1081,12 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
           </div>
 
           <div className="hidden md:block overflow-x-auto">
-            <table className="w-full min-w-[720px] text-left text-xs">
+            <table className="w-full min-w-[880px] text-left text-xs">
               <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold uppercase tracking-wider">
                 <tr>
                   <th className="py-2.5 px-3">Date</th>
                   <th className="py-2.5 px-3">Voucher #</th>
+                  <th className="py-2.5 px-3">Payment Source</th>
                   <th className="py-2.5 px-3">Particulars</th>
                   <th className="py-2.5 px-3">Party</th>
                   <th className="py-2.5 px-3 text-right">Receipt / Dr (₹)</th>
@@ -578,17 +1095,42 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {!cashBookLedger || cashBookLedger.rows.length === 0 ? (
+                {!cashBookLedger || paginatedCashBookRows.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="py-8 text-center text-slate-500">
-                      No cash/bank entries posted to this register yet.
+                    <td colSpan={8} className="py-8 text-center text-slate-500">
+                      {cashBookLedger && cashBookLedger.rows.length > 0
+                        ? 'No entries match your search or payment source filter.'
+                        : 'No cash/bank entries posted to this register yet.'}
                     </td>
                   </tr>
                 ) : (
-                  cashBookLedger.rows.map(r => (
+                  paginatedCashBookRows.map(({ row: r, source }) => (
                     <tr key={r.lineId} className="hover:bg-slate-50">
                       <td className="py-2 px-3 font-mono text-slate-600 whitespace-nowrap">{formatDateIN(r.entryDate)}</td>
                       <td className="py-2 px-3 font-mono font-semibold text-slate-900 whitespace-nowrap">{r.entryNumber}</td>
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        {source.isClickable ? (
+                          <button
+                            type="button"
+                            onClick={() => setInspectedSource({ row: r, source })}
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded border text-[11px] font-semibold hover:opacity-85 transition-opacity cursor-pointer ${source.badgeClass}`}
+                            title="View linked transaction details"
+                          >
+                            <span>{source.sourceLabel}</span>
+                            {source.sourceReference && (
+                              <span className="font-mono text-[10px] opacity-90">({source.sourceReference})</span>
+                            )}
+                            <ExternalLink className="w-3 h-3 shrink-0" />
+                          </button>
+                        ) : (
+                          <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-medium ${source.badgeClass}`}>
+                            <span>{source.sourceLabel}</span>
+                            {source.sourceReference && (
+                              <span className="font-mono text-[10px] opacity-85">({source.sourceReference})</span>
+                            )}
+                          </span>
+                        )}
+                      </td>
                       <td className="py-2 px-3 text-slate-700">{r.narration}</td>
                       <td className="py-2 px-3 text-slate-500">{r.partyName || '—'}</td>
                       <td className="py-2 px-3 text-right font-mono tabular-nums text-emerald-700 whitespace-nowrap">
@@ -606,6 +1148,44 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
               </tbody>
             </table>
           </div>
+
+          {filteredSortedCashBookRows.length > 0 && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs text-slate-600">
+              <div>
+                Showing{' '}
+                <span className="font-semibold text-slate-900">
+                  {(safeCashBookPage - 1) * cashBookPageSize + 1}
+                </span>
+                –
+                <span className="font-semibold text-slate-900">
+                  {Math.min(safeCashBookPage * cashBookPageSize, filteredSortedCashBookRows.length)}
+                </span>{' '}
+                of{' '}
+                <span className="font-semibold text-slate-900">{filteredSortedCashBookRows.length}</span> entries
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safeCashBookPage <= 1}
+                  onClick={() => setCashBookPage(p => Math.max(1, p - 1))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-200 rounded-lg bg-white hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" /> Prev
+                </button>
+                <span className="px-2 font-mono text-[11px]">
+                  Page {safeCashBookPage} / {cashBookTotalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safeCashBookPage >= cashBookTotalPages}
+                  onClick={() => setCashBookPage(p => Math.min(cashBookTotalPages, p + 1))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-200 rounded-lg bg-white hover:bg-slate-50 disabled:opacity-40 cursor-pointer"
+                >
+                  Next <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1349,6 +1929,225 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* PAYMENT SOURCE DETAIL MODAL */}
+      {inspectedSource && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/50"
+          onClick={e => {
+            if (e.target === e.currentTarget) setInspectedSource(null);
+          }}
+        >
+          <div className="w-full max-w-xl max-h-[90vh] flex flex-col bg-white rounded-xl border border-slate-200 overflow-hidden shadow-2xl">
+            <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50 shrink-0">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`inline-flex items-center px-2 py-0.5 rounded border text-[11px] font-semibold ${inspectedSource.source.badgeClass}`}>
+                    {inspectedSource.source.sourceLabel}
+                  </span>
+                  {inspectedSource.source.sourceReference && (
+                    <span className="font-mono text-xs font-bold text-slate-900">
+                      {inspectedSource.source.sourceReference}
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">
+                  Voucher {inspectedSource.row.entryNumber} · {formatDateIN(inspectedSource.row.entryDate)}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInspectedSource(null)}
+                aria-label="Close source details"
+                className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-200/60 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 sm:p-5 space-y-4 overflow-y-auto text-xs">
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 bg-slate-50 p-3 rounded-lg border border-slate-200">
+                <div>
+                  <span className="block text-[10px] uppercase text-slate-400 font-semibold">Transaction Flow</span>
+                  <span className={`font-mono font-bold ${inspectedSource.row.debit > 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+                    {inspectedSource.row.debit > 0
+                      ? `+${formatINR(inspectedSource.row.debit)} (Receipt / Dr)`
+                      : `-${formatINR(inspectedSource.row.credit)} (Payment / Cr)`}
+                  </span>
+                </div>
+                <div>
+                  <span className="block text-[10px] uppercase text-slate-400 font-semibold">Party / Counterparty</span>
+                  <span className="font-semibold text-slate-800">{inspectedSource.row.partyName || '—'}</span>
+                </div>
+                <div>
+                  <span className="block text-[10px] uppercase text-slate-400 font-semibold">Posting Date</span>
+                  <span className="font-mono text-slate-800">{formatDateIN(inspectedSource.row.entryDate)}</span>
+                </div>
+              </div>
+
+              {inspectedSource.source.sourceRecord && (
+                <div className="border border-slate-200 rounded-lg p-3 space-y-2">
+                  <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    Source Transaction Summary
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                    {inspectedSource.source.categoryKey === 'CUSTOMER_RECEIPT' && (
+                      <>
+                        <div><span className="text-slate-500">Receipt #:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceRecord.receiptNumber || inspectedSource.source.sourceRecord.id}</span></div>
+                        <div><span className="text-slate-500">Customer:</span> <span className="font-semibold">{inspectedSource.source.sourceRecord.customerName || '—'}</span></div>
+                        <div><span className="text-slate-500">Milestone / Invoice:</span> <span>{inspectedSource.source.sourceRecord.invoiceNumber || inspectedSource.source.sourceRecord.milestone || '—'}</span></div>
+                        <div><span className="text-slate-500">Mode / Ref:</span> <span>{inspectedSource.source.sourceRecord.paymentMode || '—'} {inspectedSource.source.sourceRecord.transactionReference ? `(${inspectedSource.source.sourceRecord.transactionReference})` : ''}</span></div>
+                      </>
+                    )}
+                    {inspectedSource.source.categoryKey === 'VENDOR_PAYMENT' && (
+                      <>
+                        <div><span className="text-slate-500">Payment #:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceRecord.paymentNumber}</span></div>
+                        <div><span className="text-slate-500">Vendor:</span> <span className="font-semibold">{inspectedSource.source.sourceRecord.vendorName}</span></div>
+                        <div><span className="text-slate-500">Bill #:</span> <span className="font-mono">{inspectedSource.source.sourceRecord.billNumber || inspectedSource.source.sourceRecord.billId}</span></div>
+                        <div><span className="text-slate-500">Net Paid / TDS:</span> <span className="font-mono">{formatINR(inspectedSource.source.sourceRecord.netPaid)} / TDS {formatINR(inspectedSource.source.sourceRecord.tdsDeducted)}</span></div>
+                      </>
+                    )}
+                    {(inspectedSource.source.categoryKey === 'EXPENSE_PAYMENT' || inspectedSource.source.categoryKey === 'REIMBURSEMENT') && (
+                      <>
+                        <div><span className="text-slate-500">Expense #:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceRecord.expenseNumber}</span></div>
+                        <div><span className="text-slate-500">Category:</span> <span className="font-semibold">{inspectedSource.source.sourceRecord.category}</span></div>
+                        <div><span className="text-slate-500">{inspectedSource.source.categoryKey === 'REIMBURSEMENT' ? 'Employee:' : 'Payee / Vendor:'}</span> <span>{inspectedSource.source.sourceRecord.employeeName || inspectedSource.source.sourceRecord.vendorName || '—'}</span></div>
+                        <div><span className="text-slate-500">Status / Mode:</span> <span>{inspectedSource.source.sourceRecord.status} · {inspectedSource.source.sourceRecord.paymentMode}</span></div>
+                      </>
+                    )}
+                    {inspectedSource.source.categoryKey === 'CONTRA_TRANSFER' && (
+                      <>
+                        <div><span className="text-slate-500">Transfer #:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceRecord.transferNumber}</span></div>
+                        <div><span className="text-slate-500">Mode / Ref:</span> <span>{inspectedSource.source.sourceRecord.mode}{inspectedSource.source.sourceRecord.referenceNo ? ` · ${inspectedSource.source.sourceRecord.referenceNo}` : ''}</span></div>
+                        <div><span className="text-slate-500">From:</span> <span className="text-rose-700 font-medium">{inspectedSource.source.sourceRecord.fromAccountName}</span></div>
+                        <div><span className="text-slate-500">To:</span> <span className="text-emerald-700 font-medium">{inspectedSource.source.sourceRecord.toAccountName}</span></div>
+                      </>
+                    )}
+                    {(inspectedSource.source.categoryKey === 'SALES_INVOICE' || inspectedSource.source.categoryKey === 'VENDOR_SALES_INVOICE' || inspectedSource.source.categoryKey === 'VENDOR_SALES_RECEIPT') && (
+                      <>
+                        <div><span className="text-slate-500">Invoice #:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceRecord.invoiceNumber}</span></div>
+                        <div><span className="text-slate-500">Party:</span> <span className="font-semibold">{inspectedSource.source.sourceRecord.customerName || inspectedSource.source.sourceRecord.vendorName}</span></div>
+                        <div><span className="text-slate-500">Total Amount:</span> <span className="font-mono">{formatINR(inspectedSource.source.sourceRecord.totalAmount)}</span></div>
+                        <div><span className="text-slate-500">Status:</span> <span>{inspectedSource.source.sourceRecord.status}</span></div>
+                      </>
+                    )}
+                    {(inspectedSource.source.categoryKey === 'SALES_RETURN' || inspectedSource.source.categoryKey === 'PURCHASE_RETURN') && (
+                      <>
+                        <div><span className="text-slate-500">Return #:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceRecord.returnNumber}</span></div>
+                        <div><span className="text-slate-500">Document #:</span> <span className="font-mono">{inspectedSource.source.sourceRecord.invoiceNumber || inspectedSource.source.sourceRecord.poNumber || '—'}</span></div>
+                        <div><span className="text-slate-500">Settlement:</span> <span>{inspectedSource.source.sourceRecord.settlementMode}</span></div>
+                        <div><span className="text-slate-500">Refund / Total:</span> <span className="font-mono">{formatINR(inspectedSource.source.sourceRecord.refundAmount || inspectedSource.source.sourceRecord.totalAmount)}</span></div>
+                      </>
+                    )}
+                    {inspectedSource.source.categoryKey === 'ASSET' && (
+                      <>
+                        <div><span className="text-slate-500">Asset Code:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceRecord.assetCode}</span></div>
+                        <div><span className="text-slate-500">Asset Name:</span> <span className="font-semibold">{inspectedSource.source.sourceRecord.name}</span></div>
+                        <div><span className="text-slate-500">Category:</span> <span>{inspectedSource.source.sourceRecord.category}</span></div>
+                        <div><span className="text-slate-500">Cost / Book Value:</span> <span className="font-mono">{formatINR(inspectedSource.source.sourceRecord.purchaseCost)} / {formatINR(inspectedSource.source.sourceRecord.bookValue)}</span></div>
+                      </>
+                    )}
+                    {inspectedSource.source.categoryKey === 'VENDOR_BILL' && (
+                      <>
+                        <div><span className="text-slate-500">Bill #:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceRecord.billNumber}</span></div>
+                        <div><span className="text-slate-500">Vendor:</span> <span className="font-semibold">{inspectedSource.source.sourceRecord.vendorName}</span></div>
+                        <div><span className="text-slate-500">Total Amount:</span> <span className="font-mono">{formatINR(inspectedSource.source.sourceRecord.totalAmount)}</span></div>
+                        <div><span className="text-slate-500">Status:</span> <span>{inspectedSource.source.sourceRecord.status}</span></div>
+                      </>
+                    )}
+                    {inspectedSource.source.categoryKey === 'TDS_CHALLAN' && (
+                      <>
+                        <div><span className="text-slate-500">Challan #:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceRecord.challanNo || '—'}</span></div>
+                        <div><span className="text-slate-500">Section:</span> <span>{inspectedSource.source.sourceRecord.section}</span></div>
+                        <div><span className="text-slate-500">Party:</span> <span>{inspectedSource.source.sourceRecord.partyName}</span></div>
+                        <div><span className="text-slate-500">TDS Amount:</span> <span className="font-mono">{formatINR(inspectedSource.source.sourceRecord.tdsAmount)}</span></div>
+                      </>
+                    )}
+                    {inspectedSource.source.categoryKey === 'REVERSAL' && (
+                      <>
+                        <div><span className="text-slate-500">Original Voucher:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceRecord.entryNumber}</span></div>
+                        <div><span className="text-slate-500">Original Date:</span> <span className="font-mono">{formatDateIN(inspectedSource.source.sourceRecord.entryDate)}</span></div>
+                        <div className="sm:col-span-2"><span className="text-slate-500">Narration:</span> <span>{inspectedSource.source.sourceRecord.narration}</span></div>
+                      </>
+                    )}
+                    {inspectedSource.source.categoryKey === 'PAYROLL' && (
+                      <>
+                        <div><span className="text-slate-500">Pay Period:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceReference || '—'}</span></div>
+                        <div><span className="text-slate-500">Employee:</span> <span>{inspectedSource.row.partyName || '—'}</span></div>
+                      </>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {inspectedSource.source.journalEntry && (
+                <div className="border border-slate-200 rounded-lg overflow-hidden">
+                  <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                    Double-Entry Journal Posting ({inspectedSource.source.journalEntry.entryNumber})
+                  </div>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-slate-50/70 border-b border-slate-100 text-[10px] uppercase text-slate-500">
+                        <tr>
+                          <th className="py-1.5 px-3">Account</th>
+                          <th className="py-1.5 px-3 text-right">Debit (₹)</th>
+                          <th className="py-1.5 px-3 text-right">Credit (₹)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {(inspectedSource.source.journalEntry.lines || []).map(l => (
+                          <tr key={l.id}>
+                            <td className="py-1.5 px-3">
+                              <span className="font-mono text-slate-500 mr-1.5">{l.accountCode}</span>
+                              <span className="font-medium text-slate-800">{l.accountName}</span>
+                            </td>
+                            <td className="py-1.5 px-3 text-right font-mono tabular-nums text-emerald-700">
+                              {l.debit > 0 ? formatINR(l.debit) : '—'}
+                            </td>
+                            <td className="py-1.5 px-3 text-right font-mono tabular-nums text-rose-700">
+                              {l.credit > 0 ? formatINR(l.credit) : '—'}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 px-4 sm:px-5 py-3 border-t border-slate-100 bg-slate-50 shrink-0">
+              <button
+                type="button"
+                onClick={() => setInspectedSource(null)}
+                className="px-3.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-200/70 rounded-lg cursor-pointer"
+              >
+                Close
+              </button>
+              {inspectedSource.source.targetNav && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nav = inspectedSource.source.targetNav!;
+                    setInspectedSource(null);
+                    if (nav.kind === 'SUBTAB') {
+                      setSubTab(nav.target as any);
+                    } else if (nav.kind === 'FINANCE_TAB' && onNavigateFinanceTab) {
+                      onNavigateFinanceTab(nav.target as FinanceTab);
+                    } else if (nav.kind === 'APP_VIEW' && onNavigateAppView) {
+                      onNavigateAppView(nav.target as AppView);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  <span>{inspectedSource.source.targetNav.label}</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
           </div>
         </div>
       )}

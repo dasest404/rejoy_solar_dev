@@ -106,7 +106,10 @@ export interface LedgerRow {
   journalId: string;
   entryNumber: string;
   entryDate: string;
+  referenceType: string;
+  referenceId: string;
   referenceNumber: string;
+  reversedEntryId?: string | null;
   narration: string;
   partyName: string;
   projectTitle: string;
@@ -181,7 +184,10 @@ export function buildAccountLedger(
         journalId: j.id,
         entryNumber: j.entryNumber,
         entryDate: j.entryDate,
+        referenceType: j.referenceType || '',
+        referenceId: j.referenceId || '',
         referenceNumber: j.referenceNumber || '',
+        reversedEntryId: j.reversedEntryId || null,
         narration: line.description || j.narration || '',
         partyName: line.partyName || '',
         projectTitle: line.projectTitle || '',

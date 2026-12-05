@@ -15997,6 +15997,72 @@ function updateProjectControlCenterPhp($pdo, $projectId, $payload, $actor) {
     ];
 }
 
+// GET /api/projects/search
+if (in_array($cleanPath, ['/projects/search', '/projects/search/'], true) && $method === 'GET') {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: Customers cannot search internal projects.']);
+        exit;
+    }
+
+    $q = strtolower(trim((string)($_GET['q'] ?? '')));
+    $requestedPage = max(1, intval($_GET['page'] ?? 1));
+    $limit = min(50, max(1, intval($_GET['limit'] ?? 20)));
+
+    $whereClauses = [];
+    $params = [];
+    if ($q !== '') {
+        $likeTerm = '%' . $q . '%';
+        $whereClauses[] = "(LOWER(COALESCE(`project_code`, '')) LIKE ? OR LOWER(COALESCE(`title`, '')) LIKE ? OR LOWER(COALESCE(`customer_name`, '')) LIKE ? OR LOWER(COALESCE(`city`, '')) LIKE ? OR LOWER(COALESCE(`site_address`, '')) LIKE ? OR LOWER(COALESCE(`status`, '')) LIKE ? OR LOWER(COALESCE(`id`, '')) LIKE ?)";
+        $params = [$likeTerm, $likeTerm, $likeTerm, $likeTerm, $likeTerm, $likeTerm, $likeTerm];
+    }
+
+    $whereSql = count($whereClauses) > 0 ? ('WHERE ' . implode(' AND ', $whereClauses)) : '';
+    $cntStmt = $pdo->prepare("SELECT COUNT(*) FROM `solar_projects` $whereSql");
+    $cntStmt->execute($params);
+    $total = intval($cntStmt->fetchColumn() ?: 0);
+    $totalPages = max(1, (int)ceil($total / $limit));
+    $safePage = min($requestedPage, $totalPages);
+    $offset = ($safePage - 1) * $limit;
+
+    $stmt = $pdo->prepare("SELECT `id`, `project_code`, `customer_id`, `customer_name`, `title`, `capacity_kw`, `total_value`, `status`, `city`, `site_address`, `created_at` FROM `solar_projects` $whereSql ORDER BY `created_at` DESC, `id` DESC LIMIT $limit OFFSET $offset");
+    $stmt->execute($params);
+    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $data = array_map(function ($r) {
+        return [
+            'id' => $r['id'],
+            'projectCode' => $r['project_code'] ?? '',
+            'customerId' => $r['customer_id'] ?? '',
+            'customerName' => $r['customer_name'] ?? '',
+            'title' => $r['title'] ?? '',
+            'capacityKw' => floatval($r['capacity_kw'] ?? 0),
+            'totalValue' => floatval($r['total_value'] ?? 0),
+            'status' => $r['status'] ?? 'Survey',
+            'city' => $r['city'] ?? '',
+            'siteAddress' => $r['site_address'] ?? '',
+            'createdAt' => $r['created_at'] ?? null
+        ];
+    }, $rows);
+
+    http_response_code(200);
+    echo json_encode([
+        'success' => true,
+        'count' => count($data),
+        'data' => $data,
+        'pagination' => [
+            'page' => $safePage,
+            'limit' => $limit,
+            'total' => $total,
+            'totalPages' => $totalPages,
+            'hasMore' => ($offset + count($data)) < $total
+        ]
+    ]);
+    exit;
+}
+
 // GET|POST /api/projects
 if (in_array($cleanPath, ['/projects', '/projects/'], true)) {
     $pdo = getDbConnection($dbConfig);

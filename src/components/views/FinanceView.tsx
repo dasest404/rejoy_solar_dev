@@ -46,7 +46,8 @@ export const FinanceView: React.FC = () => {
     triggerRefresh,
     refreshTrigger,
     activeFinanceTab,
-    setActiveFinanceTab
+    setActiveFinanceTab,
+    setActiveView
   } = useApp();
   const { isAdmin, currentRole, hasPermission, canEditFinancials } = useAuth();
 
@@ -307,8 +308,17 @@ export const FinanceView: React.FC = () => {
           {effectiveTab === 'banking' && (
             <CashBankTab
               workspace={workspace}
+              payments={payments}
+              expenses={expenses}
+              salesInvoices={salesInvoices}
+              vendorSalesInvoices={vendorSalesInvoices}
+              purchaseOrders={purchaseOrders}
+              salesReturns={salesReturns}
+              purchaseReturns={purchaseReturns}
               canManage={isPrivilegedFinance || hasPermission('finance.banking')}
               onRefresh={refreshAll}
+              onNavigateFinanceTab={setActiveFinanceTab}
+              onNavigateAppView={setActiveView}
               showToast={showToast}
             />
           )}
