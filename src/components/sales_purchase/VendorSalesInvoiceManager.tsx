@@ -5,11 +5,14 @@ import { storageService } from '../../services/storage';
 import {
   BankAccount,
   ProductItem,
+  ProductPackage,
+  ProductPackageItem,
   Vendor,
   VendorSalesDiscountType,
   VendorSalesInvoice,
   VendorSalesInvoiceStatus,
-  VendorSalesLineItem
+  VendorSalesLineItem,
+  Warehouse
 } from '../../types/solar';
 import {
   computeVendorSalesInvoiceTotals,
@@ -18,6 +21,15 @@ import {
   resolveStateNameAndCode,
   roundCurrency
 } from '../../utils/gstTaxUtils';
+import {
+  computePriceForUnit,
+  convertToBaseQuantity,
+  formatStockQty,
+  getAvailableUnitsForProduct,
+  getProductBaseUnit,
+  roundStockInternal
+} from '../../utils/units';
+import { ProductPackagesModal } from './ProductPackagesModal';
 import { numberToIndianWords } from '../../utils/indianNumberWords';
 import { downloadVendorSalesInvoicePdf } from '../../utils/vendorSalesInvoicePdf';
 import { PrintPortal, triggerSafeWindowPrint } from '../common/PrintPortal';
@@ -35,6 +47,7 @@ import {
   FileText,
   IndianRupee,
   Landmark,
+  Layers,
   Loader2,
   Package,
   Plus,
@@ -51,10 +64,16 @@ type StatusFilter = 'ALL' | VendorSalesInvoiceStatus;
 interface DraftLineItem {
   id: string;
   productId?: string;
+  packageId?: string;
+  isPackage?: boolean;
+  packageComponents?: ProductPackageItem[];
   description: string;
   hsnCode: string;
   quantity: number;
   unit: string;
+  baseQuantity?: number;
+  baseUnit?: string;
+  conversionFactor?: number;
   rate: number;
   discountType: VendorSalesDiscountType;
   discountValue: number;
@@ -169,6 +188,7 @@ export const VendorSalesInvoiceManager: React.FC = () => {
 
   // Modal states
   const [isEditorOpen, setIsEditorOpen] = useState(false);
+  const [isPackagesModalOpen, setIsPackagesModalOpen] = useState(false);
   const [editingInvoiceId, setEditingInvoiceId] = useState<string | null>(null);
   const [viewingInvoiceId, setViewingInvoiceId] = useState<string | null>(null);
   const [paymentInvoiceId, setPaymentInvoiceId] = useState<string | null>(null);
@@ -183,6 +203,7 @@ export const VendorSalesInvoiceManager: React.FC = () => {
   // Create / Edit Form state
   const [formInvoiceNumber, setFormInvoiceNumber] = useState('');
   const [formVendorId, setFormVendorId] = useState('');
+  const [formWarehouseId, setFormWarehouseId] = useState('');
   const [formInvoiceDate, setFormInvoiceDate] = useState(new Date().toISOString().slice(0, 10));
   const [formDueDate, setFormDueDate] = useState(
     new Date(Date.now() + 15 * 86400000).toISOString().slice(0, 10)
@@ -197,7 +218,9 @@ export const VendorSalesInvoiceManager: React.FC = () => {
   const [formBankAccountId, setFormBankAccountId] = useState('');
 
   // Line Item Draft Builder controls
+  const [draftItemMode, setDraftItemMode] = useState<'PRODUCT' | 'PACKAGE'>('PRODUCT');
   const [draftProductId, setDraftProductId] = useState('');
+  const [draftPackageId, setDraftPackageId] = useState('');
   const [draftDesc, setDraftDesc] = useState('');
   const [draftHsn, setDraftHsn] = useState('85414011');
   const [draftQty, setDraftQty] = useState<number>(1);
@@ -222,6 +245,14 @@ export const VendorSalesInvoiceManager: React.FC = () => {
   const invoices = useMemo(() => storageService.getVendorSalesInvoices(), [refreshTrigger, syncTick]);
   const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger, syncTick]);
   const products = useMemo(() => storageService.getProducts(), [refreshTrigger, syncTick]);
+  const productPackages = useMemo<ProductPackage[]>(
+    () => storageService.getProductPackages(),
+    [refreshTrigger, syncTick]
+  );
+  const warehouses = useMemo<Warehouse[]>(
+    () => storageService.getWarehouses(),
+    [refreshTrigger, syncTick]
+  );
   const settings = useMemo(() => storageService.getSettings(), [refreshTrigger, syncTick]);
 
   const activeBankAccounts = useMemo(
@@ -237,7 +268,8 @@ export const VendorSalesInvoiceManager: React.FC = () => {
     try {
       const [, banks] = await Promise.all([
         storageService.fetchVendorSalesInvoicesAsync(),
-        storageService.fetchAccountingBankAccountsAsync().catch(() => [])
+        storageService.fetchAccountingBankAccountsAsync().catch(() => []),
+        storageService.fetchProductPackagesAsync().catch(() => [])
       ]);
       if (Array.isArray(banks)) setBankAccounts(banks);
       triggerRefresh();
@@ -280,14 +312,66 @@ export const VendorSalesInvoiceManager: React.FC = () => {
     return computeVendorSalesInvoiceTotals(formItems, supplyInfo.supplyType);
   }, [formItems, supplyInfo.supplyType]);
 
+  const getProductAvailableStock = (prod: ProductItem | undefined, whId: string): number => {
+    if (!prod) return 0;
+    if (whId && prod.warehouseStocks && Object.keys(prod.warehouseStocks).length > 0) {
+      return Number(prod.warehouseStocks[whId] ?? 0);
+    }
+    return Number(prod.currentStock || 0);
+  };
+
+  const getPackageAvailableQty = (pkg: ProductPackage | undefined, whId: string): number => {
+    if (!pkg || !Array.isArray(pkg.items) || pkg.items.length === 0) return 0;
+    let minQty = Infinity;
+    for (const comp of pkg.items) {
+      const prod = products.find(p => p.id === comp.productId);
+      const avail = getProductAvailableStock(prod, whId);
+      const baseNeed = Number(comp.baseQuantity || comp.quantity || 0);
+      if (baseNeed <= 0) continue;
+      const ratio = Math.floor((avail / baseNeed) * 10000) / 10000;
+      minQty = Math.min(minQty, ratio);
+    }
+    return Number.isFinite(minQty) ? Math.max(0, roundStockInternal(minQty)) : 0;
+  };
+
+  const draftSelectedProduct = useMemo(
+    () => products.find(p => p.id === draftProductId) || null,
+    [products, draftProductId]
+  );
+
+  const draftSelectedPackage = useMemo(
+    () => productPackages.find(p => p.id === draftPackageId) || null,
+    [productPackages, draftPackageId]
+  );
+
+  const draftUnitConversion = useMemo(() => {
+    if (!draftSelectedProduct) return null;
+    return convertToBaseQuantity(draftQty, draftUnit, draftSelectedProduct);
+  }, [draftSelectedProduct, draftQty, draftUnit]);
+
   const draftPreview = useMemo(() => {
     return computeVendorSalesLineItem(
       {
-        productId: draftProductId || undefined,
+        productId: draftItemMode === 'PRODUCT' ? draftProductId || undefined : undefined,
+        packageId: draftItemMode === 'PACKAGE' ? draftPackageId || undefined : undefined,
+        isPackage: draftItemMode === 'PACKAGE' && Boolean(draftPackageId),
+        packageComponents: draftItemMode === 'PACKAGE' ? draftSelectedPackage?.items : undefined,
         description: draftDesc,
         hsnCode: draftHsn,
         quantity: draftQty,
         unit: draftUnit,
+        baseQuantity:
+          draftItemMode === 'PRODUCT' && draftSelectedProduct
+            ? draftUnitConversion?.baseQty
+            : roundStockInternal(draftQty),
+        baseUnit:
+          draftItemMode === 'PRODUCT' && draftSelectedProduct
+            ? draftUnitConversion?.baseUnit
+            : draftUnit,
+        conversionFactor:
+          draftItemMode === 'PRODUCT' && draftSelectedProduct
+            ? draftUnitConversion?.conversionFactor
+            : 1,
         rate: draftRate,
         discountType: draftDiscountType,
         discountValue: draftDiscountVal,
@@ -296,7 +380,12 @@ export const VendorSalesInvoiceManager: React.FC = () => {
       supplyInfo.supplyType
     );
   }, [
+    draftItemMode,
     draftProductId,
+    draftPackageId,
+    draftSelectedPackage,
+    draftSelectedProduct,
+    draftUnitConversion,
     draftDesc,
     draftHsn,
     draftQty,
@@ -390,7 +479,9 @@ export const VendorSalesInvoiceManager: React.FC = () => {
 
   // Reset line item draft inputs
   const resetDraftLineBuilder = () => {
+    setDraftItemMode('PRODUCT');
     setDraftProductId('');
+    setDraftPackageId('');
     setDraftDesc('');
     setDraftHsn('85414011');
     setDraftQty(1);
@@ -409,6 +500,8 @@ export const VendorSalesInvoiceManager: React.FC = () => {
     const today = new Date().toISOString().slice(0, 10);
     const defaultDue = new Date(Date.now() + 15 * 86400000).toISOString().slice(0, 10);
     setFormVendorId('');
+    const defaultWh = warehouses.find(w => w.isDefault && w.status === 'ACTIVE') || warehouses[0];
+    setFormWarehouseId(defaultWh?.id || '');
     setFormInvoiceDate(today);
     setFormDueDate(defaultDue);
     setFormPaymentTerms('Net 15 Days');
@@ -443,6 +536,8 @@ export const VendorSalesInvoiceManager: React.FC = () => {
     setEditingInvoiceId(invoice.id);
     setFormInvoiceNumber(invoice.invoiceNumber);
     setFormVendorId(invoice.vendorId);
+    const defaultWh = warehouses.find(w => w.isDefault && w.status === 'ACTIVE') || warehouses[0];
+    setFormWarehouseId(invoice.warehouseId || defaultWh?.id || '');
     setFormInvoiceDate(invoice.invoiceDate || new Date().toISOString().slice(0, 10));
     setFormDueDate(invoice.dueDate || new Date(Date.now() + 15 * 86400000).toISOString().slice(0, 10));
     setFormPaymentTerms(invoice.paymentTerms || 'Net 15 Days');
@@ -458,10 +553,16 @@ export const VendorSalesInvoiceManager: React.FC = () => {
       (invoice.items || []).map((it, idx) => ({
         id: it.id || `vsli-${Date.now()}-${idx}`,
         productId: it.productId,
+        packageId: it.packageId,
+        isPackage: Boolean(it.isPackage || it.packageId),
+        packageComponents: Array.isArray(it.packageComponents) ? it.packageComponents : undefined,
         description: it.description,
         hsnCode: it.hsnCode || '',
         quantity: Number(it.quantity || 0),
         unit: it.unit || 'NOS',
+        baseQuantity: it.baseQuantity ?? Number(it.quantity || 0),
+        baseUnit: it.baseUnit || it.unit || 'NOS',
+        conversionFactor: it.conversionFactor ?? 1,
         rate: Number(it.rate || 0),
         discountType: it.discountType === 'FLAT' ? 'FLAT' : 'PERCENT',
         discountValue: Number(it.discountValue || 0),
@@ -495,9 +596,10 @@ export const VendorSalesInvoiceManager: React.FC = () => {
     if (!prodId) return;
     const prod: ProductItem | undefined = products.find(p => p.id === prodId);
     if (!prod) return;
+    const baseU = getProductBaseUnit(prod);
     setDraftDesc(prod.name);
     setDraftHsn(prod.hsnCode || '85414011');
-    setDraftUnit(prod.unit || 'NOS');
+    setDraftUnit(baseU);
     setDraftRate(Number(prod.sellingPrice || prod.unitPrice || 0));
     const rate =
       prod.gstRate !== undefined && prod.gstRate !== null && Number.isFinite(Number(prod.gstRate))
@@ -507,7 +609,38 @@ export const VendorSalesInvoiceManager: React.FC = () => {
     setDraftCustomGst(!STANDARD_GST_RATES.includes(rate));
   };
 
+  const handleDraftUnitChange = (nextUnit: string) => {
+    setDraftUnit(nextUnit);
+    if (!draftProductId) return;
+    const prod = products.find(p => p.id === draftProductId);
+    if (!prod) return;
+    const baseU = getProductBaseUnit(prod);
+    const basePrice = Number(prod.sellingPrice || prod.unitPrice || 0);
+    setDraftRate(computePriceForUnit(basePrice, baseU, nextUnit, prod.unitConversions));
+  };
+
+  const handleDraftPackageChange = (pkgId: string) => {
+    setDraftPackageId(pkgId);
+    if (!pkgId) return;
+    const pkg = productPackages.find(p => p.id === pkgId);
+    if (!pkg) return;
+    setDraftDesc(pkg.name);
+    setDraftHsn(pkg.hsnCode || '85414011');
+    setDraftUnit(pkg.packageUnit || 'SET');
+    setDraftRate(Number(pkg.sellingPrice || 0));
+    const rate =
+      pkg.gstRate !== undefined && pkg.gstRate !== null && Number.isFinite(Number(pkg.gstRate))
+        ? Number(pkg.gstRate)
+        : 18;
+    setDraftGstRate(rate);
+    setDraftCustomGst(!STANDARD_GST_RATES.includes(rate));
+  };
+
   const handleAddDraftItem = () => {
+    if (draftItemMode === 'PACKAGE' && !draftPackageId) {
+      showToast('Select a Product Package bundle to add.', 'warning');
+      return;
+    }
     if (!draftDesc.trim()) {
       showToast('Enter a product or service description.', 'warning');
       return;
@@ -525,13 +658,58 @@ export const VendorSalesInvoiceManager: React.FC = () => {
       return;
     }
 
+    let baseQuantity = roundStockInternal(draftQty);
+    let baseUnit = draftUnit.trim() || 'NOS';
+    let conversionFactor = 1;
+    let packageComponents: ProductPackageItem[] | undefined;
+
+    if (draftItemMode === 'PACKAGE') {
+      const pkg = productPackages.find(p => p.id === draftPackageId);
+      if (!pkg) {
+        showToast('Selected Product Package was not found.', 'error');
+        return;
+      }
+      packageComponents = pkg.items;
+    } else if (draftProductId) {
+      const prod = products.find(p => p.id === draftProductId);
+      if (prod) {
+        const conv = convertToBaseQuantity(draftQty, draftUnit, prod);
+        if (!conv.isCompatible) {
+          showToast(
+            `Unit "${draftUnit}" is incompatible with base unit "${conv.baseUnit}" for ${prod.name}.`,
+            'warning'
+          );
+          return;
+        }
+        if (
+          prod.allowFractionalSale === false &&
+          Math.abs(conv.baseQty - Math.round(conv.baseQty)) > 0.0001
+        ) {
+          showToast(
+            `Fractional sales are disabled for ${prod.name} (base unit: ${conv.baseUnit}).`,
+            'warning'
+          );
+          return;
+        }
+        baseQuantity = conv.baseQty;
+        baseUnit = conv.baseUnit;
+        conversionFactor = conv.conversionFactor;
+      }
+    }
+
     const newItem: DraftLineItem = {
       id: `vsli-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-      productId: draftProductId || undefined,
+      productId: draftItemMode === 'PRODUCT' ? draftProductId || undefined : undefined,
+      packageId: draftItemMode === 'PACKAGE' ? draftPackageId || undefined : undefined,
+      isPackage: draftItemMode === 'PACKAGE',
+      packageComponents,
       description: draftDesc.trim(),
       hsnCode: draftHsn.trim(),
       quantity: Number(draftQty),
       unit: draftUnit.trim() || 'NOS',
+      baseQuantity,
+      baseUnit,
+      conversionFactor,
       rate: Number(draftRate),
       discountType: draftDiscountType,
       discountValue: Math.max(0, Number(draftDiscountVal) || 0),
@@ -543,7 +721,29 @@ export const VendorSalesInvoiceManager: React.FC = () => {
 
   const handleUpdateLineItem = (index: number, patch: Partial<DraftLineItem>) => {
     setFormItems(prev =>
-      prev.map((item, idx) => (idx === index ? { ...item, ...patch } : item))
+      prev.map((item, idx) => {
+        if (idx !== index) return item;
+        const merged: DraftLineItem = { ...item, ...patch };
+        if (merged.productId && !merged.isPackage) {
+          const prod = products.find(p => p.id === merged.productId);
+          if (prod) {
+            if (patch.unit !== undefined && patch.unit !== item.unit) {
+              const baseU = getProductBaseUnit(prod);
+              const basePrice = Number(prod.sellingPrice || prod.unitPrice || 0);
+              merged.rate = computePriceForUnit(basePrice, baseU, patch.unit, prod.unitConversions);
+            }
+            const conv = convertToBaseQuantity(merged.quantity, merged.unit, prod);
+            merged.baseQuantity = conv.baseQty;
+            merged.baseUnit = conv.baseUnit;
+            merged.conversionFactor = conv.conversionFactor;
+          }
+        } else {
+          merged.baseQuantity = roundStockInternal(merged.quantity);
+          merged.baseUnit = merged.unit;
+          merged.conversionFactor = 1;
+        }
+        return merged;
+      })
     );
   };
 
@@ -582,11 +782,93 @@ export const VendorSalesInvoiceManager: React.FC = () => {
         showToast(msg, 'warning');
         return;
       }
+      if (it.productId && !it.isPackage) {
+        const prod = products.find(p => p.id === it.productId);
+        if (prod) {
+          const conv = convertToBaseQuantity(it.quantity, it.unit, prod);
+          if (!conv.isCompatible) {
+            const msg = `Line #${i + 1}: Unit "${it.unit}" is incompatible with "${prod.name}" base unit "${conv.baseUnit}".`;
+            setEditorError(msg);
+            showToast(msg, 'warning');
+            return;
+          }
+          if (
+            prod.allowFractionalSale === false &&
+            Math.abs(conv.baseQty - Math.round(conv.baseQty)) > 0.0001
+          ) {
+            const msg = `Line #${i + 1}: "${prod.name}" does not allow fractional quantities in ${conv.baseUnit}.`;
+            setEditorError(msg);
+            showToast(msg, 'warning');
+            return;
+          }
+        }
+      }
     }
 
     const editingTarget = editingInvoiceId
       ? invoices.find(inv => inv.id === editingInvoiceId)
       : undefined;
+
+    // Pre-submit atomic stock check when issuing (non-DRAFT)
+    if (formStatus !== 'DRAFT') {
+      const requiredByProduct = new Map<string, number>();
+      const addNeed = (pid: string, qtyBase: number) => {
+        if (!pid || qtyBase <= 0) return;
+        requiredByProduct.set(pid, roundStockInternal((requiredByProduct.get(pid) || 0) + qtyBase));
+      };
+      for (const it of formItems) {
+        if (it.isPackage && Array.isArray(it.packageComponents) && it.packageComponents.length > 0) {
+          for (const comp of it.packageComponents) {
+            const compBase = Number(comp.baseQuantity || comp.quantity || 0);
+            addNeed(comp.productId, roundStockInternal(it.quantity * compBase));
+          }
+        } else if (it.productId) {
+          const prod = products.find(p => p.id === it.productId);
+          const conv = convertToBaseQuantity(it.quantity, it.unit, prod);
+          addNeed(it.productId, conv.baseQty);
+        }
+      }
+
+      const prevByProduct = new Map<string, number>();
+      if (editingTarget && editingTarget.status !== 'DRAFT') {
+        const sameWh = !editingTarget.warehouseId || !formWarehouseId || editingTarget.warehouseId === formWarehouseId;
+        if (sameWh) {
+          for (const oldIt of editingTarget.items || []) {
+            if (oldIt.isPackage && Array.isArray(oldIt.packageComponents)) {
+              for (const comp of oldIt.packageComponents) {
+                const cBase = Number(comp.baseQuantity || comp.quantity || 0);
+                prevByProduct.set(
+                  comp.productId,
+                  roundStockInternal((prevByProduct.get(comp.productId) || 0) + Number(oldIt.quantity || 0) * cBase)
+                );
+              }
+            } else if (oldIt.productId) {
+              const prod = products.find(p => p.id === oldIt.productId);
+              const oldBase = oldIt.baseQuantity ?? convertToBaseQuantity(Number(oldIt.quantity || 0), oldIt.unit, prod).baseQty;
+              prevByProduct.set(
+                oldIt.productId,
+                roundStockInternal((prevByProduct.get(oldIt.productId) || 0) + Number(oldBase || 0))
+              );
+            }
+          }
+        }
+      }
+
+      for (const [pid, needed] of requiredByProduct.entries()) {
+        const prod = products.find(p => p.id === pid);
+        if (!prod) continue;
+        const baseU = getProductBaseUnit(prod);
+        const precision = prod.quantityPrecision ?? 3;
+        const availNow = getProductAvailableStock(prod, formWarehouseId);
+        const effectiveAvail = roundStockInternal(availNow + (prevByProduct.get(pid) || 0));
+        if (needed > effectiveAvail + 0.0001) {
+          const msg = `Insufficient stock for "${prod.name}" (${prod.sku}): needs ${formatStockQty(needed, precision)} ${baseU}, available ${formatStockQty(effectiveAvail, precision)} ${baseU}.`;
+          setEditorError(msg);
+          showToast(msg, 'error');
+          return;
+        }
+      }
+    }
 
     let initialPaidAmount = 0;
     if (!editingInvoiceId && formStatus !== 'DRAFT' && formInitialSettlement !== 'UNPAID') {
@@ -624,6 +906,7 @@ export const VendorSalesInvoiceManager: React.FC = () => {
       vendorEmail: selectedVendor.email,
       companyState: supplyInfo.companyStateName,
       supplyType: supplyInfo.supplyType,
+      warehouseId: formWarehouseId || undefined,
       invoiceDate: formInvoiceDate,
       dueDate: formDueDate,
       paymentTerms: formPaymentTerms.trim() || 'Net 15 Days',
@@ -794,7 +1077,15 @@ export const VendorSalesInvoiceManager: React.FC = () => {
           </div>
         </div>
 
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0 flex-wrap">
+          <button
+            type="button"
+            onClick={() => setIsPackagesModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700 cursor-pointer"
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>Product Packages ({productPackages.length})</span>
+          </button>
           <button
             type="button"
             onClick={() => syncFromMySql(false)}
@@ -1297,7 +1588,7 @@ export const VendorSalesInvoiceManager: React.FC = () => {
                     ))}
                   </select>
 
-                  <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-3 text-xs space-y-1">
+                  <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-3 text-xs space-y-2">
                     <div className="font-bold text-amber-900 flex items-center justify-between">
                       <span>GST Jurisdiction Determination</span>
                       <span className="font-mono text-[11px]">
@@ -1311,6 +1602,25 @@ export const VendorSalesInvoiceManager: React.FC = () => {
                         : 'Select Vendor'}
                       )
                     </div>
+                    {warehouses.length > 0 && (
+                      <div className="pt-1 border-t border-amber-200/80">
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                          Dispatch Warehouse (Stock Deduction)
+                        </label>
+                        <select
+                          value={formWarehouseId}
+                          onChange={e => setFormWarehouseId(e.target.value)}
+                          className="w-full px-2.5 py-1.5 text-xs bg-white border border-amber-300 rounded-lg"
+                        >
+                          <option value="">-- Default / All Warehouses --</option>
+                          {warehouses.map(w => (
+                            <option key={w.id} value={w.id}>
+                              {w.name} ({w.code}){w.isDefault ? ' ★' : ''}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
                   </div>
                 </div>
 
@@ -1379,31 +1689,89 @@ export const VendorSalesInvoiceManager: React.FC = () => {
                 <div className="flex items-center justify-between flex-wrap gap-2">
                   <span className="text-xs font-bold text-slate-800 flex items-center gap-1.5">
                     <Package className="w-4 h-4 text-amber-600" />
-                    Add Product / Service Line Item
+                    Add Product / Package Bundle / Service Line Item
                   </span>
-                  <span className="text-[11px] text-slate-500">
-                    Quick-fill from Master Product Catalog or enter custom service description
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <div className="inline-flex rounded-lg bg-slate-200/80 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDraftItemMode('PRODUCT');
+                          setDraftPackageId('');
+                        }}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                          draftItemMode === 'PRODUCT'
+                            ? 'bg-white text-slate-900 shadow-2xs'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        Product / Service
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDraftItemMode('PACKAGE');
+                          setDraftProductId('');
+                        }}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                          draftItemMode === 'PACKAGE'
+                            ? 'bg-indigo-600 text-white shadow-2xs'
+                            : 'text-slate-600'
+                        }`}
+                      >
+                        Product Package ({productPackages.filter(p => p.isActive).length})
+                      </button>
+                    </div>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-                  <div className="sm:col-span-4">
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                      Catalog Product (Optional)
-                    </label>
-                    <select
-                      value={draftProductId}
-                      onChange={e => handleDraftProductChange(e.target.value)}
-                      className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg"
-                    >
-                      <option value="">-- Custom Service / Manual Item --</option>
-                      {products.map(p => (
-                        <option key={p.id} value={p.id}>
-                          {p.name} ({p.sku}) — ₹{(p.sellingPrice || p.unitPrice || 0).toLocaleString('en-IN')}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                  {draftItemMode === 'PRODUCT' ? (
+                    <div className="sm:col-span-4">
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Catalog Product (Optional)
+                      </label>
+                      <select
+                        value={draftProductId}
+                        onChange={e => handleDraftProductChange(e.target.value)}
+                        className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                      >
+                        <option value="">-- Custom Service / Manual Item --</option>
+                        {products.map(p => {
+                          const baseU = getProductBaseUnit(p);
+                          const avail = getProductAvailableStock(p, formWarehouseId);
+                          return (
+                            <option key={p.id} value={p.id}>
+                              {p.name} ({p.sku}) — Stock: {formatStockQty(avail, p.quantityPrecision ?? 3)} {baseU} • ₹{(p.sellingPrice || p.unitPrice || 0).toLocaleString('en-IN')}/{baseU}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                  ) : (
+                    <div className="sm:col-span-4">
+                      <label className="block text-[11px] font-semibold text-indigo-700 mb-1">
+                        Select Product Package Bundle *
+                      </label>
+                      <select
+                        value={draftPackageId}
+                        onChange={e => handleDraftPackageChange(e.target.value)}
+                        className="w-full px-2.5 py-2 text-xs bg-white border border-indigo-300 rounded-lg"
+                      >
+                        <option value="">-- Choose Active Package Bundle --</option>
+                        {productPackages
+                          .filter(pkg => pkg.isActive)
+                          .map(pkg => {
+                            const maxB = getPackageAvailableQty(pkg, formWarehouseId);
+                            return (
+                              <option key={pkg.id} value={pkg.id}>
+                                {pkg.name} ({pkg.sku}) — Buildable: {formatStockQty(maxB, 2)} {pkg.packageUnit} • ₹{Number(pkg.sellingPrice || 0).toLocaleString('en-IN')}
+                              </option>
+                            );
+                          })}
+                      </select>
+                    </div>
+                  )}
 
                   <div className="sm:col-span-5">
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">
@@ -1413,7 +1781,7 @@ export const VendorSalesInvoiceManager: React.FC = () => {
                       type="text"
                       value={draftDesc}
                       onChange={e => setDraftDesc(e.target.value)}
-                      placeholder="Goods or service description"
+                      placeholder="Goods, bundle, or service description"
                       className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg"
                     />
                   </div>
@@ -1437,7 +1805,7 @@ export const VendorSalesInvoiceManager: React.FC = () => {
                     </label>
                     <input
                       type="number"
-                      min={0.01}
+                      min={0.0001}
                       step="any"
                       value={draftQty}
                       onChange={e => setDraftQty(Number(e.target.value))}
@@ -1449,13 +1817,28 @@ export const VendorSalesInvoiceManager: React.FC = () => {
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                       Unit
                     </label>
-                    <input
-                      type="text"
-                      value={draftUnit}
-                      onChange={e => setDraftUnit(e.target.value)}
-                      placeholder="NOS"
-                      className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg"
-                    />
+                    {draftItemMode === 'PRODUCT' && draftSelectedProduct ? (
+                      <select
+                        value={draftUnit}
+                        onChange={e => handleDraftUnitChange(e.target.value)}
+                        className="w-full px-2 py-2 text-xs bg-white border border-slate-300 rounded-lg"
+                      >
+                        {getAvailableUnitsForProduct(draftSelectedProduct).map(opt => (
+                          <option key={opt.unit} value={opt.unit}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        value={draftUnit}
+                        readOnly={draftItemMode === 'PACKAGE'}
+                        onChange={e => setDraftUnit(e.target.value)}
+                        placeholder="NOS"
+                        className="w-full px-2.5 py-2 text-xs bg-white border border-slate-300 rounded-lg read-only:bg-slate-100"
+                      />
+                    )}
                   </div>
 
                   <div className="sm:col-span-2">
@@ -1537,6 +1920,63 @@ export const VendorSalesInvoiceManager: React.FC = () => {
                   </div>
                 </div>
 
+                {/* Live Stock / Package Breakdown Indicator */}
+                {draftItemMode === 'PRODUCT' && draftSelectedProduct && draftUnitConversion && (
+                  <div className="text-[11px] px-3 py-1.5 rounded-lg bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-slate-600">
+                      Base deduction:{' '}
+                      <strong className="font-mono text-slate-900">
+                        {formatStockQty(draftUnitConversion.baseQty, draftSelectedProduct.quantityPrecision ?? 3)}{' '}
+                        {draftUnitConversion.baseUnit}
+                      </strong>
+                      {!draftUnitConversion.isCompatible && (
+                        <span className="ml-2 text-rose-600 font-semibold">Incompatible unit</span>
+                      )}
+                    </span>
+                    {(() => {
+                      const avail = getProductAvailableStock(draftSelectedProduct, formWarehouseId);
+                      const ok = draftUnitConversion.baseQty <= avail + 0.0001;
+                      return (
+                        <span className={`font-mono font-semibold ${ok ? 'text-emerald-700' : 'text-rose-600'}`}>
+                          Available Stock: {formatStockQty(avail, draftSelectedProduct.quantityPrecision ?? 3)}{' '}
+                          {draftUnitConversion.baseUnit}
+                        </span>
+                      );
+                    })()}
+                  </div>
+                )}
+
+                {draftItemMode === 'PACKAGE' && draftSelectedPackage && (
+                  <div className="text-[11px] px-3 py-2 rounded-lg bg-indigo-50/70 border border-indigo-200 space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-indigo-900">
+                      <span>Bundle Components ({draftSelectedPackage.items.length}) — Multiplied by Qty ({draftQty})</span>
+                      <span className="font-mono">
+                        Max Buildable: {formatStockQty(getPackageAvailableQty(draftSelectedPackage, formWarehouseId), 2)} {draftSelectedPackage.packageUnit}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-2 text-[10px] text-indigo-800">
+                      {draftSelectedPackage.items.map((comp, cIdx) => {
+                        const prod = products.find(p => p.id === comp.productId);
+                        const avail = getProductAvailableStock(prod, formWarehouseId);
+                        const totalNeed = roundStockInternal(draftQty * Number(comp.baseQuantity || comp.quantity || 0));
+                        const short = totalNeed > avail + 0.0001;
+                        return (
+                          <span
+                            key={`${comp.productId}-${cIdx}`}
+                            className={`px-2 py-0.5 rounded border ${
+                              short
+                                ? 'bg-rose-50 border-rose-200 text-rose-700'
+                                : 'bg-white border-indigo-200 text-indigo-800'
+                            }`}
+                          >
+                            {comp.productName}: {formatStockQty(totalNeed, 3)} {comp.baseUnit || comp.unit} (Avail: {formatStockQty(avail, 3)})
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80 text-[11px] text-slate-600">
                   <div className="font-mono tabular-nums">
                     Line Preview: Taxable {fmtCurrency(draftPreview.taxableAmount)} + Tax{' '}
@@ -1563,7 +2003,7 @@ export const VendorSalesInvoiceManager: React.FC = () => {
                       <th className="p-2.5 min-w-[200px]">Description</th>
                       <th className="p-2.5">HSN/SAC</th>
                       <th className="p-2.5 w-20">Qty</th>
-                      <th className="p-2.5 w-20">Unit</th>
+                      <th className="p-2.5 w-28">Unit</th>
                       <th className="p-2.5 w-28 text-right">Rate (₹)</th>
                       <th className="p-2.5 w-28">Discount</th>
                       <th className="p-2.5 w-20 text-center">GST %</th>
@@ -1579,7 +2019,7 @@ export const VendorSalesInvoiceManager: React.FC = () => {
                     {formItems.length === 0 ? (
                       <tr>
                         <td colSpan={12} className="p-6 text-center text-slate-400">
-                          No line items added yet. Use the form above to add goods or services.
+                          No line items added yet. Use the form above to add goods, packages, or services.
                         </td>
                       </tr>
                     ) : (
@@ -1587,6 +2027,16 @@ export const VendorSalesInvoiceManager: React.FC = () => {
                         const computed: VendorSalesLineItem =
                           liveTotals.items[idx] ||
                           computeVendorSalesLineItem(draft, supplyInfo.supplyType);
+                        const rowProduct = draft.productId
+                          ? products.find(p => p.id === draft.productId)
+                          : undefined;
+                        const rowUnitOptions = rowProduct
+                          ? getAvailableUnitsForProduct(rowProduct)
+                          : [];
+                        const showBaseHint =
+                          rowProduct &&
+                          draft.baseUnit &&
+                          draft.unit.toUpperCase() !== draft.baseUnit.toUpperCase();
                         return (
                           <tr key={draft.id} className="align-middle">
                             <td className="p-2 text-slate-500 font-mono">{idx + 1}</td>
@@ -1599,6 +2049,20 @@ export const VendorSalesInvoiceManager: React.FC = () => {
                                 }
                                 className="w-full px-2 py-1 text-xs border border-slate-200 rounded"
                               />
+                              {draft.isPackage && (
+                                <div className="mt-1 space-y-0.5">
+                                  <span className="inline-block text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                    Package Bundle
+                                  </span>
+                                  {Array.isArray(draft.packageComponents) && draft.packageComponents.length > 0 && (
+                                    <div className="text-[10px] text-slate-500">
+                                      {draft.packageComponents
+                                        .map(c => `${formatStockQty(draft.quantity * Number(c.quantity || 0), 3)} ${c.unit} ${c.productName}`)
+                                        .join(' • ')}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
                             </td>
                             <td className="p-2">
                               <input
@@ -1613,22 +2077,49 @@ export const VendorSalesInvoiceManager: React.FC = () => {
                             <td className="p-2">
                               <input
                                 type="number"
-                                min={0.01}
+                                min={0.0001}
                                 step="any"
                                 value={draft.quantity}
                                 onChange={e =>
                                   handleUpdateLineItem(idx, { quantity: Number(e.target.value) })
                                 }
-                                className="w-16 px-2 py-1 text-xs font-mono border border-slate-200 rounded text-right"
+                                className="w-18 px-2 py-1 text-xs font-mono border border-slate-200 rounded text-right"
                               />
                             </td>
                             <td className="p-2">
-                              <input
-                                type="text"
-                                value={draft.unit}
-                                onChange={e => handleUpdateLineItem(idx, { unit: e.target.value })}
-                                className="w-16 px-2 py-1 text-xs border border-slate-200 rounded"
-                              />
+                              {rowProduct && !draft.isPackage ? (
+                                <div>
+                                  <select
+                                    value={draft.unit}
+                                    onChange={e =>
+                                      handleUpdateLineItem(idx, { unit: e.target.value })
+                                    }
+                                    className="w-28 px-1.5 py-1 text-xs border border-slate-200 rounded bg-white"
+                                  >
+                                    {!rowUnitOptions.some(o => o.unit === draft.unit) && (
+                                      <option value={draft.unit}>{draft.unit}</option>
+                                    )}
+                                    {rowUnitOptions.map(opt => (
+                                      <option key={opt.unit} value={opt.unit}>
+                                        {opt.unit}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  {showBaseHint && draft.baseQuantity != null && (
+                                    <div className="text-[10px] text-slate-500 font-mono mt-0.5">
+                                      = {formatStockQty(draft.baseQuantity, rowProduct.quantityPrecision ?? 3)} {draft.baseUnit}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <input
+                                  type="text"
+                                  readOnly={Boolean(draft.isPackage)}
+                                  value={draft.unit}
+                                  onChange={e => handleUpdateLineItem(idx, { unit: e.target.value })}
+                                  className="w-18 px-2 py-1 text-xs border border-slate-200 rounded read-only:bg-slate-50"
+                                />
+                              )}
                             </td>
                             <td className="p-2">
                               <input
@@ -2755,6 +3246,12 @@ export const VendorSalesInvoiceManager: React.FC = () => {
           );
         })()}
       </PrintPortal>
+
+      <ProductPackagesModal
+        isOpen={isPackagesModalOpen}
+        onClose={() => setIsPackagesModalOpen(false)}
+        onChanged={() => syncFromMySql(true)}
+      />
     </div>
   );
 };

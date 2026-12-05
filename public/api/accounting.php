@@ -8,6 +8,12 @@ function accRound2($val) {
     return round(floatval($val), 2);
 }
 
+function accRoundQty4Php($val) {
+    $f = floatval($val);
+    if (!is_finite($f)) return 0.0;
+    return round($f + 1e-12, 4);
+}
+
 function accRandHex($bytes = 3) {
     return bin2hex(random_bytes($bytes));
 }
@@ -424,6 +430,8 @@ function ensureAccountingTablesPhp($pdo) {
         `return_number` VARCHAR(64) NOT NULL UNIQUE,
         `return_date` DATE NOT NULL,
         `target_type` VARCHAR(32) NOT NULL DEFAULT 'CUSTOMER_INVOICE',
+        `return_mode` VARCHAR(32) NOT NULL DEFAULT 'PRODUCT_ONLY',
+        `reason_category` VARCHAR(64) DEFAULT 'OTHER',
         `invoice_id` VARCHAR(64) NOT NULL,
         `invoice_number` VARCHAR(64) DEFAULT '',
         `party_id` VARCHAR(64) DEFAULT '',
@@ -435,6 +443,15 @@ function ensureAccountingTablesPhp($pdo) {
         `warehouse_id` VARCHAR(64) DEFAULT '',
         `warehouse_name` VARCHAR(255) DEFAULT '',
         `restock_inventory` TINYINT(1) NOT NULL DEFAULT 1,
+        `product_subtotal` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `product_tax_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `product_total_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `adjustment_subtotal` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `adjustment_cgst_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `adjustment_sgst_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `adjustment_igst_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `adjustment_tax_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `adjustment_total_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         `subtotal` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         `cgst_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         `sgst_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
@@ -460,11 +477,17 @@ function ensureAccountingTablesPhp($pdo) {
         `return_id` VARCHAR(64) NOT NULL,
         `line_order` INT NOT NULL DEFAULT 0,
         `product_id` VARCHAR(64) DEFAULT NULL,
+        `package_id` VARCHAR(64) DEFAULT NULL,
+        `is_package` TINYINT(1) NOT NULL DEFAULT 0,
         `description` VARCHAR(500) NOT NULL,
         `hsn_code` VARCHAR(32) DEFAULT '',
         `unit` VARCHAR(32) NOT NULL DEFAULT 'Nos',
-        `original_quantity` DECIMAL(12,3) NOT NULL DEFAULT 0.000,
-        `quantity` DECIMAL(12,3) NOT NULL DEFAULT 0.000,
+        `original_quantity` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
+        `quantity` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
+        `base_quantity` DECIMAL(14,4) DEFAULT NULL,
+        `base_unit` VARCHAR(32) DEFAULT '',
+        `conversion_factor` DECIMAL(14,6) NOT NULL DEFAULT 1.000000,
+        `package_components_json` LONGTEXT DEFAULT NULL,
         `rate` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         `taxable_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         `gst_rate` DECIMAL(5,2) NOT NULL DEFAULT 0.00,
@@ -476,6 +499,27 @@ function ensureAccountingTablesPhp($pdo) {
         INDEX `idx_sri_return` (`return_id`),
         CONSTRAINT `fk_sri_return` FOREIGN KEY (`return_id`) REFERENCES `solar_sales_returns` (`id`) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'return_mode', "VARCHAR(32) NOT NULL DEFAULT 'PRODUCT_ONLY'");
+    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'reason_category', "VARCHAR(64) DEFAULT 'OTHER'");
+    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'product_subtotal', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
+    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'product_tax_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
+    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'product_total_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
+    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'adjustment_subtotal', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
+    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'adjustment_cgst_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
+    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'adjustment_sgst_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
+    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'adjustment_igst_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
+    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'adjustment_tax_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
+    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'adjustment_total_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
+
+    accAddColumnIfMissing($pdo, 'solar_sales_return_items', 'package_id', "VARCHAR(64) DEFAULT NULL");
+    accAddColumnIfMissing($pdo, 'solar_sales_return_items', 'is_package', "TINYINT(1) NOT NULL DEFAULT 0");
+    accAddColumnIfMissing($pdo, 'solar_sales_return_items', 'base_quantity', "DECIMAL(14,4) DEFAULT NULL");
+    accAddColumnIfMissing($pdo, 'solar_sales_return_items', 'base_unit', "VARCHAR(32) DEFAULT ''");
+    accAddColumnIfMissing($pdo, 'solar_sales_return_items', 'conversion_factor', "DECIMAL(14,6) NOT NULL DEFAULT 1.000000");
+    accAddColumnIfMissing($pdo, 'solar_sales_return_items', 'package_components_json', "LONGTEXT DEFAULT NULL");
+    try { $pdo->exec("ALTER TABLE `solar_sales_return_items` MODIFY COLUMN `original_quantity` DECIMAL(14,4) NOT NULL DEFAULT 0.0000"); } catch (Exception $e) {}
+    try { $pdo->exec("ALTER TABLE `solar_sales_return_items` MODIFY COLUMN `quantity` DECIMAL(14,4) NOT NULL DEFAULT 0.0000"); } catch (Exception $e) {}
 
     $pdo->exec("CREATE TABLE IF NOT EXISTS `solar_purchase_returns` (
         `id` VARCHAR(64) PRIMARY KEY,
@@ -1261,8 +1305,8 @@ function accEnsurePurchaseOrderBillTxPhp($pdo, $po, $settings, $actor) {
 
 function accAdjustProductStockTxPhp($pdo, $params) {
     $pid = trim((string)($params['productId'] ?? ''));
-    $delta = floatval($params['deltaQty'] ?? 0);
-    if ($pid === '' || !is_finite($delta) || $delta == 0.0) return;
+    $delta = accRoundQty4Php($params['deltaQty'] ?? 0);
+    if ($pid === '' || !is_finite($delta) || abs($delta) < 0.00001) return;
 
     $ps = $pdo->prepare('SELECT * FROM `solar_products` WHERE `id` = ? FOR UPDATE');
     $ps->execute([$pid]);
@@ -1270,11 +1314,12 @@ function accAdjustProductStockTxPhp($pdo, $params) {
     if (!$prod) return;
 
     $cur = floatval($prod['current_stock'] ?? 0);
-    if ($delta < 0 && ($cur + $delta) < -0.001) {
-        throw new Exception("Insufficient stock for \"{$prod['name']}\": available {$cur}, requested deduction " . abs($delta) . '.');
+    if ($delta < 0 && ($cur + $delta) < -0.0001) {
+        $bUnit = trim((string)($prod['base_unit'] ?? ($prod['unit'] ?? 'Units')));
+        throw new Exception("Insufficient stock for \"{$prod['name']}\": available {$cur} {$bUnit}, requested deduction " . abs($delta) . " {$bUnit}.", 400);
     }
 
-    $nextStock = round(max(0, $cur + $delta), 3);
+    $nextStock = accRoundQty4Php(max(0, $cur + $delta));
     $whStocks = [];
     if (!empty($prod['warehouse_stocks_json'])) {
         $decoded = json_decode($prod['warehouse_stocks_json'], true);
@@ -1284,19 +1329,29 @@ function accAdjustProductStockTxPhp($pdo, $params) {
     $targetWhName = trim((string)($params['warehouseName'] ?? ($prod['warehouse_name'] ?? '')));
     if ($targetWhId !== '') {
         $prevWh = floatval($whStocks[$targetWhId] ?? 0);
-        $whStocks[$targetWhId] = round(max(0, $prevWh + $delta), 3);
+        $whStocks[$targetWhId] = accRoundQty4Php(max(0, $prevWh + $delta));
     }
 
     $pdo->prepare('UPDATE `solar_products` SET `current_stock` = ?, `warehouse_stocks_json` = ? WHERE `id` = ?')
-        ->execute([$nextStock, json_encode($whStocks), $prod['id']]);
+        ->execute([$nextStock, json_encode(empty($whStocks) ? new stdClass() : $whStocks), $prod['id']]);
 
     $smId = 'sm-' . round(microtime(true) * 1000) . '-' . accRandHex(3);
+    $unit = trim((string)($params['unit'] ?? ($prod['base_unit'] ?? ($prod['unit'] ?? ''))));
+    $enteredQty = array_key_exists('enteredQuantity', $params) && $params['enteredQuantity'] !== null
+        ? accRoundQty4Php($params['enteredQuantity'])
+        : null;
+    $enteredUnit = trim((string)($params['enteredUnit'] ?? ''));
+    $convFactor = floatval($params['conversionFactor'] ?? 1) ?: 1;
+    $pkgId = trim((string)($params['packageId'] ?? ''));
+    $pkgName = trim((string)($params['packageName'] ?? ''));
+
     $pdo->prepare("INSERT INTO `solar_stock_movements`
-        (`id`,`product_id`,`product_name`,`sku`,`movement_type`,`quantity`,`balance_after`,`reference_number`,`reference_id`,`warehouse_id`,`warehouse_name`,`target_warehouse_id`,`target_warehouse_name`,`notes`,`timestamp`,`performed_by`)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,'','',?,NOW(),?)")
+        (`id`,`product_id`,`product_name`,`sku`,`movement_type`,`quantity`,`unit`,`entered_quantity`,`entered_unit`,`conversion_factor`,`package_id`,`package_name`,`balance_after`,`reference_number`,`reference_id`,`warehouse_id`,`warehouse_name`,`target_warehouse_id`,`target_warehouse_name`,`notes`,`timestamp`,`performed_by`)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','',?,NOW(),?)")
         ->execute([
             $smId, $prod['id'], $prod['name'], $prod['sku'] ?? '', $params['movementType'],
-            $delta, $nextStock, $params['referenceNumber'] ?? '', $params['referenceId'] ?? '',
+            $delta, $unit, $enteredQty, $enteredUnit, $convFactor, $pkgId, $pkgName,
+            $nextStock, $params['referenceNumber'] ?? '', $params['referenceId'] ?? '',
             $targetWhId, $targetWhName, $params['notes'] ?? '', $params['actorName'] ?? 'Admin'
         ]);
 }
@@ -1689,14 +1744,24 @@ function accGetSalesReturnsPhp($pdo) {
     $itemRows = $pdo->query('SELECT * FROM `solar_sales_return_items` ORDER BY `line_order` ASC, `id` ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
     $itemsByRet = [];
     foreach ($itemRows as $it) {
-        $itemsByRet[$it['return_id']][] = [
+        $pkgComps = null;
+        if (!empty($it['package_components_json'])) {
+            $dec = json_decode($it['package_components_json'], true);
+            if (is_array($dec)) $pkgComps = $dec;
+        }
+        $entry = [
             'id' => $it['id'],
             'productId' => $it['product_id'] ?: null,
+            'packageId' => !empty($it['package_id']) ? $it['package_id'] : null,
+            'isPackage' => !empty($it['is_package']),
             'description' => $it['description'],
             'hsnCode' => $it['hsn_code'] ?? '',
             'unit' => $it['unit'] ?? 'Nos',
-            'originalQuantity' => floatval($it['original_quantity'] ?? 0),
-            'quantity' => floatval($it['quantity'] ?? 0),
+            'baseQuantity' => isset($it['base_quantity']) && $it['base_quantity'] !== null ? accRoundQty4Php($it['base_quantity']) : accRoundQty4Php($it['quantity'] ?? 0),
+            'baseUnit' => !empty($it['base_unit']) ? $it['base_unit'] : ($it['unit'] ?? 'Nos'),
+            'conversionFactor' => isset($it['conversion_factor']) && $it['conversion_factor'] !== null ? (floatval($it['conversion_factor']) ?: 1) : 1,
+            'originalQuantity' => accRoundQty4Php($it['original_quantity'] ?? 0),
+            'quantity' => accRoundQty4Php($it['quantity'] ?? 0),
             'rate' => floatval($it['rate'] ?? 0),
             'taxableAmount' => floatval($it['taxable_amount'] ?? 0),
             'gstRate' => floatval($it['gst_rate'] ?? 0),
@@ -1706,13 +1771,21 @@ function accGetSalesReturnsPhp($pdo) {
             'taxAmount' => floatval($it['tax_amount'] ?? 0),
             'totalAmount' => floatval($it['total_amount'] ?? 0)
         ];
+        if ($pkgComps !== null) {
+            $entry['packageComponents'] = $pkgComps;
+        }
+        $itemsByRet[$it['return_id']][] = $entry;
     }
     return array_map(function ($r) use ($itemsByRet) {
+        $modeRaw = strtoupper(trim((string)($r['return_mode'] ?? 'PRODUCT_ONLY')));
+        $returnMode = in_array($modeRaw, ['FINANCIAL_ONLY', 'COMBINED'], true) ? $modeRaw : 'PRODUCT_ONLY';
         return [
             'id' => $r['id'],
             'returnNumber' => $r['return_number'],
             'returnDate' => accToSqlDate($r['return_date']) ?: '',
             'targetType' => ($r['target_type'] === 'VENDOR_INVOICE') ? 'VENDOR_INVOICE' : 'CUSTOMER_INVOICE',
+            'returnMode' => $returnMode,
+            'reasonCategory' => $r['reason_category'] ?? '',
             'invoiceId' => $r['invoice_id'],
             'invoiceNumber' => $r['invoice_number'] ?? '',
             'partyId' => $r['party_id'] ?? '',
@@ -1725,6 +1798,15 @@ function accGetSalesReturnsPhp($pdo) {
             'warehouseName' => $r['warehouse_name'] ?? '',
             'restockInventory' => !empty($r['restock_inventory']),
             'items' => $itemsByRet[$r['id']] ?? [],
+            'productSubtotal' => floatval($r['product_subtotal'] ?? ($r['subtotal'] ?? 0)),
+            'productTaxAmount' => floatval($r['product_tax_amount'] ?? ($r['tax_amount'] ?? 0)),
+            'productTotalAmount' => floatval($r['product_total_amount'] ?? ($r['total_amount'] ?? 0)),
+            'adjustmentSubtotal' => floatval($r['adjustment_subtotal'] ?? 0),
+            'adjustmentCgstAmount' => floatval($r['adjustment_cgst_amount'] ?? 0),
+            'adjustmentSgstAmount' => floatval($r['adjustment_sgst_amount'] ?? 0),
+            'adjustmentIgstAmount' => floatval($r['adjustment_igst_amount'] ?? 0),
+            'adjustmentTaxAmount' => floatval($r['adjustment_tax_amount'] ?? 0),
+            'adjustmentTotalAmount' => floatval($r['adjustment_total_amount'] ?? 0),
             'subtotal' => floatval($r['subtotal'] ?? 0),
             'cgstAmount' => floatval($r['cgst_amount'] ?? 0),
             'sgstAmount' => floatval($r['sgst_amount'] ?? 0),
@@ -1748,11 +1830,23 @@ function accGetSalesReturnsPhp($pdo) {
 function accCreateSalesReturnPhp($pdo, $payload, $actor) {
     ensureAccountingTablesPhp($pdo);
     $targetType = (($payload['targetType'] ?? '') === 'VENDOR_INVOICE') ? 'VENDOR_INVOICE' : 'CUSTOMER_INVOICE';
+    $rawMode = strtoupper(trim((string)($payload['returnMode'] ?? 'PRODUCT_ONLY')));
+    $returnMode = in_array($rawMode, ['FINANCIAL_ONLY', 'COMBINED'], true) ? $rawMode : 'PRODUCT_ONLY';
+
+    if ($returnMode !== 'PRODUCT_ONLY') {
+        $actorRole = strtoupper(trim((string)($actor['role'] ?? '')));
+        if (!in_array($actorRole, ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'ACCOUNTS MANAGER'], true)) {
+            throw new Exception('Only Admin or Accountant roles can issue Financial / GST Adjustment credit notes.', 403);
+        }
+    }
+
     $invoiceId = trim((string)($payload['invoiceId'] ?? ''));
     if ($invoiceId === '') throw new Exception('Source invoice is required for a sales return.', 400);
     $rawItems = is_array($payload['items'] ?? null) ? $payload['items'] : [];
     $submittedItems = array_values(array_filter($rawItems, function ($it) { return floatval($it['quantity'] ?? 0) > 0; }));
-    if (empty($submittedItems)) throw new Exception('Specify return quantity greater than 0 for at least one line item.', 400);
+    if ($returnMode === 'PRODUCT_ONLY' && empty($submittedItems)) {
+        throw new Exception('Specify return quantity greater than 0 for at least one line item.', 400);
+    }
 
     $pdo->beginTransaction();
     try {
@@ -1773,7 +1867,7 @@ function accCreateSalesReturnPhp($pdo, $payload, $actor) {
             $st = strtoupper(trim((string)($inv['payment_status'] ?? 'ISSUED')));
             if ($st === 'DRAFT' || $st === 'CANCELLED') throw new Exception("Cannot process sales return against a {$st} invoice.", 400);
             $origItems = json_decode($inv['items_json'] ?? '[]', true) ?: [];
-            $isInterState = floatval($inv['igst_amount'] ?? 0) > 0;
+            $isInterState = (strtoupper(trim((string)($inv['supply_type'] ?? ''))) === 'INTER_STATE') || floatval($inv['igst_amount'] ?? 0) > 0;
             $partyId = $inv['customer_id'] ?? '';
             $partyName = $inv['customer_name'] ?? 'Solar Customer';
             $projectId = $inv['project_id'] ?? '';
@@ -1789,8 +1883,19 @@ function accCreateSalesReturnPhp($pdo, $payload, $actor) {
             $vsiStmt = $pdo->prepare('SELECT * FROM `solar_vendor_sales_invoice_items` WHERE `invoice_id` = ? ORDER BY `line_order` ASC');
             $vsiStmt->execute([$invoiceId]);
             $origItems = array_map(function ($r) {
+                $pkgComps = null;
+                if (!empty($r['package_components_json'])) {
+                    $dec = json_decode($r['package_components_json'], true);
+                    if (is_array($dec)) $pkgComps = $dec;
+                }
                 return [
                     'productId' => $r['product_id'] ?: null,
+                    'packageId' => !empty($r['package_id']) ? $r['package_id'] : null,
+                    'isPackage' => !empty($r['is_package']),
+                    'baseQuantity' => isset($r['base_quantity']) && $r['base_quantity'] !== null ? floatval($r['base_quantity']) : floatval($r['quantity'] ?? 0),
+                    'baseUnit' => !empty($r['base_unit']) ? $r['base_unit'] : ($r['unit'] ?? 'NOS'),
+                    'conversionFactor' => isset($r['conversion_factor']) && $r['conversion_factor'] !== null ? (floatval($r['conversion_factor']) ?: 1) : 1,
+                    'packageComponents' => $pkgComps,
                     'description' => $r['description'],
                     'hsnCode' => $r['hsn_code'] ?? '',
                     'unit' => $r['unit'] ?? 'NOS',
@@ -1803,82 +1908,170 @@ function accCreateSalesReturnPhp($pdo, $payload, $actor) {
             $isInterState = (($inv['supply_type'] ?? '') === 'INTER_STATE') || floatval($inv['igst_amount'] ?? 0) > 0;
             $partyId = $inv['vendor_id'] ?? '';
             $partyName = $inv['vendor_name'] ?? 'Vendor';
+            $defaultWhId = $inv['warehouse_id'] ?? '';
         }
 
-        $prevStmt = $pdo->prepare("SELECT sri.`product_id`, sri.`description`, SUM(sri.`quantity`) AS prev_qty FROM `solar_sales_return_items` sri INNER JOIN `solar_sales_returns` sr ON sr.`id` = sri.`return_id` WHERE sr.`target_type` = ? AND sr.`invoice_id` = ? AND sr.`status` = 'POSTED' GROUP BY sri.`product_id`, sri.`description`");
+        $prevStmt = $pdo->prepare("SELECT sri.`product_id`, sri.`package_id`, sri.`description`, SUM(sri.`quantity`) AS prev_qty FROM `solar_sales_return_items` sri INNER JOIN `solar_sales_returns` sr ON sr.`id` = sri.`return_id` WHERE sr.`target_type` = ? AND sr.`invoice_id` = ? AND sr.`status` = 'POSTED' GROUP BY sri.`product_id`, sri.`package_id`, sri.`description`");
         $prevStmt->execute([$targetType, $invoiceId]);
         $prevByKey = [];
         foreach ($prevStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $r) {
-            $k = !empty($r['product_id']) ? ('pid:' . $r['product_id']) : ('desc:' . strtolower(trim((string)($r['description'] ?? ''))));
-            $prevByKey[$k] = ($prevByKey[$k] ?? 0) + floatval($r['prev_qty'] ?? 0);
+            if (!empty($r['package_id'])) {
+                $k = 'pkg:' . $r['package_id'];
+            } elseif (!empty($r['product_id'])) {
+                $k = 'pid:' . $r['product_id'];
+            } else {
+                $k = 'desc:' . strtolower(trim((string)($r['description'] ?? '')));
+            }
+            $prevByKey[$k] = accRoundQty4Php(($prevByKey[$k] ?? 0) + floatval($r['prev_qty'] ?? 0));
         }
 
-        $subtotal = 0; $cgstTotal = 0; $sgstTotal = 0; $igstTotal = 0;
+        $productSubtotal = 0; $productCgst = 0; $productSgst = 0; $productIgst = 0;
         $computedLines = [];
-        foreach ($submittedItems as $subItem) {
-            $reqPid = trim((string)($subItem['productId'] ?? ''));
-            $reqDesc = trim((string)($subItem['description'] ?? ''));
-            $qty = round(floatval($subItem['quantity'] ?? 0), 3);
-            if (!is_finite($qty) || $qty <= 0) continue;
+        if ($returnMode !== 'FINANCIAL_ONLY') {
+            foreach ($submittedItems as $subItem) {
+                $reqPid = trim((string)($subItem['productId'] ?? ''));
+                $reqPkgId = trim((string)($subItem['packageId'] ?? ''));
+                $reqDesc = trim((string)($subItem['description'] ?? ''));
+                $qty = accRoundQty4Php($subItem['quantity'] ?? 0);
+                if (!is_finite($qty) || $qty <= 0) continue;
 
-            $match = null;
-            foreach ($origItems as $oi) {
-                $oiPid = trim((string)($oi['productId'] ?? ''));
-                $oiDesc = trim((string)($oi['description'] ?? ($oi['productName'] ?? ($oi['name'] ?? ''))));
-                if (($reqPid !== '' && $oiPid === $reqPid) || ($reqDesc !== '' && strcasecmp($oiDesc, $reqDesc) === 0)) {
-                    $match = $oi;
-                    break;
+                $match = null;
+                foreach ($origItems as $oi) {
+                    $oiPid = trim((string)($oi['productId'] ?? ''));
+                    $oiPkgId = trim((string)($oi['packageId'] ?? ''));
+                    $oiDesc = trim((string)($oi['description'] ?? ($oi['productName'] ?? ($oi['name'] ?? ''))));
+                    if (($reqPkgId !== '' && $oiPkgId === $reqPkgId) || ($reqPid !== '' && $oiPid === $reqPid) || ($reqDesc !== '' && strcasecmp($oiDesc, $reqDesc) === 0)) {
+                        $match = $oi;
+                        break;
+                    }
+                }
+                if (!$match) throw new Exception("Return item \"" . ($reqDesc ?: ($reqPkgId ?: $reqPid)) . "\" does not match any line item on invoice {$inv['invoice_number']}.", 400);
+
+                $origQty = accRoundQty4Php($match['quantity'] ?? 0);
+                $effPkgId = trim((string)($match['packageId'] ?? $reqPkgId));
+                $effPid = trim((string)($match['productId'] ?? $reqPid));
+                $matchDesc = trim((string)($match['description'] ?? ($match['productName'] ?? ($match['name'] ?? $reqDesc))));
+                if ($effPkgId !== '') {
+                    $itemKey = 'pkg:' . $effPkgId;
+                } elseif ($effPid !== '') {
+                    $itemKey = 'pid:' . $effPid;
+                } else {
+                    $itemKey = 'desc:' . strtolower($matchDesc);
+                }
+                $prevQty = $prevByKey[$itemKey] ?? 0;
+                $maxRem = accRoundQty4Php(max(0, $origQty - $prevQty));
+                if ($qty > $maxRem + 0.0001) {
+                    throw new Exception("Return quantity ({$qty}) for \"{$matchDesc}\" exceeds remaining returnable quantity ({$maxRem}).", 400);
+                }
+                $prevByKey[$itemKey] = accRoundQty4Php($prevQty + $qty);
+
+                $origRate = floatval($match['rate'] ?? ($match['unitPrice'] ?? 0));
+                $origTaxable = floatval($match['taxableAmount'] ?? ($match['total'] ?? ($origQty * $origRate)));
+                $effUnitRate = $origQty > 0 ? ($origTaxable / $origQty) : $origRate;
+                $lineTaxable = accRound2($qty * $effUnitRate);
+                $fallbackGst = floatval($inv['subtotal'] ?? 0) > 0 ? accRound2((floatval($inv['tax_amount'] ?? ($inv['gst_amount'] ?? 0)) / floatval($inv['subtotal'])) * 100) : 0;
+                $gstRate = floatval($match['gstRate'] ?? ($match['taxRatePercent'] ?? $fallbackGst));
+                $lineTax = accRound2(($lineTaxable * $gstRate) / 100);
+                $lineIgst = $isInterState ? $lineTax : 0;
+                $lineCgst = $isInterState ? 0 : accRound2($lineTax / 2);
+                $lineSgst = $isInterState ? 0 : accRound2($lineTax - $lineCgst);
+                $lineTotal = accRound2($lineTaxable + $lineTax);
+
+                $productSubtotal = accRound2($productSubtotal + $lineTaxable);
+                $productCgst = accRound2($productCgst + $lineCgst);
+                $productSgst = accRound2($productSgst + $lineSgst);
+                $productIgst = accRound2($productIgst + $lineIgst);
+
+                $isPkg = !empty($match['isPackage']) || $effPkgId !== '';
+                $convFactor = $isPkg ? 1.0 : (floatval($match['conversionFactor'] ?? ($subItem['conversionFactor'] ?? 1)) ?: 1.0);
+                $baseQuantity = $isPkg ? $qty : accRoundQty4Php($qty * $convFactor);
+                $baseUnit = (string)($match['baseUnit'] ?? ($subItem['baseUnit'] ?? ($match['unit'] ?? 'Nos')));
+                $pkgComps = is_array($match['packageComponents'] ?? null)
+                    ? $match['packageComponents']
+                    : (is_array($subItem['packageComponents'] ?? null) ? $subItem['packageComponents'] : null);
+
+                $computedLines[] = [
+                    'productId' => $effPid ?: null,
+                    'packageId' => $effPkgId ?: null,
+                    'isPackage' => $isPkg,
+                    'baseQuantity' => $baseQuantity,
+                    'baseUnit' => $baseUnit,
+                    'conversionFactor' => $convFactor,
+                    'packageComponents' => $pkgComps,
+                    'description' => $matchDesc,
+                    'hsnCode' => (string)($match['hsnCode'] ?? ''),
+                    'unit' => (string)($match['unit'] ?? 'Nos'),
+                    'originalQuantity' => $origQty,
+                    'quantity' => $qty,
+                    'rate' => accRound2($effUnitRate),
+                    'taxableAmount' => $lineTaxable,
+                    'gstRate' => $gstRate,
+                    'cgstAmount' => $lineCgst,
+                    'sgstAmount' => $lineSgst,
+                    'igstAmount' => $lineIgst,
+                    'taxAmount' => $lineTax,
+                    'totalAmount' => $lineTotal
+                ];
+            }
+        }
+
+        $isFinancialMode = ($returnMode === 'FINANCIAL_ONLY' || $returnMode === 'COMBINED');
+        $adjustmentSubtotal = $isFinancialMode ? accRound2(max(0, floatval($payload['adjustmentSubtotal'] ?? 0))) : 0.0;
+        $adjustmentCgst = 0.0; $adjustmentSgst = 0.0; $adjustmentIgst = 0.0;
+
+        if ($isFinancialMode) {
+            $hasSplit = array_key_exists('adjustmentCgstAmount', $payload)
+                || array_key_exists('adjustmentSgstAmount', $payload)
+                || array_key_exists('adjustmentIgstAmount', $payload);
+            if ($hasSplit) {
+                $adjustmentCgst = accRound2(max(0, floatval($payload['adjustmentCgstAmount'] ?? 0)));
+                $adjustmentSgst = accRound2(max(0, floatval($payload['adjustmentSgstAmount'] ?? 0)));
+                $adjustmentIgst = accRound2(max(0, floatval($payload['adjustmentIgstAmount'] ?? 0)));
+                if ($isInterState && ($adjustmentCgst > 0.01 || $adjustmentSgst > 0.01)) {
+                    throw new Exception('Inter-state invoice financial adjustments must use IGST only (CGST/SGST must be 0).', 400);
+                }
+                if (!$isInterState && $adjustmentIgst > 0.01) {
+                    throw new Exception('Intra-state invoice financial adjustments must use CGST + SGST only (IGST must be 0).', 400);
+                }
+            } elseif (floatval($payload['adjustmentTaxAmount'] ?? 0) > 0) {
+                $t = accRound2($payload['adjustmentTaxAmount']);
+                if ($isInterState) {
+                    $adjustmentIgst = $t;
+                } else {
+                    $adjustmentCgst = accRound2($t / 2);
+                    $adjustmentSgst = accRound2($t - $adjustmentCgst);
+                }
+            } elseif (floatval($payload['adjustmentGstRate'] ?? 0) > 0 && $adjustmentSubtotal > 0) {
+                $t = accRound2(($adjustmentSubtotal * floatval($payload['adjustmentGstRate'])) / 100);
+                if ($isInterState) {
+                    $adjustmentIgst = $t;
+                } else {
+                    $adjustmentCgst = accRound2($t / 2);
+                    $adjustmentSgst = accRound2($t - $adjustmentCgst);
                 }
             }
-            if (!$match) throw new Exception("Return item \"" . ($reqDesc ?: $reqPid) . "\" does not match any line item on invoice {$inv['invoice_number']}.", 400);
-
-            $origQty = floatval($match['quantity'] ?? 0);
-            $effPid = !empty($match['productId']) ? $match['productId'] : $reqPid;
-            $matchDesc = trim((string)($match['description'] ?? ($match['productName'] ?? ($match['name'] ?? $reqDesc))));
-            $itemKey = $effPid !== '' ? ('pid:' . $effPid) : ('desc:' . strtolower($matchDesc));
-            $prevQty = $prevByKey[$itemKey] ?? 0;
-            $maxRem = round(max(0, $origQty - $prevQty), 3);
-            if ($qty > $maxRem + 0.001) {
-                throw new Exception("Return quantity ({$qty}) for \"{$matchDesc}\" exceeds remaining returnable quantity ({$maxRem}).", 400);
-            }
-            $prevByKey[$itemKey] = $prevQty + $qty;
-
-            $origRate = floatval($match['rate'] ?? ($match['unitPrice'] ?? 0));
-            $origTaxable = floatval($match['taxableAmount'] ?? ($match['total'] ?? ($origQty * $origRate)));
-            $effUnitRate = $origQty > 0 ? ($origTaxable / $origQty) : $origRate;
-            $lineTaxable = accRound2($qty * $effUnitRate);
-            $fallbackGst = floatval($inv['subtotal'] ?? 0) > 0 ? accRound2((floatval($inv['tax_amount'] ?? ($inv['gst_amount'] ?? 0)) / floatval($inv['subtotal'])) * 100) : 0;
-            $gstRate = floatval($match['gstRate'] ?? ($match['taxRatePercent'] ?? $fallbackGst));
-            $lineTax = accRound2(($lineTaxable * $gstRate) / 100);
-            $lineIgst = $isInterState ? $lineTax : 0;
-            $lineCgst = $isInterState ? 0 : accRound2($lineTax / 2);
-            $lineSgst = $isInterState ? 0 : accRound2($lineTax - $lineCgst);
-            $lineTotal = accRound2($lineTaxable + $lineTax);
-
-            $subtotal = accRound2($subtotal + $lineTaxable);
-            $cgstTotal = accRound2($cgstTotal + $lineCgst);
-            $sgstTotal = accRound2($sgstTotal + $lineSgst);
-            $igstTotal = accRound2($igstTotal + $lineIgst);
-
-            $computedLines[] = [
-                'productId' => $effPid ?: null,
-                'description' => $matchDesc,
-                'hsnCode' => (string)($match['hsnCode'] ?? ''),
-                'unit' => (string)($match['unit'] ?? 'Nos'),
-                'originalQuantity' => $origQty,
-                'quantity' => $qty,
-                'rate' => accRound2($effUnitRate),
-                'taxableAmount' => $lineTaxable,
-                'gstRate' => $gstRate,
-                'cgstAmount' => $lineCgst,
-                'sgstAmount' => $lineSgst,
-                'igstAmount' => $lineIgst,
-                'taxAmount' => $lineTax,
-                'totalAmount' => $lineTotal
-            ];
         }
-        if (empty($computedLines)) throw new Exception('No valid returnable line items found.', 400);
 
+        $adjustmentTaxAmount = accRound2($adjustmentCgst + $adjustmentSgst + $adjustmentIgst);
+        $adjustmentTotalAmount = accRound2($adjustmentSubtotal + $adjustmentTaxAmount);
+
+        if ($returnMode === 'PRODUCT_ONLY' && empty($computedLines)) {
+            throw new Exception('No valid returnable line items found.', 400);
+        }
+        if ($returnMode === 'FINANCIAL_ONLY' && $adjustmentTotalAmount <= 0) {
+            throw new Exception('Financial / GST adjustment total must be greater than zero.', 400);
+        }
+        if ($returnMode === 'COMBINED' && empty($computedLines) && $adjustmentTotalAmount <= 0) {
+            throw new Exception('Specify returned products or a financial/GST adjustment greater than zero.', 400);
+        }
+
+        $productTaxAmount = accRound2($productCgst + $productSgst + $productIgst);
+        $productTotalAmount = accRound2($productSubtotal + $productTaxAmount);
+
+        $subtotal = accRound2($productSubtotal + $adjustmentSubtotal);
+        $cgstTotal = accRound2($productCgst + $adjustmentCgst);
+        $sgstTotal = accRound2($productSgst + $adjustmentSgst);
+        $igstTotal = accRound2($productIgst + $adjustmentIgst);
         $taxAmount = accRound2($cgstTotal + $sgstTotal + $igstTotal);
         $totalAmount = accRound2($subtotal + $taxAmount);
 
@@ -1888,7 +2081,7 @@ function accCreateSalesReturnPhp($pdo, $payload, $actor) {
         $invRefunded = accRound2($inv['refunded_amount'] ?? 0);
         $remRetVal = accRound2(max(0, $invTotal - $invReturned));
         if ($totalAmount > $remRetVal + 0.05) {
-            throw new Exception("Return total (₹" . number_format($totalAmount, 2, '.', '') . ") exceeds remaining non-returned invoice value (₹" . number_format($remRetVal, 2, '.', '') . ").", 400);
+            throw new Exception("Return / Adjustment total (₹" . number_format($totalAmount, 2, '.', '') . ") exceeds remaining non-returned invoice value (₹" . number_format($remRetVal, 2, '.', '') . ").", 400);
         }
 
         $settlementMode = (($payload['settlementMode'] ?? '') === 'BANK_REFUND') ? 'BANK_REFUND' : 'CREDIT_NOTE';
@@ -1914,27 +2107,31 @@ function accCreateSalesReturnPhp($pdo, $payload, $actor) {
 
         $id = 'sr-' . round(microtime(true) * 1000) . '-' . accRandHex(3);
         $returnNumber = trim((string)($payload['returnNumber'] ?? ('CN-' . substr($returnDate, 0, 4) . '-' . accRandDigits(4))));
-        $restockInventory = !isset($payload['restockInventory']) || (bool)$payload['restockInventory'];
+        $restockInventory = ($returnMode === 'FINANCIAL_ONLY') ? false : (!isset($payload['restockInventory']) || (bool)$payload['restockInventory']);
         $warehouseId = trim((string)($payload['warehouseId'] ?? $defaultWhId));
         $warehouseName = trim((string)($payload['warehouseName'] ?? ''));
+        $reasonCategory = trim((string)($payload['reasonCategory'] ?? ''));
         $actorName = trim((string)($actor['name'] ?? ($actor['email'] ?? 'Admin'))) ?: 'Admin';
         $pType = $targetType === 'VENDOR_INVOICE' ? 'VENDOR' : 'CUSTOMER';
         $revAccId = $targetType === 'VENDOR_INVOICE' ? 'acc-4030' : ($settings['default_sales_account_id'] ?? 'acc-4010');
 
-        $cnLines = [
-            ['accountId' => $revAccId, 'description' => "Sales Return {$returnNumber} against {$inv['invoice_number']}", 'projectId' => $projectId, 'projectTitle' => $projectTitle, 'partyType' => $pType, 'partyId' => $partyId, 'partyName' => $partyName, 'debit' => $subtotal, 'credit' => 0]
-        ];
+        $cnLines = [];
+        if ($subtotal > 0) {
+            $descPrefix = ($returnMode === 'FINANCIAL_ONLY') ? 'Credit Note Adjustment' : 'Sales Return';
+            $cnLines[] = ['accountId' => $revAccId, 'description' => "{$descPrefix} {$returnNumber} against {$inv['invoice_number']}", 'projectId' => $projectId, 'projectTitle' => $projectTitle, 'partyType' => $pType, 'partyId' => $partyId, 'partyName' => $partyName, 'debit' => $subtotal, 'credit' => 0];
+        }
         if ($taxAmount > 0) {
             $cnLines[] = ['accountId' => $settings['default_output_gst_account_id'] ?? 'acc-2100', 'description' => "Output GST Reversal - {$returnNumber}", 'projectId' => $projectId, 'projectTitle' => $projectTitle, 'partyType' => $pType, 'partyId' => $partyId, 'partyName' => $partyName, 'debit' => $taxAmount, 'credit' => 0];
         }
         $cnLines[] = ['accountId' => $settings['default_ar_account_id'] ?? 'acc-1100', 'description' => "Credit Note {$returnNumber} - {$partyName}", 'projectId' => $projectId, 'projectTitle' => $projectTitle, 'partyType' => $pType, 'partyId' => $partyId, 'partyName' => $partyName, 'debit' => 0, 'credit' => $totalAmount];
 
+        $narPrefix = ($returnMode === 'FINANCIAL_ONLY') ? 'GST/Price Credit Note' : 'Sales Return';
         $creditJournalEntryId = accInsertJournalTxPhp($pdo, [
             'entryDate' => $returnDate,
             'referenceType' => 'SALES_RETURN',
             'referenceId' => $id,
             'referenceNumber' => $returnNumber,
-            'narration' => "Sales Return {$returnNumber} against {$inv['invoice_number']} ({$partyName})",
+            'narration' => "{$narPrefix} {$returnNumber} against {$inv['invoice_number']} ({$partyName})",
             'status' => 'POSTED',
             'lines' => $cnLines
         ], $actor);
@@ -1958,34 +2155,71 @@ function accCreateSalesReturnPhp($pdo, $payload, $actor) {
         }
 
         $pdo->prepare("INSERT INTO `solar_sales_returns`
-            (`id`,`return_number`,`return_date`,`target_type`,`invoice_id`,`invoice_number`,`party_id`,`party_name`,`project_id`,`project_title`,`reason`,`notes`,`warehouse_id`,`warehouse_name`,`restock_inventory`,`subtotal`,`cgst_amount`,`sgst_amount`,`igst_amount`,`tax_amount`,`total_amount`,`settlement_mode`,`refund_amount`,`bank_account_id`,`bank_account_name`,`credit_journal_entry_id`,`refund_journal_entry_id`,`status`,`created_by`)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'POSTED',?)")
+            (`id`,`return_number`,`return_date`,`target_type`,`return_mode`,`reason_category`,`invoice_id`,`invoice_number`,`party_id`,`party_name`,`project_id`,`project_title`,`reason`,`notes`,`warehouse_id`,`warehouse_name`,`restock_inventory`,`product_subtotal`,`product_tax_amount`,`product_total_amount`,`adjustment_subtotal`,`adjustment_cgst_amount`,`adjustment_sgst_amount`,`adjustment_igst_amount`,`adjustment_tax_amount`,`adjustment_total_amount`,`subtotal`,`cgst_amount`,`sgst_amount`,`igst_amount`,`tax_amount`,`total_amount`,`settlement_mode`,`refund_amount`,`bank_account_id`,`bank_account_name`,`credit_journal_entry_id`,`refund_journal_entry_id`,`status`,`created_by`)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'POSTED',?)")
             ->execute([
-                $id, $returnNumber, $returnDate, $targetType, $inv['id'], $inv['invoice_number'], $partyId, $partyName,
+                $id, $returnNumber, $returnDate, $targetType, $returnMode, $reasonCategory, $inv['id'], $inv['invoice_number'], $partyId, $partyName,
                 $projectId, $projectTitle, trim((string)($payload['reason'] ?? '')), trim((string)($payload['notes'] ?? '')),
-                $warehouseId, $warehouseName, $restockInventory ? 1 : 0, $subtotal, $cgstTotal, $sgstTotal, $igstTotal, $taxAmount, $totalAmount,
+                $warehouseId, $warehouseName, $restockInventory ? 1 : 0,
+                $productSubtotal, $productTaxAmount, $productTotalAmount,
+                $adjustmentSubtotal, $adjustmentCgst, $adjustmentSgst, $adjustmentIgst, $adjustmentTaxAmount, $adjustmentTotalAmount,
+                $subtotal, $cgstTotal, $sgstTotal, $igstTotal, $taxAmount, $totalAmount,
                 $settlementMode, $refundAmount, $bank['id'] ?? '', $bank['account_name'] ?? '', $creditJournalEntryId, $refundJournalEntryId, $actorName
             ]);
 
-        $iStmt = $pdo->prepare("INSERT INTO `solar_sales_return_items` (`id`,`return_id`,`line_order`,`product_id`,`description`,`hsn_code`,`unit`,`original_quantity`,`quantity`,`rate`,`taxable_amount`,`gst_rate`,`cgst_amount`,`sgst_amount`,`igst_amount`,`tax_amount`,`total_amount`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        $iStmt = $pdo->prepare("INSERT INTO `solar_sales_return_items` (`id`,`return_id`,`line_order`,`product_id`,`package_id`,`is_package`,`description`,`hsn_code`,`unit`,`base_quantity`,`base_unit`,`conversion_factor`,`package_components_json`,`original_quantity`,`quantity`,`rate`,`taxable_amount`,`gst_rate`,`cgst_amount`,`sgst_amount`,`igst_amount`,`tax_amount`,`total_amount`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
         foreach ($computedLines as $idx => $li) {
+            $pkgCompsJson = (is_array($li['packageComponents']) && !empty($li['packageComponents']))
+                ? json_encode($li['packageComponents'])
+                : null;
             $iStmt->execute([
-                "sri-{$id}-{$idx}", $id, $idx, $li['productId'], $li['description'], $li['hsnCode'], $li['unit'],
+                "sri-{$id}-{$idx}", $id, $idx, $li['productId'], $li['packageId'], $li['isPackage'] ? 1 : 0,
+                $li['description'], $li['hsnCode'], $li['unit'], $li['baseQuantity'], $li['baseUnit'], $li['conversionFactor'], $pkgCompsJson,
                 $li['originalQuantity'], $li['quantity'], $li['rate'], $li['taxableAmount'], $li['gstRate'],
                 $li['cgstAmount'], $li['sgstAmount'], $li['igstAmount'], $li['taxAmount'], $li['totalAmount']
             ]);
-            if ($restockInventory && !empty($li['productId'])) {
-                accAdjustProductStockTxPhp($pdo, [
-                    'productId' => $li['productId'],
-                    'deltaQty' => $li['quantity'],
-                    'warehouseId' => $warehouseId,
-                    'warehouseName' => $warehouseName,
-                    'movementType' => 'SALES_RETURN',
-                    'referenceNumber' => $returnNumber,
-                    'referenceId' => $id,
-                    'notes' => "Sales Return {$returnNumber} against {$inv['invoice_number']}",
-                    'actorName' => $actorName
-                ]);
+            if ($restockInventory) {
+                if (!empty($li['isPackage']) && is_array($li['packageComponents']) && !empty($li['packageComponents'])) {
+                    foreach ($li['packageComponents'] as $comp) {
+                        $cid = trim((string)($comp['productId'] ?? ''));
+                        if ($cid === '') continue;
+                        $compBase = accRoundQty4Php(floatval($comp['baseQuantity'] ?? ($comp['quantity'] ?? 0)) * floatval($li['quantity']));
+                        accAdjustProductStockTxPhp($pdo, [
+                            'productId' => $cid,
+                            'deltaQty' => $compBase,
+                            'warehouseId' => $warehouseId,
+                            'warehouseName' => $warehouseName,
+                            'movementType' => 'SALES_RETURN',
+                            'referenceNumber' => $returnNumber,
+                            'referenceId' => $id,
+                            'notes' => "Package \"{$li['description']}\" returned ({$returnNumber}) against {$inv['invoice_number']}",
+                            'actorName' => $actorName,
+                            'unit' => (string)($comp['baseUnit'] ?? ($comp['unit'] ?? 'NOS')),
+                            'enteredQuantity' => accRoundQty4Php(floatval($comp['quantity'] ?? 0) * floatval($li['quantity'])),
+                            'enteredUnit' => (string)($comp['unit'] ?? ($comp['baseUnit'] ?? 'NOS')),
+                            'conversionFactor' => floatval($comp['conversionFactor'] ?? 1) ?: 1,
+                            'packageId' => $li['packageId'] ?? '',
+                            'packageName' => $li['description']
+                        ]);
+                    }
+                } elseif (!empty($li['productId'])) {
+                    $deltaBase = accRoundQty4Php(floatval($li['quantity']) * (floatval($li['conversionFactor'] ?? 1) ?: 1));
+                    accAdjustProductStockTxPhp($pdo, [
+                        'productId' => $li['productId'],
+                        'deltaQty' => $deltaBase,
+                        'warehouseId' => $warehouseId,
+                        'warehouseName' => $warehouseName,
+                        'movementType' => 'SALES_RETURN',
+                        'referenceNumber' => $returnNumber,
+                        'referenceId' => $id,
+                        'notes' => "Sales Return {$returnNumber} against {$inv['invoice_number']}",
+                        'actorName' => $actorName,
+                        'unit' => $li['baseUnit'] ?: $li['unit'],
+                        'enteredQuantity' => $li['quantity'],
+                        'enteredUnit' => $li['unit'],
+                        'conversionFactor' => $li['conversionFactor'] ?: 1
+                    ]);
+                }
             }
         }
 
@@ -2008,9 +2242,9 @@ function accCreateSalesReturnPhp($pdo, $payload, $actor) {
                 ->execute([$nextReturned, $nextRefunded, $nextBalance, $nextStatus, $inv['id']]);
         }
 
-        accLogAuditPhp($pdo, $actor, 'SALES_RETURNS', 'CREATE_SALES_RETURN', $id, $returnNumber, "Recorded Sales Return {$returnNumber} (₹{$totalAmount}) against {$inv['invoice_number']}");
+        accLogAuditPhp($pdo, $actor, 'SALES_RETURNS', 'CREATE_SALES_RETURN', $id, $returnNumber, "Recorded {$returnMode} Credit Note {$returnNumber} (₹{$totalAmount}) against {$inv['invoice_number']}");
         $pdo->commit();
-        return ['id' => $id, 'returnNumber' => $returnNumber, 'totalAmount' => $totalAmount, 'refundAmount' => $refundAmount, 'creditJournalEntryId' => $creditJournalEntryId, 'refundJournalEntryId' => $refundJournalEntryId];
+        return ['id' => $id, 'returnNumber' => $returnNumber, 'returnMode' => $returnMode, 'totalAmount' => $totalAmount, 'refundAmount' => $refundAmount, 'creditJournalEntryId' => $creditJournalEntryId, 'refundJournalEntryId' => $refundJournalEntryId];
     } catch (Exception $e) {
         if ($pdo->inTransaction()) $pdo->rollBack();
         throw $e;
@@ -2031,13 +2265,38 @@ function accDeleteSalesReturnPhp($pdo, $id, $actor) {
         $is->execute([$id]);
         $items = $is->fetchAll(PDO::FETCH_ASSOC) ?: [];
         $actorName = trim((string)($actor['name'] ?? ($actor['email'] ?? 'Admin'))) ?: 'Admin';
+        $srMode = strtoupper(trim((string)($sr['return_mode'] ?? 'PRODUCT_ONLY')));
 
-        if (!empty($sr['restock_inventory'])) {
+        if (!empty($sr['restock_inventory']) && $srMode !== 'FINANCIAL_ONLY') {
             foreach ($items as $li) {
-                if (!empty($li['product_id'])) {
+                $pkgComps = [];
+                if (!empty($li['package_components_json'])) {
+                    $dec = json_decode($li['package_components_json'], true);
+                    if (is_array($dec)) $pkgComps = $dec;
+                }
+                if (!empty($li['is_package']) && !empty($pkgComps)) {
+                    foreach ($pkgComps as $comp) {
+                        $cid = trim((string)($comp['productId'] ?? ''));
+                        if ($cid === '') continue;
+                        $deltaBase = accRoundQty4Php(floatval($comp['baseQuantity'] ?? ($comp['quantity'] ?? 0)) * floatval($li['quantity'] ?? 0));
+                        accAdjustProductStockTxPhp($pdo, [
+                            'productId' => $cid,
+                            'deltaQty' => -$deltaBase,
+                            'warehouseId' => $sr['warehouse_id'] ?? '',
+                            'warehouseName' => $sr['warehouse_name'] ?? '',
+                            'movementType' => 'SALES_RETURN',
+                            'referenceNumber' => 'REV-' . $sr['return_number'],
+                            'referenceId' => $id . '-REV',
+                            'notes' => "Reversed Package Return {$sr['return_number']}",
+                            'actorName' => $actorName
+                        ]);
+                    }
+                } elseif (!empty($li['product_id'])) {
+                    $factor = floatval($li['conversion_factor'] ?? 1) ?: 1;
+                    $deltaBase = accRoundQty4Php(floatval($li['quantity'] ?? 0) * $factor);
                     accAdjustProductStockTxPhp($pdo, [
                         'productId' => $li['product_id'],
-                        'deltaQty' => -floatval($li['quantity'] ?? 0),
+                        'deltaQty' => -$deltaBase,
                         'warehouseId' => $sr['warehouse_id'] ?? '',
                         'warehouseName' => $sr['warehouse_name'] ?? '',
                         'movementType' => 'SALES_RETURN',

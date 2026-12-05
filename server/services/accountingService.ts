@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import type mysql from 'mysql2/promise';
+import { roundQty4 } from '../utils/units';
 
 const round2 = (n: number): number => Math.round((Number(n) || 0) * 100) / 100;
 
@@ -466,6 +467,8 @@ class AccountingService {
         \`return_number\` VARCHAR(64) NOT NULL UNIQUE,
         \`return_date\` DATE NOT NULL,
         \`target_type\` VARCHAR(32) NOT NULL DEFAULT 'CUSTOMER_INVOICE',
+        \`return_mode\` VARCHAR(32) NOT NULL DEFAULT 'PRODUCT_ONLY',
+        \`reason_category\` VARCHAR(64) DEFAULT 'OTHER',
         \`invoice_id\` VARCHAR(64) NOT NULL,
         \`invoice_number\` VARCHAR(64) DEFAULT '',
         \`party_id\` VARCHAR(64) DEFAULT '',
@@ -477,6 +480,15 @@ class AccountingService {
         \`warehouse_id\` VARCHAR(64) DEFAULT '',
         \`warehouse_name\` VARCHAR(255) DEFAULT '',
         \`restock_inventory\` TINYINT(1) NOT NULL DEFAULT 1,
+        \`product_subtotal\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        \`product_tax_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        \`product_total_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        \`adjustment_subtotal\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        \`adjustment_cgst_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        \`adjustment_sgst_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        \`adjustment_igst_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        \`adjustment_tax_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        \`adjustment_total_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         \`subtotal\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         \`cgst_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         \`sgst_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
@@ -504,11 +516,17 @@ class AccountingService {
         \`return_id\` VARCHAR(64) NOT NULL,
         \`line_order\` INT NOT NULL DEFAULT 0,
         \`product_id\` VARCHAR(64) DEFAULT NULL,
+        \`package_id\` VARCHAR(64) DEFAULT NULL,
+        \`is_package\` TINYINT(1) NOT NULL DEFAULT 0,
         \`description\` VARCHAR(500) NOT NULL,
         \`hsn_code\` VARCHAR(32) DEFAULT '',
         \`unit\` VARCHAR(32) NOT NULL DEFAULT 'Nos',
-        \`original_quantity\` DECIMAL(12,3) NOT NULL DEFAULT 0.000,
-        \`quantity\` DECIMAL(12,3) NOT NULL DEFAULT 0.000,
+        \`original_quantity\` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
+        \`quantity\` DECIMAL(14,4) NOT NULL DEFAULT 0.0000,
+        \`base_quantity\` DECIMAL(14,4) DEFAULT NULL,
+        \`base_unit\` VARCHAR(32) DEFAULT '',
+        \`conversion_factor\` DECIMAL(14,6) NOT NULL DEFAULT 1.000000,
+        \`package_components_json\` LONGTEXT DEFAULT NULL,
         \`rate\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         \`taxable_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         \`gst_rate\` DECIMAL(5,2) NOT NULL DEFAULT 0.00,
@@ -521,6 +539,34 @@ class AccountingService {
         CONSTRAINT \`fk_sri_return\` FOREIGN KEY (\`return_id\`) REFERENCES \`solar_sales_returns\` (\`id\`) ON DELETE CASCADE
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
+
+    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'return_mode', "VARCHAR(32) NOT NULL DEFAULT 'PRODUCT_ONLY'");
+    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'reason_category', "VARCHAR(64) DEFAULT 'OTHER'");
+    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'product_subtotal', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
+    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'product_tax_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
+    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'product_total_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
+    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'adjustment_subtotal', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
+    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'adjustment_cgst_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
+    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'adjustment_sgst_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
+    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'adjustment_igst_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
+    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'adjustment_tax_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
+    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'adjustment_total_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
+
+    await this.addColumnIfMissing(pool, 'solar_sales_return_items', 'package_id', 'VARCHAR(64) DEFAULT NULL');
+    await this.addColumnIfMissing(pool, 'solar_sales_return_items', 'is_package', 'TINYINT(1) NOT NULL DEFAULT 0');
+    await this.addColumnIfMissing(pool, 'solar_sales_return_items', 'base_quantity', 'DECIMAL(14,4) DEFAULT NULL');
+    await this.addColumnIfMissing(pool, 'solar_sales_return_items', 'base_unit', "VARCHAR(32) DEFAULT ''");
+    await this.addColumnIfMissing(pool, 'solar_sales_return_items', 'conversion_factor', 'DECIMAL(14,6) NOT NULL DEFAULT 1.000000');
+    await this.addColumnIfMissing(pool, 'solar_sales_return_items', 'package_components_json', 'LONGTEXT DEFAULT NULL');
+
+    for (const [tbl, col, def] of [
+      ['solar_sales_return_items', 'original_quantity', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000'],
+      ['solar_sales_return_items', 'quantity', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000'],
+      ['solar_purchase_return_items', 'original_quantity', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000'],
+      ['solar_purchase_return_items', 'quantity', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000']
+    ] as const) {
+      await pool.query(`ALTER TABLE \`${tbl}\` MODIFY COLUMN \`${col}\` ${def}`).catch(() => {});
+    }
 
     await pool.query(`
       CREATE TABLE IF NOT EXISTS \`solar_purchase_returns\` (
@@ -3797,6 +3843,12 @@ class AccountingService {
       referenceId: string;
       notes: string;
       actorName: string;
+      unit?: string;
+      enteredQuantity?: number;
+      enteredUnit?: string;
+      conversionFactor?: number;
+      packageId?: string;
+      packageName?: string;
     }
   ): Promise<void> {
     if (!params.productId || !Number.isFinite(params.deltaQty) || params.deltaQty === 0) return;
@@ -3806,11 +3858,11 @@ class AccountingService {
     if (!prod) return;
 
     const currentStock = Number(prod.current_stock || 0);
-    if (params.deltaQty < 0 && currentStock + params.deltaQty < -0.001) {
+    if (params.deltaQty < 0 && currentStock + params.deltaQty < -0.0001) {
       throw new Error(`Insufficient stock for "${prod.name}": available ${currentStock}, requested deduction ${Math.abs(params.deltaQty)}.`);
     }
 
-    const nextStock = Math.round(Math.max(0, currentStock + params.deltaQty) * 1000) / 1000;
+    const nextStock = roundQty4(Math.max(0, currentStock + params.deltaQty));
     let warehouseStocks: Record<string, number> = {};
     try {
       if (prod.warehouse_stocks_json) warehouseStocks = JSON.parse(prod.warehouse_stocks_json) || {};
@@ -3820,7 +3872,7 @@ class AccountingService {
     const targetWhName = String(params.warehouseName || prod.warehouse_name || '').trim();
     if (targetWhId) {
       const prevWhQty = Number(warehouseStocks[targetWhId] ?? 0);
-      warehouseStocks[targetWhId] = Math.round(Math.max(0, prevWhQty + params.deltaQty) * 1000) / 1000;
+      warehouseStocks[targetWhId] = roundQty4(Math.max(0, prevWhQty + params.deltaQty));
     }
 
     await conn.query(
@@ -3829,20 +3881,32 @@ class AccountingService {
     );
 
     const smId = `sm-${Date.now()}-${randHex(3)}`;
+    const baseUnit = String(params.unit || prod.base_unit || prod.unit || 'NOS').trim();
+    const enteredQty = params.enteredQuantity != null ? roundQty4(params.enteredQuantity) : roundQty4(Math.abs(params.deltaQty));
+    const enteredUnit = String(params.enteredUnit || baseUnit).trim();
+    const convFactor = Number(params.conversionFactor || 1) || 1;
     await conn.query(
       `INSERT INTO \`solar_stock_movements\` (
         \`id\`, \`product_id\`, \`product_name\`, \`sku\`, \`movement_type\`,
-        \`quantity\`, \`balance_after\`, \`reference_number\`, \`reference_id\`,
+        \`quantity\`, \`unit\`, \`entered_quantity\`, \`entered_unit\`, \`conversion_factor\`,
+        \`package_id\`, \`package_name\`,
+        \`balance_after\`, \`reference_number\`, \`reference_id\`,
         \`warehouse_id\`, \`warehouse_name\`, \`target_warehouse_id\`, \`target_warehouse_name\`,
         \`notes\`, \`timestamp\`, \`performed_by\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, NOW(), ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, NOW(), ?)`,
       [
         smId,
         prod.id,
         prod.name,
         prod.sku || '',
         params.movementType,
-        params.deltaQty,
+        roundQty4(params.deltaQty),
+        baseUnit,
+        enteredQty,
+        enteredUnit,
+        convFactor,
+        String(params.packageId || ''),
+        String(params.packageName || ''),
         nextStock,
         params.referenceNumber,
         params.referenceId,
@@ -4366,15 +4430,28 @@ class AccountingService {
     const [itemRows]: any = await pool.query('SELECT * FROM `solar_sales_return_items` ORDER BY `line_order` ASC, `id` ASC');
     const itemsByReturn = new Map<string, any[]>();
     for (const it of itemRows || []) {
+      let pkgComps: any[] | undefined = undefined;
+      try {
+        if (it.package_components_json) {
+          const p = JSON.parse(it.package_components_json);
+          if (Array.isArray(p)) pkgComps = p;
+        }
+      } catch {}
       const list = itemsByReturn.get(it.return_id) || [];
       list.push({
         id: it.id,
         productId: it.product_id || undefined,
+        packageId: it.package_id || undefined,
+        isPackage: Boolean(it.is_package),
         description: it.description,
         hsnCode: it.hsn_code || '',
         unit: it.unit || 'Nos',
-        originalQuantity: Number(it.original_quantity) || 0,
-        quantity: Number(it.quantity) || 0,
+        baseQuantity: it.base_quantity != null ? roundQty4(Number(it.base_quantity) || 0) : roundQty4(Number(it.quantity) || 0),
+        baseUnit: it.base_unit || it.unit || 'Nos',
+        conversionFactor: it.conversion_factor != null ? Number(it.conversion_factor) || 1 : 1,
+        packageComponents: pkgComps,
+        originalQuantity: roundQty4(Number(it.original_quantity) || 0),
+        quantity: roundQty4(Number(it.quantity) || 0),
         rate: Number(it.rate) || 0,
         taxableAmount: Number(it.taxable_amount) || 0,
         gstRate: Number(it.gst_rate) || 0,
@@ -4386,45 +4463,73 @@ class AccountingService {
       });
       itemsByReturn.set(it.return_id, list);
     }
-    return (rows || []).map((r: any) => ({
-      id: r.id,
-      returnNumber: r.return_number,
-      returnDate: toSqlDate(r.return_date) || '',
-      targetType: r.target_type === 'VENDOR_INVOICE' ? 'VENDOR_INVOICE' : 'CUSTOMER_INVOICE',
-      invoiceId: r.invoice_id,
-      invoiceNumber: r.invoice_number || '',
-      partyId: r.party_id || '',
-      partyName: r.party_name,
-      projectId: r.project_id || '',
-      projectTitle: r.project_title || '',
-      reason: r.reason || '',
-      notes: r.notes || '',
-      warehouseId: r.warehouse_id || '',
-      warehouseName: r.warehouse_name || '',
-      restockInventory: Boolean(r.restock_inventory),
-      items: itemsByReturn.get(r.id) || [],
-      subtotal: Number(r.subtotal) || 0,
-      cgstAmount: Number(r.cgst_amount) || 0,
-      sgstAmount: Number(r.sgst_amount) || 0,
-      igstAmount: Number(r.igst_amount) || 0,
-      taxAmount: Number(r.tax_amount) || 0,
-      totalAmount: Number(r.total_amount) || 0,
-      settlementMode: r.settlement_mode === 'BANK_REFUND' ? 'BANK_REFUND' : 'CREDIT_NOTE',
-      refundAmount: Number(r.refund_amount) || 0,
-      bankAccountId: r.bank_account_id || '',
-      bankAccountName: r.bank_account_name || '',
-      creditJournalEntryId: r.credit_journal_entry_id || '',
-      refundJournalEntryId: r.refund_journal_entry_id || '',
-      status: r.status || 'POSTED',
-      createdBy: r.created_by || '',
-      createdAt: r.created_at,
-      updatedAt: r.updated_at
-    }));
+    return (rows || []).map((r: any) => {
+      const modeRaw = String(r.return_mode || 'PRODUCT_ONLY').toUpperCase();
+      const returnMode =
+        modeRaw === 'FINANCIAL_ONLY' || modeRaw === 'COMBINED' ? modeRaw : 'PRODUCT_ONLY';
+      return {
+        id: r.id,
+        returnNumber: r.return_number,
+        returnDate: toSqlDate(r.return_date) || '',
+        targetType: r.target_type === 'VENDOR_INVOICE' ? 'VENDOR_INVOICE' : 'CUSTOMER_INVOICE',
+        returnMode,
+        reasonCategory: r.reason_category || '',
+        invoiceId: r.invoice_id,
+        invoiceNumber: r.invoice_number || '',
+        partyId: r.party_id || '',
+        partyName: r.party_name,
+        projectId: r.project_id || '',
+        projectTitle: r.project_title || '',
+        reason: r.reason || '',
+        notes: r.notes || '',
+        warehouseId: r.warehouse_id || '',
+        warehouseName: r.warehouse_name || '',
+        restockInventory: Boolean(r.restock_inventory),
+        items: itemsByReturn.get(r.id) || [],
+        productSubtotal: Number(r.product_subtotal ?? r.subtotal ?? 0) || 0,
+        productTaxAmount: Number(r.product_tax_amount ?? r.tax_amount ?? 0) || 0,
+        productTotalAmount: Number(r.product_total_amount ?? r.total_amount ?? 0) || 0,
+        adjustmentSubtotal: Number(r.adjustment_subtotal ?? 0) || 0,
+        adjustmentCgstAmount: Number(r.adjustment_cgst_amount ?? 0) || 0,
+        adjustmentSgstAmount: Number(r.adjustment_sgst_amount ?? 0) || 0,
+        adjustmentIgstAmount: Number(r.adjustment_igst_amount ?? 0) || 0,
+        adjustmentTaxAmount: Number(r.adjustment_tax_amount ?? 0) || 0,
+        adjustmentTotalAmount: Number(r.adjustment_total_amount ?? 0) || 0,
+        subtotal: Number(r.subtotal) || 0,
+        cgstAmount: Number(r.cgst_amount) || 0,
+        sgstAmount: Number(r.sgst_amount) || 0,
+        igstAmount: Number(r.igst_amount) || 0,
+        taxAmount: Number(r.tax_amount) || 0,
+        totalAmount: Number(r.total_amount) || 0,
+        settlementMode: r.settlement_mode === 'BANK_REFUND' ? 'BANK_REFUND' : 'CREDIT_NOTE',
+        refundAmount: Number(r.refund_amount) || 0,
+        bankAccountId: r.bank_account_id || '',
+        bankAccountName: r.bank_account_name || '',
+        creditJournalEntryId: r.credit_journal_entry_id || '',
+        refundJournalEntryId: r.refund_journal_entry_id || '',
+        status: r.status || 'POSTED',
+        createdBy: r.created_by || '',
+        createdAt: r.created_at,
+        updatedAt: r.updated_at
+      };
+    });
   }
 
   public async createSalesReturn(pool: mysql.Pool, payload: any, actor: any): Promise<any> {
     await this.ensureAccountingSchema(pool);
     const targetType = payload?.targetType === 'VENDOR_INVOICE' ? 'VENDOR_INVOICE' : 'CUSTOMER_INVOICE';
+    const rawMode = String(payload?.returnMode || 'PRODUCT_ONLY').toUpperCase().trim();
+    const returnMode = (rawMode === 'FINANCIAL_ONLY' || rawMode === 'COMBINED') ? rawMode : 'PRODUCT_ONLY';
+
+    if (returnMode !== 'PRODUCT_ONLY') {
+      const actorRole = String(actor?.role || '').toUpperCase().trim();
+      if (!['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'ACCOUNTS MANAGER'].includes(actorRole)) {
+        const err: any = new Error('Only Admin or Accountant roles can issue Financial / GST Adjustment credit notes.');
+        err.statusCode = 403;
+        throw err;
+      }
+    }
+
     const invoiceId = String(payload?.invoiceId || '').trim();
     if (!invoiceId) {
       const err: any = new Error('Source invoice is required for a sales return.');
@@ -4433,7 +4538,7 @@ class AccountingService {
     }
     const rawItems = Array.isArray(payload?.items) ? payload.items : [];
     const submittedItems = rawItems.filter((it: any) => Number(it?.quantity || 0) > 0);
-    if (submittedItems.length === 0) {
+    if (returnMode === 'PRODUCT_ONLY' && submittedItems.length === 0) {
       const err: any = new Error('Specify return quantity greater than 0 for at least one line item.');
       err.statusCode = 400;
       throw err;
@@ -4474,7 +4579,7 @@ class AccountingService {
         } catch {
           origItems = [];
         }
-        isInterState = Number(inv.igst_amount || 0) > 0;
+        isInterState = String(inv.supply_type || '').toUpperCase() === 'INTER_STATE' || Number(inv.igst_amount || 0) > 0;
         partyId = inv.customer_id || '';
         partyName = inv.customer_name || 'Solar Customer';
         projectId = inv.project_id || '';
@@ -4498,113 +4603,219 @@ class AccountingService {
           'SELECT * FROM `solar_vendor_sales_invoice_items` WHERE `invoice_id` = ? ORDER BY `line_order` ASC',
           [invoiceId]
         );
-        origItems = (vsiItems || []).map((r: any) => ({
-          productId: r.product_id || undefined,
-          description: r.description,
-          hsnCode: r.hsn_code || '',
-          unit: r.unit || 'NOS',
-          quantity: Number(r.quantity) || 0,
-          rate: Number(r.rate) || 0,
-          taxableAmount: Number(r.taxable_amount) || 0,
-          gstRate: Number(r.gst_rate) || 0
-        }));
+        origItems = (vsiItems || []).map((r: any) => {
+          let pkgComps: any[] | undefined = undefined;
+          try {
+            if (r.package_components_json) {
+              const p = JSON.parse(r.package_components_json);
+              if (Array.isArray(p)) pkgComps = p;
+            }
+          } catch {}
+          return {
+            productId: r.product_id || undefined,
+            packageId: r.package_id || undefined,
+            isPackage: Boolean(r.is_package),
+            baseQuantity: r.base_quantity != null ? Number(r.base_quantity) : Number(r.quantity) || 0,
+            baseUnit: r.base_unit || r.unit || 'NOS',
+            conversionFactor: r.conversion_factor != null ? Number(r.conversion_factor) || 1 : 1,
+            packageComponents: pkgComps,
+            description: r.description,
+            hsnCode: r.hsn_code || '',
+            unit: r.unit || 'NOS',
+            quantity: Number(r.quantity) || 0,
+            rate: Number(r.rate) || 0,
+            taxableAmount: Number(r.taxable_amount) || 0,
+            gstRate: Number(r.gst_rate) || 0
+          };
+        });
         isInterState = inv.supply_type === 'INTER_STATE' || Number(inv.igst_amount || 0) > 0;
         partyId = inv.vendor_id || '';
         partyName = inv.vendor_name || 'Vendor';
+        defaultWarehouseId = inv.warehouse_id || '';
       }
 
       // Compute previously returned quantities per item key
       const [prevItemRows]: any = await conn.query(
-        `SELECT sri.\`product_id\`, sri.\`description\`, SUM(sri.\`quantity\`) AS prev_qty
+        `SELECT sri.\`product_id\`, sri.\`package_id\`, sri.\`description\`, SUM(sri.\`quantity\`) AS prev_qty
          FROM \`solar_sales_return_items\` sri
          INNER JOIN \`solar_sales_returns\` sr ON sr.\`id\` = sri.\`return_id\`
          WHERE sr.\`target_type\` = ? AND sr.\`invoice_id\` = ? AND sr.\`status\` = 'POSTED'
-         GROUP BY sri.\`product_id\`, sri.\`description\``,
+         GROUP BY sri.\`product_id\`, sri.\`package_id\`, sri.\`description\``,
         [targetType, invoiceId]
       );
       const prevByKey = new Map<string, number>();
       for (const r of prevItemRows || []) {
-        const key = r.product_id ? `pid:${r.product_id}` : `desc:${String(r.description || '').trim().toLowerCase()}`;
-        prevByKey.set(key, (prevByKey.get(key) || 0) + (Number(r.prev_qty) || 0));
+        const key = r.package_id
+          ? `pkg:${r.package_id}`
+          : r.product_id
+          ? `pid:${r.product_id}`
+          : `desc:${String(r.description || '').trim().toLowerCase()}`;
+        prevByKey.set(key, roundQty4((prevByKey.get(key) || 0) + (Number(r.prev_qty) || 0)));
       }
 
-      let subtotal = 0;
-      let cgstTotal = 0;
-      let sgstTotal = 0;
-      let igstTotal = 0;
+      let productSubtotal = 0;
+      let productCgst = 0;
+      let productSgst = 0;
+      let productIgst = 0;
       const computedLines: any[] = [];
 
-      for (const subItem of submittedItems) {
-        const reqPid = String(subItem?.productId || '').trim();
-        const reqDesc = String(subItem?.description || '').trim();
-        const qty = Math.round(Number(subItem.quantity) * 1000) / 1000;
-        if (!Number.isFinite(qty) || qty <= 0) continue;
+      if (returnMode !== 'FINANCIAL_ONLY') {
+        for (const subItem of submittedItems) {
+          const reqPid = String(subItem?.productId || '').trim();
+          const reqPkgId = String(subItem?.packageId || '').trim();
+          const reqDesc = String(subItem?.description || '').trim();
+          const qty = roundQty4(Number(subItem.quantity) || 0);
+          if (!Number.isFinite(qty) || qty <= 0) continue;
 
-        const match = origItems.find((oi: any) =>
-          (reqPid && String(oi.productId || '') === reqPid) ||
-          (reqDesc && String(oi.description || oi.productName || oi.name || '').trim().toLowerCase() === reqDesc.toLowerCase())
-        );
-        if (!match) {
-          const err: any = new Error(`Return item "${reqDesc || reqPid}" does not match any line item on invoice ${inv.invoice_number}.`);
-          err.statusCode = 400;
-          throw err;
-        }
-
-        const origQty = Number(match.quantity || 0);
-        const itemKey = (match.productId || reqPid)
-          ? `pid:${match.productId || reqPid}`
-          : `desc:${String(match.description || match.productName || match.name || reqDesc).trim().toLowerCase()}`;
-        const prevQty = prevByKey.get(itemKey) || 0;
-        const maxRemainingQty = Math.round(Math.max(0, origQty - prevQty) * 1000) / 1000;
-        if (qty > maxRemainingQty + 0.001) {
-          const err: any = new Error(
-            `Return quantity (${qty}) for "${match.description || match.productName || reqDesc}" exceeds remaining returnable quantity (${maxRemainingQty}).`
+          const match = origItems.find((oi: any) =>
+            (reqPkgId && String(oi.packageId || '') === reqPkgId) ||
+            (reqPid && String(oi.productId || '') === reqPid) ||
+            (reqDesc && String(oi.description || oi.productName || oi.name || '').trim().toLowerCase() === reqDesc.toLowerCase())
           );
-          err.statusCode = 400;
-          throw err;
+          if (!match) {
+            const err: any = new Error(`Return item "${reqDesc || reqPkgId || reqPid}" does not match any line item on invoice ${inv.invoice_number}.`);
+            err.statusCode = 400;
+            throw err;
+          }
+
+          const origQty = roundQty4(Number(match.quantity || 0));
+          const effPkgId = String(match.packageId || reqPkgId || '').trim();
+          const effPid = String(match.productId || reqPid || '').trim();
+          const itemKey = effPkgId
+            ? `pkg:${effPkgId}`
+            : effPid
+            ? `pid:${effPid}`
+            : `desc:${String(match.description || match.productName || match.name || reqDesc).trim().toLowerCase()}`;
+          const prevQty = prevByKey.get(itemKey) || 0;
+          const maxRemainingQty = roundQty4(Math.max(0, origQty - prevQty));
+          if (qty > maxRemainingQty + 0.0001) {
+            const err: any = new Error(
+              `Return quantity (${qty}) for "${match.description || match.productName || reqDesc}" exceeds remaining returnable quantity (${maxRemainingQty}).`
+            );
+            err.statusCode = 400;
+            throw err;
+          }
+          prevByKey.set(itemKey, roundQty4(prevQty + qty));
+
+          const origRate = Number(match.rate ?? match.unitPrice ?? 0);
+          const origTaxable = Number(match.taxableAmount ?? match.total ?? (origQty * origRate));
+          const effectiveUnitRate = origQty > 0 ? (origTaxable / origQty) : origRate;
+          const lineTaxable = round2(qty * effectiveUnitRate);
+          const gstRate = Number(match.gstRate ?? match.taxRatePercent ?? (Number(inv.subtotal || 0) > 0 ? round2((Number(inv.tax_amount ?? inv.gst_amount ?? 0) / Number(inv.subtotal)) * 100) : 0));
+          const lineTax = round2((lineTaxable * gstRate) / 100);
+          const lineIgst = isInterState ? lineTax : 0;
+          const lineCgst = isInterState ? 0 : round2(lineTax / 2);
+          const lineSgst = isInterState ? 0 : round2(lineTax - lineCgst);
+          const lineTotal = round2(lineTaxable + lineTax);
+
+          productSubtotal = round2(productSubtotal + lineTaxable);
+          productCgst = round2(productCgst + lineCgst);
+          productSgst = round2(productSgst + lineSgst);
+          productIgst = round2(productIgst + lineIgst);
+
+          const isPkg = Boolean(match.isPackage || effPkgId);
+          const convFactor = isPkg ? 1 : (Number(match.conversionFactor || subItem.conversionFactor || 1) || 1);
+          const baseQuantity = isPkg ? qty : roundQty4(qty * convFactor);
+          const baseUnit = String(match.baseUnit || subItem.baseUnit || match.unit || 'Nos');
+
+          computedLines.push({
+            productId: effPid || null,
+            packageId: effPkgId || null,
+            isPackage: isPkg,
+            baseQuantity,
+            baseUnit,
+            conversionFactor: convFactor,
+            packageComponents: Array.isArray(match.packageComponents)
+              ? match.packageComponents
+              : (Array.isArray(subItem.packageComponents) ? subItem.packageComponents : null),
+            description: String(match.description || match.productName || match.name || reqDesc),
+            hsnCode: String(match.hsnCode || ''),
+            unit: String(match.unit || 'Nos'),
+            originalQuantity: origQty,
+            quantity: qty,
+            rate: round2(effectiveUnitRate),
+            taxableAmount: lineTaxable,
+            gstRate,
+            cgstAmount: lineCgst,
+            sgstAmount: lineSgst,
+            igstAmount: lineIgst,
+            taxAmount: lineTax,
+            totalAmount: lineTotal
+          });
         }
-        prevByKey.set(itemKey, prevQty + qty);
-
-        const origRate = Number(match.rate ?? match.unitPrice ?? 0);
-        const origTaxable = Number(match.taxableAmount ?? match.total ?? (origQty * origRate));
-        const effectiveUnitRate = origQty > 0 ? (origTaxable / origQty) : origRate;
-        const lineTaxable = round2(qty * effectiveUnitRate);
-        const gstRate = Number(match.gstRate ?? match.taxRatePercent ?? (Number(inv.subtotal || 0) > 0 ? round2((Number(inv.tax_amount ?? inv.gst_amount ?? 0) / Number(inv.subtotal)) * 100) : 0));
-        const lineTax = round2((lineTaxable * gstRate) / 100);
-        const lineIgst = isInterState ? lineTax : 0;
-        const lineCgst = isInterState ? 0 : round2(lineTax / 2);
-        const lineSgst = isInterState ? 0 : round2(lineTax - lineCgst);
-        const lineTotal = round2(lineTaxable + lineTax);
-
-        subtotal = round2(subtotal + lineTaxable);
-        cgstTotal = round2(cgstTotal + lineCgst);
-        sgstTotal = round2(sgstTotal + lineSgst);
-        igstTotal = round2(igstTotal + lineIgst);
-
-        computedLines.push({
-          productId: match.productId || reqPid || null,
-          description: String(match.description || match.productName || match.name || reqDesc),
-          hsnCode: String(match.hsnCode || ''),
-          unit: String(match.unit || 'Nos'),
-          originalQuantity: origQty,
-          quantity: qty,
-          rate: round2(effectiveUnitRate),
-          taxableAmount: lineTaxable,
-          gstRate,
-          cgstAmount: lineCgst,
-          sgstAmount: lineSgst,
-          igstAmount: lineIgst,
-          taxAmount: lineTax,
-          totalAmount: lineTotal
-        });
       }
 
-      if (computedLines.length === 0) {
+      // Compute financial / GST adjustment amounts when mode is FINANCIAL_ONLY or COMBINED
+      const isFinancialMode = returnMode === 'FINANCIAL_ONLY' || returnMode === 'COMBINED';
+      const adjustmentSubtotal = isFinancialMode ? round2(Math.max(0, Number(payload?.adjustmentSubtotal ?? 0) || 0)) : 0;
+      let adjustmentCgst = 0;
+      let adjustmentSgst = 0;
+      let adjustmentIgst = 0;
+
+      if (isFinancialMode) {
+        const hasSplit =
+          payload?.adjustmentCgstAmount !== undefined ||
+          payload?.adjustmentSgstAmount !== undefined ||
+          payload?.adjustmentIgstAmount !== undefined;
+        if (hasSplit) {
+          adjustmentCgst = round2(Math.max(0, Number(payload?.adjustmentCgstAmount ?? 0) || 0));
+          adjustmentSgst = round2(Math.max(0, Number(payload?.adjustmentSgstAmount ?? 0) || 0));
+          adjustmentIgst = round2(Math.max(0, Number(payload?.adjustmentIgstAmount ?? 0) || 0));
+          if (isInterState && (adjustmentCgst > 0.01 || adjustmentSgst > 0.01)) {
+            const err: any = new Error('Inter-state invoice financial adjustments must use IGST only (CGST/SGST must be 0).');
+            err.statusCode = 400;
+            throw err;
+          }
+          if (!isInterState && adjustmentIgst > 0.01) {
+            const err: any = new Error('Intra-state invoice financial adjustments must use CGST + SGST only (IGST must be 0).');
+            err.statusCode = 400;
+            throw err;
+          }
+        } else if (Number(payload?.adjustmentTaxAmount ?? 0) > 0) {
+          const t = round2(Number(payload.adjustmentTaxAmount));
+          if (isInterState) {
+            adjustmentIgst = t;
+          } else {
+            adjustmentCgst = round2(t / 2);
+            adjustmentSgst = round2(t - adjustmentCgst);
+          }
+        } else if (Number(payload?.adjustmentGstRate ?? 0) > 0 && adjustmentSubtotal > 0) {
+          const t = round2((adjustmentSubtotal * Number(payload.adjustmentGstRate)) / 100);
+          if (isInterState) {
+            adjustmentIgst = t;
+          } else {
+            adjustmentCgst = round2(t / 2);
+            adjustmentSgst = round2(t - adjustmentCgst);
+          }
+        }
+      }
+
+      const adjustmentTaxAmount = round2(adjustmentCgst + adjustmentSgst + adjustmentIgst);
+      const adjustmentTotalAmount = round2(adjustmentSubtotal + adjustmentTaxAmount);
+
+      if (returnMode === 'PRODUCT_ONLY' && computedLines.length === 0) {
         const err: any = new Error('No valid returnable line items found.');
         err.statusCode = 400;
         throw err;
       }
+      if (returnMode === 'FINANCIAL_ONLY' && adjustmentTotalAmount <= 0) {
+        const err: any = new Error('Financial / GST adjustment total must be greater than zero.');
+        err.statusCode = 400;
+        throw err;
+      }
+      if (returnMode === 'COMBINED' && computedLines.length === 0 && adjustmentTotalAmount <= 0) {
+        const err: any = new Error('Specify returned products or a financial/GST adjustment greater than zero.');
+        err.statusCode = 400;
+        throw err;
+      }
 
+      const productTaxAmount = round2(productCgst + productSgst + productIgst);
+      const productTotalAmount = round2(productSubtotal + productTaxAmount);
+
+      const subtotal = round2(productSubtotal + adjustmentSubtotal);
+      const cgstTotal = round2(productCgst + adjustmentCgst);
+      const sgstTotal = round2(productSgst + adjustmentSgst);
+      const igstTotal = round2(productIgst + adjustmentIgst);
       const taxAmount = round2(cgstTotal + sgstTotal + igstTotal);
       const totalAmount = round2(subtotal + taxAmount);
 
@@ -4614,7 +4825,7 @@ class AccountingService {
       const invRefunded = round2(Number(inv.refunded_amount || 0));
       const remainingReturnValue = round2(Math.max(0, invTotal - invReturned));
       if (totalAmount > remainingReturnValue + 0.05) {
-        const err: any = new Error(`Return total (₹${totalAmount.toFixed(2)}) exceeds remaining non-returned invoice value (₹${remainingReturnValue.toFixed(2)}).`);
+        const err: any = new Error(`Return / Adjustment total (₹${totalAmount.toFixed(2)}) exceeds remaining non-returned invoice value (₹${remainingReturnValue.toFixed(2)}).`);
         err.statusCode = 400;
         throw err;
       }
@@ -4660,17 +4871,19 @@ class AccountingService {
 
       const id = `sr-${Date.now()}-${randHex(3)}`;
       const returnNumber = String(payload?.returnNumber || `CN-${returnDate.slice(0, 4)}-${randDigits(4)}`).trim();
-      const restockInventory = payload?.restockInventory !== false;
+      const restockInventory = returnMode === 'FINANCIAL_ONLY' ? false : (payload?.restockInventory !== false);
       const warehouseId = String(payload?.warehouseId || defaultWarehouseId || '').trim();
       const warehouseName = String(payload?.warehouseName || '').trim();
+      const reasonCategory = String(payload?.reasonCategory || '').trim();
       const actorName = String(actor?.name || actor?.email || 'Admin');
 
       // 1. Post Credit Note Journal Entry: Dr Revenue (+ Dr Output GST) / Cr AR
       const revAccId = targetType === 'VENDOR_INVOICE' ? 'acc-4030' : (settings.default_sales_account_id || 'acc-4010');
-      const cnLines: any[] = [
-        {
+      const cnLines: any[] = [];
+      if (subtotal > 0) {
+        cnLines.push({
           accountId: revAccId,
-          description: `Sales Return ${returnNumber} against ${inv.invoice_number}`,
+          description: `${returnMode === 'FINANCIAL_ONLY' ? 'Credit Note Adjustment' : 'Sales Return'} ${returnNumber} against ${inv.invoice_number}`,
           projectId,
           projectTitle,
           partyType: targetType === 'VENDOR_INVOICE' ? 'VENDOR' : 'CUSTOMER',
@@ -4678,8 +4891,8 @@ class AccountingService {
           partyName,
           debit: subtotal,
           credit: 0
-        }
-      ];
+        });
+      }
       if (taxAmount > 0) {
         cnLines.push({
           accountId: settings.default_output_gst_account_id || 'acc-2100',
@@ -4712,7 +4925,7 @@ class AccountingService {
           referenceType: 'SALES_RETURN',
           referenceId: id,
           referenceNumber: returnNumber,
-          narration: `Sales Return ${returnNumber} against ${inv.invoice_number} (${partyName})`,
+          narration: `${returnMode === 'FINANCIAL_ONLY' ? 'GST/Price Credit Note' : 'Sales Return'} ${returnNumber} against ${inv.invoice_number} (${partyName})`,
           status: 'POSTED',
           lines: cnLines
         },
@@ -4767,40 +4980,80 @@ class AccountingService {
       // 3. Persist Sales Return header & lines
       await conn.query(
         `INSERT INTO \`solar_sales_returns\`
-         (\`id\`, \`return_number\`, \`return_date\`, \`target_type\`, \`invoice_id\`, \`invoice_number\`, \`party_id\`, \`party_name\`, \`project_id\`, \`project_title\`, \`reason\`, \`notes\`, \`warehouse_id\`, \`warehouse_name\`, \`restock_inventory\`, \`subtotal\`, \`cgst_amount\`, \`sgst_amount\`, \`igst_amount\`, \`tax_amount\`, \`total_amount\`, \`settlement_mode\`, \`refund_amount\`, \`bank_account_id\`, \`bank_account_name\`, \`credit_journal_entry_id\`, \`refund_journal_entry_id\`, \`status\`, \`created_by\`)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'POSTED', ?)`,
+         (\`id\`, \`return_number\`, \`return_date\`, \`target_type\`, \`return_mode\`, \`reason_category\`, \`invoice_id\`, \`invoice_number\`, \`party_id\`, \`party_name\`, \`project_id\`, \`project_title\`, \`reason\`, \`notes\`, \`warehouse_id\`, \`warehouse_name\`, \`restock_inventory\`,
+          \`product_subtotal\`, \`product_tax_amount\`, \`product_total_amount\`,
+          \`adjustment_subtotal\`, \`adjustment_cgst_amount\`, \`adjustment_sgst_amount\`, \`adjustment_igst_amount\`, \`adjustment_tax_amount\`, \`adjustment_total_amount\`,
+          \`subtotal\`, \`cgst_amount\`, \`sgst_amount\`, \`igst_amount\`, \`tax_amount\`, \`total_amount\`, \`settlement_mode\`, \`refund_amount\`, \`bank_account_id\`, \`bank_account_name\`, \`credit_journal_entry_id\`, \`refund_journal_entry_id\`, \`status\`, \`created_by\`)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'POSTED', ?)`,
         [
-          id, returnNumber, returnDate, targetType, inv.id, inv.invoice_number, partyId, partyName,
+          id, returnNumber, returnDate, targetType, returnMode, reasonCategory, inv.id, inv.invoice_number, partyId, partyName,
           projectId, projectTitle, String(payload?.reason || '').trim(), String(payload?.notes || '').trim(),
-          warehouseId, warehouseName, restockInventory ? 1 : 0, subtotal, cgstTotal, sgstTotal, igstTotal, taxAmount, totalAmount,
+          warehouseId, warehouseName, restockInventory ? 1 : 0,
+          productSubtotal, productTaxAmount, productTotalAmount,
+          adjustmentSubtotal, adjustmentCgst, adjustmentSgst, adjustmentIgst, adjustmentTaxAmount, adjustmentTotalAmount,
+          subtotal, cgstTotal, sgstTotal, igstTotal, taxAmount, totalAmount,
           settlementMode, refundAmount, bank?.id || '', bank?.account_name || '', creditJournalEntryId, refundJournalEntryId, actorName
         ]
       );
 
       for (let i = 0; i < computedLines.length; i++) {
         const li = computedLines[i];
+        const pkgCompsJson = Array.isArray(li.packageComponents) && li.packageComponents.length > 0
+          ? JSON.stringify(li.packageComponents)
+          : null;
         await conn.query(
           `INSERT INTO \`solar_sales_return_items\`
-           (\`id\`, \`return_id\`, \`line_order\`, \`product_id\`, \`description\`, \`hsn_code\`, \`unit\`, \`original_quantity\`, \`quantity\`, \`rate\`, \`taxable_amount\`, \`gst_rate\`, \`cgst_amount\`, \`sgst_amount\`, \`igst_amount\`, \`tax_amount\`, \`total_amount\`)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           (\`id\`, \`return_id\`, \`line_order\`, \`product_id\`, \`package_id\`, \`is_package\`, \`description\`, \`hsn_code\`, \`unit\`, \`base_quantity\`, \`base_unit\`, \`conversion_factor\`, \`package_components_json\`, \`original_quantity\`, \`quantity\`, \`rate\`, \`taxable_amount\`, \`gst_rate\`, \`cgst_amount\`, \`sgst_amount\`, \`igst_amount\`, \`tax_amount\`, \`total_amount\`)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
-            `sri-${id}-${i}`, id, i, li.productId || null, li.description, li.hsnCode, li.unit,
+            `sri-${id}-${i}`, id, i, li.productId || null, li.packageId || null, li.isPackage ? 1 : 0,
+            li.description, li.hsnCode, li.unit, li.baseQuantity, li.baseUnit, li.conversionFactor, pkgCompsJson,
             li.originalQuantity, li.quantity, li.rate, li.taxableAmount, li.gstRate,
             li.cgstAmount, li.sgstAmount, li.igstAmount, li.taxAmount, li.totalAmount
           ]
         );
-        if (restockInventory && li.productId) {
-          await this.adjustProductStockTx(conn, {
-            productId: li.productId,
-            deltaQty: li.quantity,
-            warehouseId,
-            warehouseName,
-            movementType: 'SALES_RETURN',
-            referenceNumber: returnNumber,
-            referenceId: id,
-            notes: `Sales Return ${returnNumber} against ${inv.invoice_number}`,
-            actorName
-          });
+        if (restockInventory) {
+          if (li.isPackage && Array.isArray(li.packageComponents) && li.packageComponents.length > 0) {
+            for (const comp of li.packageComponents) {
+              const cid = String(comp?.productId || '').trim();
+              if (!cid) continue;
+              const compBase = roundQty4((Number(comp.baseQuantity ?? comp.quantity) || 0) * li.quantity);
+              await this.adjustProductStockTx(conn, {
+                productId: cid,
+                deltaQty: compBase,
+                warehouseId,
+                warehouseName,
+                movementType: 'SALES_RETURN',
+                referenceNumber: returnNumber,
+                referenceId: id,
+                notes: `Package "${li.description}" returned (${returnNumber}) against ${inv.invoice_number}`,
+                actorName,
+                unit: String(comp.baseUnit || comp.unit || 'NOS'),
+                enteredQuantity: roundQty4((Number(comp.quantity) || 0) * li.quantity),
+                enteredUnit: String(comp.unit || comp.baseUnit || 'NOS'),
+                conversionFactor: Number(comp.conversionFactor || 1) || 1,
+                packageId: li.packageId || '',
+                packageName: li.description
+              });
+            }
+          } else if (li.productId) {
+            const deltaBase = roundQty4(li.quantity * (li.conversionFactor || 1));
+            await this.adjustProductStockTx(conn, {
+              productId: li.productId,
+              deltaQty: deltaBase,
+              warehouseId,
+              warehouseName,
+              movementType: 'SALES_RETURN',
+              referenceNumber: returnNumber,
+              referenceId: id,
+              notes: `Sales Return ${returnNumber} against ${inv.invoice_number}`,
+              actorName,
+              unit: li.baseUnit || li.unit,
+              enteredQuantity: li.quantity,
+              enteredUnit: li.unit,
+              conversionFactor: li.conversionFactor || 1
+            });
+          }
         }
       }
 
@@ -4843,10 +5096,10 @@ class AccountingService {
         'CREATE_SALES_RETURN',
         id,
         returnNumber,
-        `Recorded Sales Return ${returnNumber} (₹${totalAmount.toFixed(2)}${refundAmount > 0 ? `, Refund ₹${refundAmount.toFixed(2)}` : ''}) against ${inv.invoice_number}`
+        `Recorded ${returnMode} Credit Note ${returnNumber} (₹${totalAmount.toFixed(2)}${refundAmount > 0 ? `, Refund ₹${refundAmount.toFixed(2)}` : ''}) against ${inv.invoice_number}`
       );
       await conn.commit();
-      return { id, returnNumber, totalAmount, refundAmount, creditJournalEntryId, refundJournalEntryId };
+      return { id, returnNumber, returnMode, totalAmount, refundAmount, creditJournalEntryId, refundJournalEntryId };
     } catch (err) {
       await conn.rollback();
       throw err;
@@ -4872,12 +5125,38 @@ class AccountingService {
       const [items]: any = await conn.query('SELECT * FROM `solar_sales_return_items` WHERE `return_id` = ?', [id]);
       const actorName = String(actor?.name || actor?.email || 'Admin');
 
-      if (sr.restock_inventory) {
+      if (sr.restock_inventory && String(sr.return_mode || 'PRODUCT_ONLY').toUpperCase() !== 'FINANCIAL_ONLY') {
         for (const li of items || []) {
-          if (li.product_id) {
+          let pkgComps: any[] = [];
+          try {
+            if (li.package_components_json) {
+              const p = JSON.parse(li.package_components_json);
+              if (Array.isArray(p)) pkgComps = p;
+            }
+          } catch {}
+          if (Boolean(li.is_package) && pkgComps.length > 0) {
+            for (const comp of pkgComps) {
+              const cid = String(comp?.productId || '').trim();
+              if (!cid) continue;
+              const deltaBase = roundQty4((Number(comp.baseQuantity ?? comp.quantity) || 0) * Number(li.quantity || 0));
+              await this.adjustProductStockTx(conn, {
+                productId: cid,
+                deltaQty: -deltaBase,
+                warehouseId: sr.warehouse_id || '',
+                warehouseName: sr.warehouse_name || '',
+                movementType: 'SALES_RETURN',
+                referenceNumber: `REV-${sr.return_number}`,
+                referenceId: `${id}-REV`,
+                notes: `Reversed Package Return ${sr.return_number}`,
+                actorName
+              });
+            }
+          } else if (li.product_id) {
+            const factor = Number(li.conversion_factor || 1) || 1;
+            const deltaBase = roundQty4(Number(li.quantity || 0) * factor);
             await this.adjustProductStockTx(conn, {
               productId: li.product_id,
-              deltaQty: -Number(li.quantity || 0),
+              deltaQty: -deltaBase,
               warehouseId: sr.warehouse_id || '',
               warehouseName: sr.warehouse_name || '',
               movementType: 'SALES_RETURN',

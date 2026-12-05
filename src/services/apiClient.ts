@@ -870,6 +870,47 @@ class ApiClient {
     return data;
   }
 
+  // --- Product Packages & Bundles ---
+  async getProductPackages(): Promise<any[]> {
+    const res = await this.request(`${this.baseUrl}/product-packages`, {
+      headers: this.getAuthHeaders()
+    });
+    return (await this.handleResponse(res)) || [];
+  }
+
+  async saveProductPackage(pkg: any): Promise<any> {
+    const isEdit = Boolean(pkg?.id && pkg?._isEdit);
+    const payload = { ...pkg };
+    delete payload._isEdit;
+    const url = isEdit
+      ? `${this.baseUrl}/product-packages/${encodeURIComponent(payload.id)}`
+      : `${this.baseUrl}/product-packages`;
+    const res = await this.request(url, {
+      method: isEdit ? 'PUT' : 'POST',
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    return await this.handleResponse(res);
+  }
+
+  async toggleProductPackageStatus(id: string, isActive: boolean): Promise<any> {
+    const res = await this.request(`${this.baseUrl}/product-packages/${encodeURIComponent(id)}/status`, {
+      method: 'POST',
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ isActive })
+    });
+    return await this.handleResponse(res);
+  }
+
+  async deleteProductPackage(id: string): Promise<boolean> {
+    const res = await this.request(`${this.baseUrl}/product-packages/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: this.getAuthHeaders()
+    });
+    await this.handleResponse(res);
+    return true;
+  }
+
   // --- Vendors ---
   async getVendors(): Promise<any[]> {
     const res = await this.request(`${this.baseUrl}/vendors`);

@@ -247,6 +247,11 @@ function ensureRequiredTables($pdo) {
             'gst_type' => "VARCHAR(32) DEFAULT 'REGULAR'"
         ],
         'solar_products' => [
+            'base_unit' => "VARCHAR(32) DEFAULT ''",
+            'allowed_selling_units_json' => 'LONGTEXT DEFAULT NULL',
+            'unit_conversions_json' => 'LONGTEXT DEFAULT NULL',
+            'quantity_precision' => 'INT NOT NULL DEFAULT 3',
+            'allow_fractional_sale' => 'TINYINT(1) NOT NULL DEFAULT 1',
             'gst_rate' => 'DECIMAL(5,2) DEFAULT 18.00',
             'selling_price' => 'DECIMAL(12,2) DEFAULT 0.00',
             'location' => "VARCHAR(255) DEFAULT ''",
@@ -340,12 +345,24 @@ function ensureRequiredTables($pdo) {
             'returned_amount' => 'DECIMAL(14,2) DEFAULT 0.00',
             'refunded_amount' => 'DECIMAL(14,2) DEFAULT 0.00',
             'bank_account_id' => "VARCHAR(64) DEFAULT ''",
+            'stock_deductions_json' => 'LONGTEXT DEFAULT NULL',
             'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'
         ],
         'solar_vendor_sales_invoices' => [
             'returned_amount' => 'DECIMAL(14,2) NOT NULL DEFAULT 0.00',
             'refunded_amount' => 'DECIMAL(14,2) NOT NULL DEFAULT 0.00',
-            'bank_account_id' => "VARCHAR(64) DEFAULT ''"
+            'bank_account_id' => "VARCHAR(64) DEFAULT ''",
+            'warehouse_id' => "VARCHAR(64) DEFAULT ''",
+            'stock_deducted' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'stock_deductions_json' => 'LONGTEXT DEFAULT NULL'
+        ],
+        'solar_vendor_sales_invoice_items' => [
+            'package_id' => 'VARCHAR(64) DEFAULT NULL',
+            'is_package' => 'TINYINT(1) NOT NULL DEFAULT 0',
+            'base_quantity' => 'DECIMAL(14,4) DEFAULT NULL',
+            'base_unit' => "VARCHAR(32) DEFAULT ''",
+            'conversion_factor' => 'DECIMAL(14,6) NOT NULL DEFAULT 1.000000',
+            'package_components_json' => 'LONGTEXT DEFAULT NULL'
         ],
         'solar_vendor_sales_payments' => [
             'bank_account_id' => "VARCHAR(64) DEFAULT ''",
@@ -367,7 +384,13 @@ function ensureRequiredTables($pdo) {
             'warehouse_name' => "VARCHAR(255) DEFAULT ''",
             'target_warehouse_id' => "VARCHAR(64) DEFAULT ''",
             'target_warehouse_name' => "VARCHAR(255) DEFAULT ''",
-            'reference_id' => "VARCHAR(64) DEFAULT ''"
+            'reference_id' => "VARCHAR(64) DEFAULT ''",
+            'unit' => "VARCHAR(32) DEFAULT ''",
+            'entered_quantity' => 'DECIMAL(14,4) DEFAULT NULL',
+            'entered_unit' => "VARCHAR(32) DEFAULT ''",
+            'conversion_factor' => 'DECIMAL(14,6) DEFAULT 1.000000',
+            'package_id' => "VARCHAR(64) DEFAULT ''",
+            'package_name' => "VARCHAR(255) DEFAULT ''"
         ],
         'solar_stock_audits' => [
             'items_audited' => 'INT DEFAULT 0',
@@ -392,17 +415,28 @@ function ensureRequiredTables($pdo) {
         } catch (Exception $e) {}
     }
 
-    // Safely widen currency columns to DECIMAL(18,2) so large contract values / inflows never hit 14,2 caps
+    // Safely widen currency and fractional quantity columns without LIKE ? binding
     $widenMigrations = [
-        ['solar_projects', 'total_value', 'DECIMAL(18,2) NOT NULL DEFAULT 0.00'],
-        ['solar_projects', 'received_inflow', 'DECIMAL(18,2) DEFAULT NULL'],
-        ['solar_payments', 'amount', 'DECIMAL(18,2) NOT NULL DEFAULT 0.00']
+        ['solar_projects', 'total_value', 'DECIMAL(18,2) NOT NULL DEFAULT 0.00', '(18,'],
+        ['solar_projects', 'received_inflow', 'DECIMAL(18,2) DEFAULT NULL', '(18,'],
+        ['solar_payments', 'amount', 'DECIMAL(18,2) NOT NULL DEFAULT 0.00', '(18,'],
+        ['solar_products', 'current_stock', 'DECIMAL(14,4) DEFAULT 0.0000', '(14,4)'],
+        ['solar_products', 'reorder_level', 'DECIMAL(14,4) DEFAULT 0.0000', '(14,4)'],
+        ['solar_stock_movements', 'quantity', 'DECIMAL(14,4) NOT NULL', '(14,4)'],
+        ['solar_stock_movements', 'balance_after', 'DECIMAL(14,4) NOT NULL', '(14,4)'],
+        ['solar_vendor_sales_invoice_items', 'quantity', 'DECIMAL(14,4) NOT NULL DEFAULT 1.0000', '(14,4)']
     ];
     foreach ($widenMigrations as $wm) {
         try {
-            $colRows = $pdo->query("SHOW COLUMNS FROM `{$wm[0]}` LIKE '{$wm[1]}'")->fetchAll(PDO::FETCH_ASSOC);
-            $currentType = strtolower((string)($colRows[0]['Type'] ?? ''));
-            if ($currentType !== '' && strpos($currentType, '(18,') === false) {
+            $colRows = $pdo->query("SHOW COLUMNS FROM `{$wm[0]}`")->fetchAll(PDO::FETCH_ASSOC);
+            $currentType = '';
+            foreach ($colRows as $cr) {
+                if (strcasecmp((string)$cr['Field'], $wm[1]) === 0) {
+                    $currentType = strtolower((string)($cr['Type'] ?? ''));
+                    break;
+                }
+            }
+            if ($currentType !== '' && strpos($currentType, $wm[3]) === false) {
                 $pdo->exec("ALTER TABLE `{$wm[0]}` MODIFY COLUMN `{$wm[1]}` {$wm[2]}");
             }
         } catch (Exception $e) {}
@@ -763,6 +797,9 @@ function ensureRequiredTables($pdo) {
               `refunded_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
               `balance_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
               `bank_account_id` VARCHAR(64) DEFAULT '',
+              `warehouse_id` VARCHAR(64) DEFAULT '',
+              `stock_deducted` TINYINT(1) NOT NULL DEFAULT 0,
+              `stock_deductions_json` LONGTEXT DEFAULT NULL,
               `status` VARCHAR(32) NOT NULL DEFAULT 'ISSUED',
               `created_by` VARCHAR(255) DEFAULT '',
               `updated_by` VARCHAR(255) DEFAULT '',
@@ -778,11 +815,17 @@ function ensureRequiredTables($pdo) {
               `id` VARCHAR(64) PRIMARY KEY,
               `invoice_id` VARCHAR(64) NOT NULL,
               `product_id` VARCHAR(64) DEFAULT NULL,
+              `package_id` VARCHAR(64) DEFAULT NULL,
+              `is_package` TINYINT(1) NOT NULL DEFAULT 0,
               `line_order` INT NOT NULL DEFAULT 0,
               `description` VARCHAR(500) NOT NULL,
               `hsn_code` VARCHAR(32) DEFAULT '',
-              `quantity` DECIMAL(12,3) NOT NULL DEFAULT 1.000,
+              `quantity` DECIMAL(14,4) NOT NULL DEFAULT 1.0000,
               `unit` VARCHAR(32) NOT NULL DEFAULT 'NOS',
+              `base_quantity` DECIMAL(14,4) DEFAULT NULL,
+              `base_unit` VARCHAR(32) DEFAULT '',
+              `conversion_factor` DECIMAL(14,6) NOT NULL DEFAULT 1.000000,
+              `package_components_json` LONGTEXT DEFAULT NULL,
               `rate` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
               `discount_type` VARCHAR(16) NOT NULL DEFAULT 'PERCENT',
               `discount_value` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -822,8 +865,48 @@ function ensureRequiredTables($pdo) {
               CONSTRAINT `fk_vsip_invoice` FOREIGN KEY (`invoice_id`) REFERENCES `solar_vendor_sales_invoices` (`id`) ON DELETE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
         ");
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `solar_product_packages` (
+              `id` VARCHAR(64) PRIMARY KEY,
+              `sku` VARCHAR(64) NOT NULL UNIQUE,
+              `name` VARCHAR(255) NOT NULL,
+              `description` TEXT,
+              `category` VARCHAR(64) DEFAULT 'Package / Bundle',
+              `package_unit` VARCHAR(32) NOT NULL DEFAULT 'SET',
+              `selling_price` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+              `gst_rate` DECIMAL(5,2) NOT NULL DEFAULT 18.00,
+              `hsn_code` VARCHAR(32) DEFAULT '',
+              `computed_cost` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+              `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+              `notes` TEXT,
+              `created_by` VARCHAR(255) DEFAULT '',
+              `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+              `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+              INDEX `idx_pkg_sku` (`sku`),
+              INDEX `idx_pkg_active` (`is_active`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        ");
+        $pdo->exec("
+            CREATE TABLE IF NOT EXISTS `solar_product_package_items` (
+              `id` VARCHAR(64) PRIMARY KEY,
+              `package_id` VARCHAR(64) NOT NULL,
+              `line_order` INT NOT NULL DEFAULT 0,
+              `product_id` VARCHAR(64) NOT NULL,
+              `product_name` VARCHAR(255) NOT NULL,
+              `sku` VARCHAR(64) DEFAULT '',
+              `quantity` DECIMAL(14,4) NOT NULL DEFAULT 1.0000,
+              `unit` VARCHAR(32) NOT NULL DEFAULT 'NOS',
+              `base_quantity` DECIMAL(14,4) NOT NULL DEFAULT 1.0000,
+              `conversion_factor` DECIMAL(14,6) NOT NULL DEFAULT 1.000000,
+              `unit_cost` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+              `line_cost` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+              INDEX `idx_pkgi_package` (`package_id`),
+              INDEX `idx_pkgi_product` (`product_id`),
+              CONSTRAINT `fk_pkgi_package` FOREIGN KEY (`package_id`) REFERENCES `solar_product_packages` (`id`) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        ");
     } catch (Exception $e) {
-        error_log('Notice ensuring vendor sales invoice schema: ' . $e->getMessage());
+        error_log('Notice ensuring vendor sales invoice / package schema: ' . $e->getMessage());
     }
 
     // Ensure Employee Leave Management tables exist
@@ -2572,6 +2655,169 @@ function fetchExistingRowPhp($pdo, $table, $id) {
     }
 }
 
+// ==========================================================
+// Helper: Inventory Unit Conversions & Precision
+// ==========================================================
+function spRoundQty4Php($val) {
+    $f = floatval($val);
+    if (!is_finite($f)) return 0.0;
+    return round($f + 1e-12, 4);
+}
+
+function spGetUnitInfoPhp($unit = 'NOS') {
+    $map = [
+        'M' => ['METER', 'LENGTH', 1.0],
+        'MTR' => ['METER', 'LENGTH', 1.0],
+        'MTRS' => ['METER', 'LENGTH', 1.0],
+        'METER' => ['METER', 'LENGTH', 1.0],
+        'METERS' => ['METER', 'LENGTH', 1.0],
+        'METRE' => ['METER', 'LENGTH', 1.0],
+        'METRES' => ['METER', 'LENGTH', 1.0],
+        'CM' => ['CENTIMETER', 'LENGTH', 0.01],
+        'CMS' => ['CENTIMETER', 'LENGTH', 0.01],
+        'CENTIMETER' => ['CENTIMETER', 'LENGTH', 0.01],
+        'CENTIMETERS' => ['CENTIMETER', 'LENGTH', 0.01],
+        'CENTIMETRE' => ['CENTIMETER', 'LENGTH', 0.01],
+        'CENTIMETRES' => ['CENTIMETER', 'LENGTH', 0.01],
+        'MM' => ['MILLIMETER', 'LENGTH', 0.001],
+        'MILLIMETER' => ['MILLIMETER', 'LENGTH', 0.001],
+        'MILLIMETERS' => ['MILLIMETER', 'LENGTH', 0.001],
+        'FT' => ['FEET', 'LENGTH', 0.3048],
+        'FEET' => ['FEET', 'LENGTH', 0.3048],
+        'FOOT' => ['FEET', 'LENGTH', 0.3048],
+
+        'KG' => ['KG', 'WEIGHT', 1.0],
+        'KGS' => ['KG', 'WEIGHT', 1.0],
+        'KILOGRAM' => ['KG', 'WEIGHT', 1.0],
+        'KILOGRAMS' => ['KG', 'WEIGHT', 1.0],
+        'G' => ['GRAM', 'WEIGHT', 0.001],
+        'GM' => ['GRAM', 'WEIGHT', 0.001],
+        'GMS' => ['GRAM', 'WEIGHT', 0.001],
+        'GRAM' => ['GRAM', 'WEIGHT', 0.001],
+        'GRAMS' => ['GRAM', 'WEIGHT', 0.001],
+
+        'L' => ['LITRE', 'VOLUME', 1.0],
+        'LTR' => ['LITRE', 'VOLUME', 1.0],
+        'LTRS' => ['LITRE', 'VOLUME', 1.0],
+        'LITER' => ['LITRE', 'VOLUME', 1.0],
+        'LITERS' => ['LITRE', 'VOLUME', 1.0],
+        'LITRE' => ['LITRE', 'VOLUME', 1.0],
+        'LITRES' => ['LITRE', 'VOLUME', 1.0],
+        'ML' => ['MILLILITRE', 'VOLUME', 0.001],
+        'MILLILITER' => ['MILLILITRE', 'VOLUME', 0.001],
+        'MILLILITERS' => ['MILLILITRE', 'VOLUME', 0.001],
+        'MILLILITRE' => ['MILLILITRE', 'VOLUME', 0.001],
+        'MILLILITRES' => ['MILLILITRE', 'VOLUME', 0.001],
+
+        'NOS' => ['PIECE', 'COUNT', null],
+        'NO' => ['PIECE', 'COUNT', null],
+        'PC' => ['PIECE', 'COUNT', null],
+        'PCS' => ['PIECE', 'COUNT', null],
+        'PIECE' => ['PIECE', 'COUNT', null],
+        'PIECES' => ['PIECE', 'COUNT', null],
+        'UNIT' => ['PIECE', 'COUNT', null],
+        'UNITS' => ['PIECE', 'COUNT', null],
+        'EA' => ['PIECE', 'COUNT', null],
+        'EACH' => ['PIECE', 'COUNT', null],
+        'BOX' => ['BOX', 'COUNT', null],
+        'BOXES' => ['BOX', 'COUNT', null],
+        'SET' => ['SET', 'COUNT', null],
+        'SETS' => ['SET', 'COUNT', null],
+        'ROLL' => ['ROLL', 'COUNT', null],
+        'ROLLS' => ['ROLL', 'COUNT', null],
+        'PACK' => ['PACK', 'COUNT', null],
+        'PACKS' => ['PACK', 'COUNT', null],
+        'PKT' => ['PACK', 'COUNT', null],
+        'LS' => ['LS', 'COUNT', null]
+    ];
+    $clean = strtoupper(trim((string)$unit)) ?: 'NOS';
+    if (isset($map[$clean])) {
+        return [
+            'raw' => $clean,
+            'canonical' => $map[$clean][0],
+            'family' => $map[$clean][1],
+            'scale' => $map[$clean][2]
+        ];
+    }
+    return ['raw' => $clean, 'canonical' => $clean, 'family' => 'COUNT', 'scale' => null];
+}
+
+function spParseUnitConversionsPhp($raw) {
+    if (empty($raw)) return [];
+    $arr = is_string($raw) ? json_decode($raw, true) : $raw;
+    if (!is_array($arr)) return [];
+    $out = [];
+    foreach ($arr as $item) {
+        if (!is_array($item)) continue;
+        $u = strtoupper(trim((string)($item['unit'] ?? '')));
+        $f = floatval($item['factorToBase'] ?? ($item['factor_to_base'] ?? 0));
+        if ($u !== '' && is_finite($f) && $f > 0) {
+            $out[] = ['unit' => $u, 'factorToBase' => $f];
+        }
+    }
+    return $out;
+}
+
+function spParseAllowedUnitsPhp($raw) {
+    if (empty($raw)) return [];
+    $arr = is_string($raw) ? json_decode($raw, true) : $raw;
+    if (!is_array($arr)) return [];
+    $set = [];
+    foreach ($arr as $u) {
+        $clean = strtoupper(trim((string)$u));
+        if ($clean !== '') $set[$clean] = true;
+    }
+    return array_keys($set);
+}
+
+function spGetUnitConversionFactorPhp($fromUnit, $baseUnit, $customConversions = []) {
+    $fromClean = trim((string)$fromUnit);
+    $baseClean = trim((string)$baseUnit);
+    if ($fromClean === '' || $baseClean === '') return 1.0;
+
+    $fromInfo = spGetUnitInfoPhp($fromClean);
+    $baseInfo = spGetUnitInfoPhp($baseClean);
+
+    if ($fromInfo['canonical'] === $baseInfo['canonical']) return 1.0;
+
+    if (is_array($customConversions)) {
+        foreach ($customConversions as $c) {
+            $cu = spGetUnitInfoPhp($c['unit'] ?? '');
+            if ($cu['canonical'] === $fromInfo['canonical'] || $cu['raw'] === $fromInfo['raw']) {
+                $factor = floatval($c['factorToBase'] ?? 0);
+                if ($factor > 0) return $factor;
+            }
+        }
+    }
+
+    if ($fromInfo['family'] === $baseInfo['family'] && $fromInfo['scale'] !== null && $baseInfo['scale'] !== null) {
+        return round($fromInfo['scale'] / $baseInfo['scale'], 8);
+    }
+    return null;
+}
+
+function spConvertToBaseQuantityPhp($quantity, $fromUnit, $prodRow) {
+    $qty = floatval($quantity);
+    $baseUnit = trim((string)($prodRow['base_unit'] ?? ($prodRow['baseUnit'] ?? ($prodRow['unit'] ?? 'NOS')))) ?: 'NOS';
+    $effUnit = trim((string)($fromUnit ?: $baseUnit)) ?: $baseUnit;
+    $convs = spParseUnitConversionsPhp($prodRow['unit_conversions_json'] ?? ($prodRow['unitConversions'] ?? null));
+    $factor = spGetUnitConversionFactorPhp($effUnit, $baseUnit, $convs);
+    if ($factor === null || !is_finite($factor) || $factor <= 0) {
+        return [
+            'baseQty' => spRoundQty4Php($qty),
+            'conversionFactor' => 1.0,
+            'baseUnit' => $baseUnit,
+            'isCompatible' => false
+        ];
+    }
+    return [
+        'baseQty' => spRoundQty4Php($qty * $factor),
+        'conversionFactor' => round($factor, 6),
+        'baseUnit' => $baseUnit,
+        'isCompatible' => true
+    ];
+}
+
 // Helper: Products
 function saveProductToDb($pdo, $item) {
     $id = !empty($item['id']) ? $item['id'] : ('prod-' . round(microtime(true) * 1000));
@@ -2582,7 +2828,24 @@ function saveProductToDb($pdo, $item) {
     $brand = $item['brand'] ?? ($ex['brand'] ?? '');
     $model = $item['model'] ?? ($ex['model'] ?? '');
     $specs = $item['specification'] ?? $item['specifications'] ?? ($ex['specifications'] ?? '');
-    $unit = $item['unit'] ?? ($ex['unit'] ?? 'Nos');
+    $unit = trim((string)($item['unit'] ?? $item['baseUnit'] ?? $item['base_unit'] ?? ($ex['unit'] ?? 'Nos'))) ?: 'Nos';
+    $baseUnit = trim((string)($item['baseUnit'] ?? $item['base_unit'] ?? $item['unit'] ?? ($ex['base_unit'] ?? $unit))) ?: $unit;
+    $allowedSellingUnits = array_key_exists('allowedSellingUnits', $item)
+        ? spParseAllowedUnitsPhp($item['allowedSellingUnits'])
+        : spParseAllowedUnitsPhp($ex['allowed_selling_units_json'] ?? null);
+    $unitConversions = array_key_exists('unitConversions', $item)
+        ? spParseUnitConversionsPhp($item['unitConversions'])
+        : spParseUnitConversionsPhp($ex['unit_conversions_json'] ?? null);
+    $allowedSellingUnitsJson = json_encode($allowedSellingUnits);
+    $unitConversionsJson = json_encode($unitConversions);
+    $rawPrec = $item['quantityPrecision'] ?? $item['quantity_precision'] ?? ($ex['quantity_precision'] ?? null);
+    $quantityPrecision = $rawPrec !== null ? max(0, min(4, intval($rawPrec))) : 3;
+    $allowFractionalSale = (
+        array_key_exists('allowFractionalSale', $item)
+            ? (bool)$item['allowFractionalSale']
+            : (!isset($ex['allow_fractional_sale']) || (bool)$ex['allow_fractional_sale'])
+    ) ? 1 : 0;
+
     $hsnCode = $item['hsnCode'] ?? $item['hsn_code'] ?? ($ex['hsn_code'] ?? '');
     $providedGst = $item['gstRate'] ?? $item['taxRate'] ?? $item['gst_rate'] ?? $item['tax_rate'] ?? null;
     if ($providedGst !== null && trim((string)$providedGst) !== '') {
@@ -2602,9 +2865,9 @@ function saveProductToDb($pdo, $item) {
     $rawSelling = $item['sellingPrice'] ?? $item['selling_price'] ?? ($ex['selling_price'] ?? null);
     $sellingPrice = $rawSelling !== null ? floatval($rawSelling) : $unitPrice;
     $rawStock = $item['currentStock'] ?? $item['current_stock'] ?? ($ex['current_stock'] ?? null);
-    $currentStock = $rawStock !== null ? floatval($rawStock) : 0.0;
+    $currentStock = $rawStock !== null ? spRoundQty4Php($rawStock) : 0.0;
     $rawReorder = $item['minStockThreshold'] ?? $item['reorderLevel'] ?? $item['minStockLevel'] ?? $item['reorder_level'] ?? ($ex['reorder_level'] ?? null);
-    $reorderLevel = $rawReorder !== null ? floatval($rawReorder) : 10.0;
+    $reorderLevel = $rawReorder !== null ? spRoundQty4Php($rawReorder) : 10.0;
     $warehouseId = $item['warehouseId'] ?? $item['warehouse_id'] ?? ($ex['warehouse_id'] ?? '');
     $warehouseName = $item['warehouseName'] ?? $item['warehouse_name'] ?? ($ex['warehouse_name'] ?? '');
     $location = $item['location'] ?? ($ex['location'] ?? $warehouseName);
@@ -2618,11 +2881,13 @@ function saveProductToDb($pdo, $item) {
     $stmt = $pdo->prepare("
         INSERT INTO `solar_products` (
             `id`, `name`, `sku`, `category`, `brand`, `model`,
-            `specifications`, `unit`, `hsn_code`, `gst_rate`,
+            `specifications`, `unit`, `base_unit`, `allowed_selling_units_json`, `unit_conversions_json`,
+            `quantity_precision`, `allow_fractional_sale`,
+            `hsn_code`, `gst_rate`,
             `unit_price`, `selling_price`, `current_stock`, `reorder_level`,
             `location`, `warehouse_id`, `warehouse_name`, `warehouse_stocks_json`,
             `preferred_vendor_id`, `preferred_vendor_name`, `status`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
             `name` = VALUES(`name`),
             `sku` = VALUES(`sku`),
@@ -2631,6 +2896,11 @@ function saveProductToDb($pdo, $item) {
             `model` = VALUES(`model`),
             `specifications` = VALUES(`specifications`),
             `unit` = VALUES(`unit`),
+            `base_unit` = VALUES(`base_unit`),
+            `allowed_selling_units_json` = VALUES(`allowed_selling_units_json`),
+            `unit_conversions_json` = VALUES(`unit_conversions_json`),
+            `quantity_precision` = VALUES(`quantity_precision`),
+            `allow_fractional_sale` = VALUES(`allow_fractional_sale`),
             `hsn_code` = VALUES(`hsn_code`),
             `gst_rate` = VALUES(`gst_rate`),
             `unit_price` = VALUES(`unit_price`),
@@ -2647,7 +2917,9 @@ function saveProductToDb($pdo, $item) {
     ");
     $stmt->execute([
         $id, $name, $sku, $category, $brand, $model,
-        $specs, $unit, $hsnCode, $gstRate,
+        $specs, $unit, $baseUnit, $allowedSellingUnitsJson, $unitConversionsJson,
+        $quantityPrecision, $allowFractionalSale,
+        $hsnCode, $gstRate,
         $unitPrice, $sellingPrice, $currentStock, $reorderLevel,
         $location, $warehouseId, $warehouseName, $warehouseStocksJson,
         $prefVendorId, $prefVendorName, $status
@@ -2664,6 +2936,11 @@ function saveProductToDb($pdo, $item) {
         'specifications' => $specs,
         'specification' => $specs,
         'unit' => $unit,
+        'baseUnit' => $baseUnit,
+        'allowedSellingUnits' => $allowedSellingUnits,
+        'unitConversions' => $unitConversions,
+        'quantityPrecision' => $quantityPrecision,
+        'allowFractionalSale' => (bool)$allowFractionalSale,
         'hsnCode' => $hsnCode,
         'gstRate' => $gstRate,
         'taxRate' => $gstRate,
@@ -2683,6 +2960,542 @@ function saveProductToDb($pdo, $item) {
         'createdAt' => $item['createdAt'] ?? ($ex['created_at'] ?? date('c')),
         'updatedAt' => date('c')
     ]);
+}
+
+// ==========================================================
+// Helper: Product Packages & Atomic Invoice Stock
+// ==========================================================
+function getProductPackagesPhp($pdo) {
+    try {
+        $pkgRows = $pdo->query('SELECT * FROM `solar_product_packages` ORDER BY `created_at` DESC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    } catch (Exception $e) {
+        return [];
+    }
+    if (empty($pkgRows)) return [];
+
+    $itemRows = [];
+    try {
+        $itemRows = $pdo->query('SELECT * FROM `solar_product_package_items` ORDER BY `line_order` ASC, `id` ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    } catch (Exception $e) {}
+
+    $prodMap = [];
+    try {
+        $prodRows = $pdo->query('SELECT * FROM `solar_products`')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        foreach ($prodRows as $pr) {
+            $prodMap[(string)$pr['id']] = $pr;
+        }
+    } catch (Exception $e) {}
+
+    $itemsByPkg = [];
+    foreach ($itemRows as $r) {
+        $pid = (string)($r['product_id'] ?? '');
+        $prod = $prodMap[$pid] ?? null;
+        $qty = spRoundQty4Php($r['quantity'] ?? 0);
+        $baseQty = isset($r['base_quantity']) && $r['base_quantity'] !== null ? spRoundQty4Php($r['base_quantity']) : $qty;
+        $convFactor = isset($r['conversion_factor']) && $r['conversion_factor'] !== null ? (floatval($r['conversion_factor']) ?: 1.0) : 1.0;
+        $baseUnit = $r['base_unit'] ?? ($r['unit'] ?? 'NOS');
+        $chosenUnit = $r['unit'] ?? ($prod ? ($prod['base_unit'] ?? ($prod['unit'] ?? 'NOS')) : 'NOS');
+        if ($prod) {
+            $conv = spConvertToBaseQuantityPhp($qty, $chosenUnit, $prod);
+            if ($conv['isCompatible']) {
+                $baseQty = $conv['baseQty'];
+                $convFactor = $conv['conversionFactor'];
+                $baseUnit = $conv['baseUnit'];
+            }
+        }
+        $liveUnitCost = $prod ? round(floatval($prod['unit_price'] ?? 0) * $convFactor, 2) : round(floatval($r['unit_cost'] ?? 0), 2);
+        $liveLineCost = round($qty * $liveUnitCost, 2);
+        $itemsByPkg[(string)$r['package_id']][] = [
+            'id' => $r['id'],
+            'packageId' => $r['package_id'],
+            'productId' => $pid,
+            'productName' => $prod ? $prod['name'] : ($r['product_name'] ?? 'Product'),
+            'sku' => $prod ? ($prod['sku'] ?? '') : ($r['sku'] ?? ''),
+            'quantity' => $qty,
+            'unit' => $chosenUnit,
+            'baseQuantity' => $baseQty,
+            'baseUnit' => $baseUnit,
+            'conversionFactor' => $convFactor,
+            'unitCost' => $liveUnitCost,
+            'lineCost' => $liveLineCost,
+            'availableBaseStock' => $prod ? spRoundQty4Php($prod['current_stock'] ?? 0) : 0.0
+        ];
+    }
+
+    return array_map(function ($p) use ($itemsByPkg) {
+        $comps = $itemsByPkg[(string)$p['id']] ?? [];
+        $computedCost = 0.0;
+        foreach ($comps as $c) $computedCost += floatval($c['lineCost'] ?? 0);
+        $computedCost = round($computedCost, 2);
+        $maxBuildable = !empty($comps) ? INF : 0.0;
+        foreach ($comps as $comp) {
+            if ($comp['baseQuantity'] <= 0) continue;
+            $possible = floor(((floatval($comp['availableBaseStock']) / floatval($comp['baseQuantity'])) + 1e-9) * 10000) / 10000;
+            if ($possible < $maxBuildable) $maxBuildable = $possible;
+        }
+        if (!is_finite($maxBuildable)) $maxBuildable = 0.0;
+        return [
+            'id' => $p['id'],
+            'packageCode' => $p['package_code'] ?? '',
+            'name' => $p['name'],
+            'description' => $p['description'] ?? '',
+            'category' => $p['category'] ?? 'Solar Kit',
+            'packageUnit' => $p['package_unit'] ?? 'SET',
+            'sellingPrice' => round(floatval($p['selling_price'] ?? 0), 2),
+            'gstRate' => floatval($p['gst_rate'] ?? 18),
+            'hsnCode' => $p['hsn_code'] ?? '',
+            'computedCost' => $computedCost,
+            'isActive' => isset($p['is_active']) ? (bool)$p['is_active'] : true,
+            'items' => $comps,
+            'maxBuildableQty' => spRoundQty4Php($maxBuildable),
+            'createdBy' => $p['created_by'] ?? '',
+            'updatedBy' => $p['updated_by'] ?? '',
+            'createdAt' => $p['created_at'],
+            'updatedAt' => $p['updated_at'] ?? $p['created_at']
+        ];
+    }, $pkgRows);
+}
+
+function saveProductPackagePhp($pdo, $item, $actor = null) {
+    $id = trim((string)($item['id'] ?? '')) ?: ('pkg-' . round(microtime(true) * 1000));
+    $name = trim((string)($item['name'] ?? ''));
+    if ($name === '') throw new Exception('Package name is required.', 400);
+    $rawItems = is_array($item['items'] ?? null) ? $item['items'] : [];
+    if (empty($rawItems)) throw new Exception('Product package must contain at least one component product.', 400);
+
+    $pdo->beginTransaction();
+    try {
+        $existing = fetchExistingRowPhp($pdo, 'solar_product_packages', $id);
+        $packageCode = trim((string)($item['packageCode'] ?? $item['package_code'] ?? ($existing['package_code'] ?? ('PKG-' . substr((string)time(), -5)))));
+        $description = trim((string)($item['description'] ?? ($existing['description'] ?? '')));
+        $category = trim((string)($item['category'] ?? ($existing['category'] ?? 'Solar Kit'))) ?: 'Solar Kit';
+        $packageUnit = trim((string)($item['packageUnit'] ?? $item['package_unit'] ?? ($existing['package_unit'] ?? 'SET'))) ?: 'SET';
+        $sellingPrice = round(floatval($item['sellingPrice'] ?? $item['selling_price'] ?? ($existing['selling_price'] ?? 0)), 2);
+        $gstRate = floatval($item['gstRate'] ?? $item['gst_rate'] ?? ($existing['gst_rate'] ?? 18));
+        if (!is_finite($gstRate) || $gstRate < 0 || $gstRate > 100) {
+            throw new Exception('Package GST rate must be between 0 and 100.', 400);
+        }
+        $hsnCode = trim((string)($item['hsnCode'] ?? $item['hsn_code'] ?? ($existing['hsn_code'] ?? '')));
+        $isActive = (array_key_exists('isActive', $item) ? (bool)$item['isActive'] : (!isset($existing['is_active']) || (bool)$existing['is_active'])) ? 1 : 0;
+        $actorName = trim((string)($actor['name'] ?? ($actor['email'] ?? 'Admin'))) ?: 'Admin';
+        $createdBy = !empty($existing['created_by']) ? $existing['created_by'] : $actorName;
+
+        $resolvedItems = [];
+        $computedCost = 0.0;
+        foreach ($rawItems as $idx => $li) {
+            $lineNo = $idx + 1;
+            $pid = trim((string)($li['productId'] ?? ''));
+            $qty = spRoundQty4Php($li['quantity'] ?? 0);
+            if ($pid === '') throw new Exception("Component #{$lineNo}: product selection is required.", 400);
+            if (!is_finite($qty) || $qty <= 0) throw new Exception("Component #{$lineNo}: quantity must be greater than 0.", 400);
+            $ps = $pdo->prepare('SELECT * FROM `solar_products` WHERE `id` = ? LIMIT 1');
+            $ps->execute([$pid]);
+            $prod = $ps->fetch(PDO::FETCH_ASSOC);
+            if (!$prod) throw new Exception("Component #{$lineNo}: product ({$pid}) not found in catalog.", 400);
+
+            $chosenUnit = trim((string)($li['unit'] ?? ($prod['base_unit'] ?? ($prod['unit'] ?? 'NOS')))) ?: 'NOS';
+            $conv = spConvertToBaseQuantityPhp($qty, $chosenUnit, $prod);
+            if (!$conv['isCompatible']) {
+                throw new Exception("Component \"{$prod['name']}\": unit \"{$chosenUnit}\" is incompatible with base unit \"{$conv['baseUnit']}\".", 400);
+            }
+            $unitCost = round(floatval($prod['unit_price'] ?? 0) * $conv['conversionFactor'], 2);
+            $lineCost = round($qty * $unitCost, 2);
+            $computedCost = round($computedCost + $lineCost, 2);
+            $resolvedItems[] = [
+                'id' => trim((string)($li['id'] ?? '')) ?: ('pkgi-' . $id . '-' . $idx . '-' . base_convert((string)round(microtime(true) * 1000), 10, 36)),
+                'productId' => $prod['id'],
+                'productName' => $prod['name'],
+                'sku' => $prod['sku'] ?? '',
+                'quantity' => $qty,
+                'unit' => $chosenUnit,
+                'baseQuantity' => $conv['baseQty'],
+                'baseUnit' => $conv['baseUnit'],
+                'conversionFactor' => $conv['conversionFactor'],
+                'unitCost' => $unitCost,
+                'lineCost' => $lineCost
+            ];
+        }
+
+        $finalSelling = $sellingPrice > 0 ? $sellingPrice : $computedCost;
+        $pdo->prepare("
+            INSERT INTO `solar_product_packages` (
+                `id`, `package_code`, `name`, `description`, `category`, `package_unit`,
+                `selling_price`, `gst_rate`, `hsn_code`, `computed_cost`, `is_active`, `created_by`, `updated_by`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+                `package_code` = VALUES(`package_code`), `name` = VALUES(`name`),
+                `description` = VALUES(`description`), `category` = VALUES(`category`),
+                `package_unit` = VALUES(`package_unit`), `selling_price` = VALUES(`selling_price`),
+                `gst_rate` = VALUES(`gst_rate`), `hsn_code` = VALUES(`hsn_code`),
+                `computed_cost` = VALUES(`computed_cost`), `is_active` = VALUES(`is_active`),
+                `updated_by` = VALUES(`updated_by`)
+        ")->execute([$id, $packageCode, $name, $description, $category, $packageUnit, $finalSelling, $gstRate, $hsnCode, $computedCost, $isActive, $createdBy, $actorName]);
+
+        $pdo->prepare('DELETE FROM `solar_product_package_items` WHERE `package_id` = ?')->execute([$id]);
+        $insComp = $pdo->prepare("
+            INSERT INTO `solar_product_package_items` (
+                `id`, `package_id`, `product_id`, `product_name`, `sku`, `line_order`,
+                `quantity`, `unit`, `base_quantity`, `base_unit`, `conversion_factor`, `unit_cost`, `line_cost`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ");
+        foreach ($resolvedItems as $i => $comp) {
+            $insComp->execute([
+                $comp['id'], $id, $comp['productId'], $comp['productName'], $comp['sku'], $i,
+                $comp['quantity'], $comp['unit'], $comp['baseQuantity'], $comp['baseUnit'], $comp['conversionFactor'], $comp['unitCost'], $comp['lineCost']
+            ]);
+        }
+
+        $pdo->commit();
+        $all = getProductPackagesPhp($pdo);
+        foreach ($all as $pkg) {
+            if ($pkg['id'] === $id) return $pkg;
+        }
+        return [
+            'id' => $id, 'packageCode' => $packageCode, 'name' => $name, 'description' => $description,
+            'category' => $category, 'packageUnit' => $packageUnit, 'sellingPrice' => $finalSelling,
+            'gstRate' => $gstRate, 'hsnCode' => $hsnCode, 'computedCost' => $computedCost,
+            'isActive' => (bool)$isActive, 'items' => $resolvedItems
+        ];
+    } catch (Exception $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+}
+
+function toggleProductPackageStatusPhp($pdo, $id, $isActive, $actor = null) {
+    $actorName = trim((string)($actor['name'] ?? ($actor['email'] ?? 'Admin'))) ?: 'Admin';
+    $pdo->prepare('UPDATE `solar_product_packages` SET `is_active` = ?, `updated_by` = ? WHERE `id` = ?')
+        ->execute([$isActive ? 1 : 0, $actorName, $id]);
+    foreach (getProductPackagesPhp($pdo) as $pkg) {
+        if ($pkg['id'] === $id) return $pkg;
+    }
+    return null;
+}
+
+function deleteProductPackagePhp($pdo, $id) {
+    $pdo->prepare('DELETE FROM `solar_product_package_items` WHERE `package_id` = ?')->execute([$id]);
+    $pdo->prepare('DELETE FROM `solar_product_packages` WHERE `id` = ?')->execute([$id]);
+    return true;
+}
+
+function reverseInvoiceStockTxPhp($pdo, $existingRow, $invoiceId) {
+    if (!$existingRow) return;
+    $prevDeductions = [];
+    if (!empty($existingRow['stock_deductions_json'])) {
+        $decoded = json_decode($existingRow['stock_deductions_json'], true);
+        if (is_array($decoded)) $prevDeductions = $decoded;
+    }
+    if (!empty($prevDeductions)) {
+        $grouped = [];
+        foreach ($prevDeductions as $d) {
+            $pid = trim((string)($d['productId'] ?? ''));
+            $qty = spRoundQty4Php($d['qty'] ?? 0);
+            if ($pid === '' || $qty <= 0) continue;
+            $whId = trim((string)($d['warehouseId'] ?? ($existingRow['warehouse_id'] ?? '')));
+            if (isset($grouped[$pid])) {
+                $grouped[$pid]['qty'] = spRoundQty4Php($grouped[$pid]['qty'] + $qty);
+            } else {
+                $grouped[$pid] = ['qty' => $qty, 'whId' => $whId];
+            }
+        }
+        $pids = array_keys($grouped);
+        sort($pids);
+        foreach ($pids as $pid) {
+            $entry = $grouped[$pid];
+            $ps = $pdo->prepare('SELECT * FROM `solar_products` WHERE `id` = ? FOR UPDATE');
+            $ps->execute([$pid]);
+            $prod = $ps->fetch(PDO::FETCH_ASSOC);
+            if (!$prod) continue;
+            $nextStock = spRoundQty4Php(max(0, floatval($prod['current_stock'] ?? 0) + $entry['qty']));
+            $whStocks = !empty($prod['warehouse_stocks_json']) ? (json_decode($prod['warehouse_stocks_json'], true) ?: []) : [];
+            $targetWh = $entry['whId'] ?: trim((string)($prod['warehouse_id'] ?? ''));
+            if ($targetWh !== '') {
+                $whStocks[$targetWh] = spRoundQty4Php(max(0, floatval($whStocks[$targetWh] ?? 0) + $entry['qty']));
+            }
+            $pdo->prepare('UPDATE `solar_products` SET `current_stock` = ?, `warehouse_stocks_json` = ? WHERE `id` = ?')
+                ->execute([$nextStock, json_encode(empty($whStocks) ? new stdClass() : $whStocks), $pid]);
+        }
+    }
+    $pdo->prepare('DELETE FROM `solar_stock_movements` WHERE `reference_id` = ?')->execute([$invoiceId]);
+}
+
+function areInvoiceStockLinesEqualPhp($oldItemsRaw, $newItemsRaw) {
+    $normFn = function ($arr) {
+        $out = [];
+        foreach ((is_array($arr) ? $arr : []) as $li) {
+            $pid = trim((string)($li['productId'] ?? ''));
+            $pkgId = trim((string)($li['packageId'] ?? ''));
+            if ($pid === '' && $pkgId === '') continue;
+            $out[] = [
+                'productId' => $pid,
+                'packageId' => $pkgId,
+                'quantity' => spRoundQty4Php($li['quantity'] ?? 0),
+                'unit' => strtoupper(trim((string)($li['unit'] ?? '')))
+            ];
+        }
+        return $out;
+    };
+    $a = $normFn($oldItemsRaw);
+    $b = $normFn($newItemsRaw);
+    if (count($a) !== count($b)) return false;
+    foreach ($a as $i => $rowA) {
+        $rowB = $b[$i];
+        if ($rowA['productId'] !== $rowB['productId'] || $rowA['packageId'] !== $rowB['packageId'] || $rowA['quantity'] !== $rowB['quantity'] || $rowA['unit'] !== $rowB['unit']) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function resolveAndApplyInvoiceStockTxPhp($pdo, $opts) {
+    $existingRow = $opts['existingRow'] ?? null;
+    $hasTrackedDeductions = !empty($existingRow['stock_deductions_json'])
+        && $existingRow['stock_deductions_json'] !== '[]'
+        && $existingRow['stock_deductions_json'] !== 'null';
+
+    if ($existingRow && !empty($existingRow['stock_deducted']) && !$hasTrackedDeductions && !empty($opts['shouldDeduct'])) {
+        $oldItems = !empty($existingRow['items_json']) ? (json_decode($existingRow['items_json'], true) ?: []) : [];
+        if (!empty($oldItems) && areInvoiceStockLinesEqualPhp($oldItems, $opts['items'])) {
+            return [
+                'stockDeducted' => true,
+                'stockDeductionsJson' => $existingRow['stock_deductions_json'] ?? null,
+                'enrichedItems' => $opts['items']
+            ];
+        }
+    }
+
+    if ($existingRow) {
+        reverseInvoiceStockTxPhp($pdo, $existingRow, $opts['invoiceId']);
+    }
+
+    if (empty($opts['shouldDeduct'])) {
+        return [
+            'stockDeducted' => false,
+            'stockDeductionsJson' => json_encode([]),
+            'enrichedItems' => $opts['items']
+        ];
+    }
+
+    $pkgIds = [];
+    foreach ($opts['items'] as $li) {
+        $pkgId = trim((string)($li['packageId'] ?? ''));
+        if ($pkgId !== '') $pkgIds[$pkgId] = true;
+    }
+    $pkgIdsList = array_keys($pkgIds);
+    $pkgMap = [];
+    $pkgItemsMap = [];
+    if (!empty($pkgIdsList)) {
+        $ph = implode(',', array_fill(0, count($pkgIdsList), '?'));
+        $ps = $pdo->prepare("SELECT * FROM `solar_product_packages` WHERE `id` IN ({$ph})");
+        $ps->execute($pkgIdsList);
+        foreach ($ps->fetchAll(PDO::FETCH_ASSOC) ?: [] as $p) {
+            $pkgMap[(string)$p['id']] = $p;
+        }
+        $pis = $pdo->prepare("SELECT * FROM `solar_product_package_items` WHERE `package_id` IN ({$ph}) ORDER BY `line_order` ASC");
+        $pis->execute($pkgIdsList);
+        foreach ($pis->fetchAll(PDO::FETCH_ASSOC) ?: [] as $pi) {
+            $pkgItemsMap[(string)$pi['package_id']][] = $pi;
+        }
+    }
+
+    $prodIdSet = [];
+    foreach ($opts['items'] as $li) {
+        $pid = trim((string)($li['productId'] ?? ''));
+        $pkgId = trim((string)($li['packageId'] ?? ''));
+        if ($pkgId !== '') {
+            $comps = !empty($pkgItemsMap[$pkgId]) ? $pkgItemsMap[$pkgId] : (is_array($li['packageComponents'] ?? null) ? $li['packageComponents'] : []);
+            foreach ($comps as $c) {
+                $cid = trim((string)($c['product_id'] ?? ($c['productId'] ?? '')));
+                if ($cid !== '') $prodIdSet[$cid] = true;
+            }
+        } elseif ($pid !== '') {
+            $prodIdSet[$pid] = true;
+        }
+    }
+
+    $prodIdList = array_keys($prodIdSet);
+    sort($prodIdList);
+    $lockedProducts = [];
+    foreach ($prodIdList as $pid) {
+        $ps = $pdo->prepare('SELECT * FROM `solar_products` WHERE `id` = ? FOR UPDATE');
+        $ps->execute([$pid]);
+        $row = $ps->fetch(PDO::FETCH_ASSOC);
+        if ($row) $lockedProducts[$pid] = $row;
+    }
+
+    $requiredByProduct = [];
+    $movementPlans = [];
+    $enrichedItems = [];
+
+    foreach ($opts['items'] as $li) {
+        $qty = spRoundQty4Php($li['quantity'] ?? 0);
+        $pkgId = trim((string)($li['packageId'] ?? ''));
+        $isPkg = !empty($li['isPackage']) || $pkgId !== '';
+
+        if ($isPkg && $pkgId !== '') {
+            $pkgRow = $pkgMap[$pkgId] ?? null;
+            $dbComps = $pkgItemsMap[$pkgId] ?? [];
+            $fallbackComps = is_array($li['packageComponents'] ?? null) ? $li['packageComponents'] : [];
+            $comps = !empty($dbComps) ? $dbComps : $fallbackComps;
+            if (empty($comps)) {
+                throw new Exception("Product package ({$pkgId}) has no component items.", 400);
+            }
+            $compSnapshots = [];
+            foreach ($comps as $comp) {
+                $cid = trim((string)($comp['product_id'] ?? ($comp['productId'] ?? '')));
+                if ($cid === '') continue;
+                $prod = $lockedProducts[$cid] ?? null;
+                if (!$prod) {
+                    throw new Exception("Package component product ({$cid}) not found in MySQL inventory.", 400);
+                }
+                $compUnit = trim((string)($comp['unit'] ?? ($prod['base_unit'] ?? ($prod['unit'] ?? 'NOS'))));
+                $compQty = spRoundQty4Php($comp['quantity'] ?? 0);
+                $conv = spConvertToBaseQuantityPhp($compQty, $compUnit, $prod);
+                if (!$conv['isCompatible']) {
+                    throw new Exception("Package component \"{$prod['name']}\": incompatible unit \"{$compUnit}\".", 400);
+                }
+                $deductBaseQty = spRoundQty4Php($conv['baseQty'] * $qty);
+                $enteredQty = spRoundQty4Php($compQty * $qty);
+                $requiredByProduct[$cid] = spRoundQty4Php(($requiredByProduct[$cid] ?? 0.0) + $deductBaseQty);
+                $movementPlans[] = [
+                    'productId' => $cid,
+                    'qty' => $deductBaseQty,
+                    'enteredQty' => $enteredQty,
+                    'enteredUnit' => $compUnit,
+                    'baseUnit' => $conv['baseUnit'],
+                    'conversionFactor' => $conv['conversionFactor'],
+                    'packageId' => $pkgId,
+                    'packageName' => $pkgRow ? $pkgRow['name'] : ($li['description'] ?? 'Product Package')
+                ];
+                $compSnapshots[] = [
+                    'productId' => $cid,
+                    'productName' => $prod['name'],
+                    'sku' => $prod['sku'] ?? '',
+                    'quantity' => $compQty,
+                    'unit' => $compUnit,
+                    'baseQuantity' => $conv['baseQty'],
+                    'baseUnit' => $conv['baseUnit'],
+                    'conversionFactor' => $conv['conversionFactor']
+                ];
+            }
+            $enrichedItems[] = array_merge($li, [
+                'packageId' => $pkgId,
+                'isPackage' => true,
+                'baseQuantity' => $qty,
+                'baseUnit' => $pkgRow ? ($pkgRow['package_unit'] ?? 'SET') : ($li['unit'] ?? 'SET'),
+                'conversionFactor' => 1,
+                'packageComponents' => $compSnapshots
+            ]);
+        } else {
+            $pid = trim((string)($li['productId'] ?? ''));
+            if ($pid !== '' && $qty > 0) {
+                $prod = $lockedProducts[$pid] ?? null;
+                if (!$prod) {
+                    throw new Exception("Referenced product ({$pid}) was not found in MySQL product catalog.", 400);
+                }
+                if (isset($prod['allow_fractional_sale']) && intval($prod['allow_fractional_sale']) === 0 && abs($qty - round($qty)) > 0.0001) {
+                    throw new Exception("Product \"{$prod['name']}\" does not allow fractional quantities.", 400);
+                }
+                $chosenUnit = trim((string)($li['unit'] ?? ($prod['base_unit'] ?? ($prod['unit'] ?? 'NOS')))) ?: 'NOS';
+                $conv = spConvertToBaseQuantityPhp($qty, $chosenUnit, $prod);
+                if (!$conv['isCompatible']) {
+                    throw new Exception("Unit \"{$chosenUnit}\" is not compatible with \"{$prod['name']}\" base unit \"{$conv['baseUnit']}\".", 400);
+                }
+                $requiredByProduct[$pid] = spRoundQty4Php(($requiredByProduct[$pid] ?? 0.0) + $conv['baseQty']);
+                $movementPlans[] = [
+                    'productId' => $pid,
+                    'qty' => $conv['baseQty'],
+                    'enteredQty' => $qty,
+                    'enteredUnit' => $chosenUnit,
+                    'baseUnit' => $conv['baseUnit'],
+                    'conversionFactor' => $conv['conversionFactor'],
+                    'packageId' => '',
+                    'packageName' => ''
+                ];
+                $enrichedItems[] = array_merge($li, [
+                    'unit' => $chosenUnit,
+                    'baseQuantity' => $conv['baseQty'],
+                    'baseUnit' => $conv['baseUnit'],
+                    'conversionFactor' => $conv['conversionFactor']
+                ]);
+            } else {
+                $enrichedItems[] = $li;
+            }
+        }
+    }
+
+    foreach ($requiredByProduct as $pid => $totalReq) {
+        $prod = $lockedProducts[$pid] ?? null;
+        if (!$prod) continue;
+        $available = spRoundQty4Php($prod['current_stock'] ?? 0);
+        if ($totalReq > $available + 0.0001) {
+            $bUnit = $prod['base_unit'] ?? ($prod['unit'] ?? 'Units');
+            throw new Exception("Insufficient stock for \"{$prod['name']}\": available {$available} {$bUnit}, required {$totalReq} {$bUnit}.", 400);
+        }
+    }
+
+    $resolvedWhName = '';
+    if (!empty($opts['warehouseId'])) {
+        try {
+            $ws = $pdo->prepare('SELECT `name` FROM `solar_warehouses` WHERE `id` = ? LIMIT 1');
+            $ws->execute([$opts['warehouseId']]);
+            $wr = $ws->fetch(PDO::FETCH_ASSOC);
+            if ($wr) $resolvedWhName = (string)($wr['name'] ?? '');
+        } catch (Exception $e) {}
+    }
+
+    $runningBal = [];
+    $appliedDeductions = [];
+    foreach ($requiredByProduct as $pid => $totalReq) {
+        $prod = $lockedProducts[$pid];
+        $prevStock = spRoundQty4Php($prod['current_stock'] ?? 0);
+        $nextStock = spRoundQty4Php(max(0, $prevStock - $totalReq));
+        $whStocks = !empty($prod['warehouse_stocks_json']) ? (json_decode($prod['warehouse_stocks_json'], true) ?: []) : [];
+        $targetWhId = trim((string)(!empty($opts['warehouseId']) ? $opts['warehouseId'] : ($prod['warehouse_id'] ?? '')));
+        if ($targetWhId !== '') {
+            $prevWh = floatval($whStocks[$targetWhId] ?? 0);
+            $whStocks[$targetWhId] = spRoundQty4Php(max(0, $prevWh - $totalReq));
+        }
+        $pdo->prepare('UPDATE `solar_products` SET `current_stock` = ?, `warehouse_stocks_json` = ? WHERE `id` = ?')
+            ->execute([$nextStock, json_encode(empty($whStocks) ? new stdClass() : $whStocks), $pid]);
+        $runningBal[$pid] = $prevStock;
+        $appliedDeductions[] = ['productId' => $pid, 'qty' => $totalReq, 'warehouseId' => $targetWhId];
+    }
+
+    $smIns = $pdo->prepare("
+        INSERT INTO `solar_stock_movements` (
+            `id`, `product_id`, `product_name`, `sku`, `movement_type`,
+            `quantity`, `unit`, `entered_quantity`, `entered_unit`, `conversion_factor`,
+            `package_id`, `package_name`, `balance_after`, `reference_number`, `reference_id`,
+            `warehouse_id`, `warehouse_name`, `target_warehouse_id`, `target_warehouse_name`,
+            `notes`, `timestamp`, `performed_by`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, NOW(), ?)
+    ");
+    foreach ($movementPlans as $i => $mv) {
+        $prod = $lockedProducts[$mv['productId']];
+        $prevBal = $runningBal[$mv['productId']] ?? floatval($prod['current_stock'] ?? 0);
+        $balAfter = spRoundQty4Php(max(0, $prevBal - $mv['qty']));
+        $runningBal[$mv['productId']] = $balAfter;
+        $targetWhId = trim((string)(!empty($opts['warehouseId']) ? $opts['warehouseId'] : ($prod['warehouse_id'] ?? '')));
+        $targetWhName = $resolvedWhName !== '' ? $resolvedWhName : trim((string)($prod['warehouse_name'] ?? ''));
+        $smId = 'sm-' . round(microtime(true) * 1000) . '-' . $i . '-' . substr(bin2hex(random_bytes(3)), 0, 4);
+        $mType = !empty($mv['packageId']) ? 'PACKAGE_SALE' : 'INVOICE_SALE';
+        $noteText = !empty($mv['packageId'])
+            ? "Package \"{$mv['packageName']}\" sold via Invoice {$opts['invoiceNumber']}"
+            : "Sold via Invoice {$opts['invoiceNumber']}";
+        $smIns->execute([
+            $smId, $prod['id'], $prod['name'], $prod['sku'] ?? '', $mType,
+            -$mv['qty'], $mv['baseUnit'], $mv['enteredQty'], $mv['enteredUnit'], $mv['conversionFactor'],
+            $mv['packageId'], $mv['packageName'], $balAfter, $opts['invoiceNumber'], $opts['invoiceId'],
+            $targetWhId, $targetWhName, $noteText, $opts['actorName']
+        ]);
+    }
+
+    return [
+        'stockDeducted' => !empty($appliedDeductions),
+        'stockDeductionsJson' => json_encode($appliedDeductions),
+        'enrichedItems' => $enrichedItems
+    ];
 }
 
 // Helper: Vendors
@@ -3471,70 +4284,104 @@ function saveSalesInvoiceToDb($pdo, $item, $actor = null) {
     $einvoiceAckDate = $item['einvoiceAckDate'] ?? $item['einvoice_ack_date'] ?? ($ex['einvoice_ack_date'] ?? '');
     $einvoiceStatus = $item['einvoiceStatus'] ?? $item['einvoice_status'] ?? ($ex['einvoice_status'] ?? 'NOT_GENERATED');
     $notes = $item['notes'] ?? ($ex['notes'] ?? '');
+    $actorName = trim((string)($actor['name'] ?? ($actor['email'] ?? 'Accounts Officer'))) ?: 'Accounts Officer';
+    $shouldDeductNow = ($deductStock === 1 && $baseStatus !== 'DRAFT' && $baseStatus !== 'CANCELLED');
 
-    $stmt = $pdo->prepare("
-        INSERT INTO `solar_sales_invoices` (
-            `id`, `invoice_number`, `invoice_type`, `project_id`, `project_title`, `bom_id`,
-            `customer_id`, `customer_name`, `customer_gst`, `customer_address`,
-            `customer_state`, `customer_electricity_consumer_no`, `customer_sanctioned_load_kw`, `supply_type`,
-            `invoice_date`, `due_date`, `payment_terms`, `items_json`, `subtotal`, `gst_percent`, `gst_amount`, `installation_charge`,
-            `cgst_amount`, `sgst_amount`, `igst_amount`,
-            `einvoice_irn`, `einvoice_ack_no`, `einvoice_ack_date`, `einvoice_status`,
-            `total_amount`, `payment_status`, `paid_amount`, `returned_amount`, `refunded_amount`, `balance_amount`, `bank_account_id`,
-            `eway_bill_number`, `eway_bill_details_json`, `warehouse_id`, `deduct_stock`, `stock_deducted`, `notes`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE
-            `invoice_type` = VALUES(`invoice_type`),
-            `project_id` = VALUES(`project_id`),
-            `project_title` = VALUES(`project_title`),
-            `bom_id` = VALUES(`bom_id`),
-            `customer_id` = VALUES(`customer_id`),
-            `customer_name` = VALUES(`customer_name`),
-            `customer_gst` = VALUES(`customer_gst`),
-            `customer_address` = VALUES(`customer_address`),
-            `customer_state` = VALUES(`customer_state`),
-            `customer_electricity_consumer_no` = VALUES(`customer_electricity_consumer_no`),
-            `customer_sanctioned_load_kw` = VALUES(`customer_sanctioned_load_kw`),
-            `supply_type` = VALUES(`supply_type`),
-            `invoice_date` = VALUES(`invoice_date`),
-            `due_date` = VALUES(`due_date`),
-            `payment_terms` = VALUES(`payment_terms`),
-            `items_json` = VALUES(`items_json`),
-            `subtotal` = VALUES(`subtotal`),
-            `gst_percent` = VALUES(`gst_percent`),
-            `gst_amount` = VALUES(`gst_amount`),
-            `installation_charge` = VALUES(`installation_charge`),
-            `cgst_amount` = VALUES(`cgst_amount`),
-            `sgst_amount` = VALUES(`sgst_amount`),
-            `igst_amount` = VALUES(`igst_amount`),
-            `einvoice_irn` = VALUES(`einvoice_irn`),
-            `einvoice_ack_no` = VALUES(`einvoice_ack_no`),
-            `einvoice_ack_date` = VALUES(`einvoice_ack_date`),
-            `einvoice_status` = VALUES(`einvoice_status`),
-            `total_amount` = VALUES(`total_amount`),
-            `payment_status` = VALUES(`payment_status`),
-            `paid_amount` = VALUES(`paid_amount`),
-            `returned_amount` = VALUES(`returned_amount`),
-            `refunded_amount` = VALUES(`refunded_amount`),
-            `balance_amount` = VALUES(`balance_amount`),
-            `bank_account_id` = VALUES(`bank_account_id`),
-            `eway_bill_number` = VALUES(`eway_bill_number`),
-            `eway_bill_details_json` = VALUES(`eway_bill_details_json`),
-            `warehouse_id` = VALUES(`warehouse_id`),
-            `deduct_stock` = VALUES(`deduct_stock`),
-            `stock_deducted` = VALUES(`stock_deducted`),
-            `notes` = VALUES(`notes`)
-    ");
-    $stmt->execute([
-        $id, $invNumber, $invType, $projectId, $projectTitle, $bomId,
-        $customerId, $customerName, $customerGst, $customerAddr,
-        $customerState, $customerElectricityConsumerNo, $customerSanctionedLoadKw, $supplyType,
-        $invDate, $dueDate, $paymentTerms, $itemsJson, $subtotal, $gstPercent, $gstAmount, $installationCharge,
-        $cgstAmount, $sgstAmount, $igstAmount,
-        $einvoiceIrn, $einvoiceAckNo, $einvoiceAckDate, $einvoiceStatus,
-        $totalAmount, $baseStatus, $storedPaid, $returnedAmount, $refundedAmount, $storedBalance, $bankAccountId,
-        $ewayBill, $ewayDetailsJson, $warehouseId, $deductStock, $stockDeducted, $notes
-    ]);
+    $finalItemsArr = $itemsArr;
+    $stockDeducted = 0;
+    $stockDeductionsJson = $ex['stock_deductions_json'] ?? null;
+
+    $startedTx = !$pdo->inTransaction();
+    if ($startedTx) $pdo->beginTransaction();
+    try {
+        $lkStmt = $pdo->prepare('SELECT * FROM `solar_sales_invoices` WHERE `id` = ? FOR UPDATE');
+        $lkStmt->execute([$id]);
+        $lockedExisting = $lkStmt->fetch(PDO::FETCH_ASSOC) ?: $ex;
+
+        $stockRes = resolveAndApplyInvoiceStockTxPhp($pdo, [
+            'invoiceId' => $id,
+            'invoiceNumber' => $invNumber,
+            'warehouseId' => $warehouseId,
+            'shouldDeduct' => $shouldDeductNow,
+            'items' => $itemsArr,
+            'existingRow' => $lockedExisting,
+            'actorName' => $actorName
+        ]);
+        $finalItemsArr = $stockRes['enrichedItems'];
+        $stockDeducted = !empty($stockRes['stockDeducted']) ? 1 : 0;
+        $stockDeductionsJson = $stockRes['stockDeductionsJson'];
+        $finalItemsJson = json_encode($finalItemsArr);
+
+        $stmt = $pdo->prepare("
+            INSERT INTO `solar_sales_invoices` (
+                `id`, `invoice_number`, `invoice_type`, `project_id`, `project_title`, `bom_id`,
+                `customer_id`, `customer_name`, `customer_gst`, `customer_address`,
+                `customer_state`, `customer_electricity_consumer_no`, `customer_sanctioned_load_kw`, `supply_type`,
+                `invoice_date`, `due_date`, `payment_terms`, `items_json`, `subtotal`, `gst_percent`, `gst_amount`, `installation_charge`,
+                `cgst_amount`, `sgst_amount`, `igst_amount`,
+                `einvoice_irn`, `einvoice_ack_no`, `einvoice_ack_date`, `einvoice_status`,
+                `total_amount`, `payment_status`, `paid_amount`, `returned_amount`, `refunded_amount`, `balance_amount`, `bank_account_id`,
+                `eway_bill_number`, `eway_bill_details_json`, `warehouse_id`, `deduct_stock`, `stock_deducted`, `stock_deductions_json`, `notes`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+                `invoice_type` = VALUES(`invoice_type`),
+                `project_id` = VALUES(`project_id`),
+                `project_title` = VALUES(`project_title`),
+                `bom_id` = VALUES(`bom_id`),
+                `customer_id` = VALUES(`customer_id`),
+                `customer_name` = VALUES(`customer_name`),
+                `customer_gst` = VALUES(`customer_gst`),
+                `customer_address` = VALUES(`customer_address`),
+                `customer_state` = VALUES(`customer_state`),
+                `customer_electricity_consumer_no` = VALUES(`customer_electricity_consumer_no`),
+                `customer_sanctioned_load_kw` = VALUES(`customer_sanctioned_load_kw`),
+                `supply_type` = VALUES(`supply_type`),
+                `invoice_date` = VALUES(`invoice_date`),
+                `due_date` = VALUES(`due_date`),
+                `payment_terms` = VALUES(`payment_terms`),
+                `items_json` = VALUES(`items_json`),
+                `subtotal` = VALUES(`subtotal`),
+                `gst_percent` = VALUES(`gst_percent`),
+                `gst_amount` = VALUES(`gst_amount`),
+                `installation_charge` = VALUES(`installation_charge`),
+                `cgst_amount` = VALUES(`cgst_amount`),
+                `sgst_amount` = VALUES(`sgst_amount`),
+                `igst_amount` = VALUES(`igst_amount`),
+                `einvoice_irn` = VALUES(`einvoice_irn`),
+                `einvoice_ack_no` = VALUES(`einvoice_ack_no`),
+                `einvoice_ack_date` = VALUES(`einvoice_ack_date`),
+                `einvoice_status` = VALUES(`einvoice_status`),
+                `total_amount` = VALUES(`total_amount`),
+                `payment_status` = VALUES(`payment_status`),
+                `paid_amount` = VALUES(`paid_amount`),
+                `returned_amount` = VALUES(`returned_amount`),
+                `refunded_amount` = VALUES(`refunded_amount`),
+                `balance_amount` = VALUES(`balance_amount`),
+                `bank_account_id` = VALUES(`bank_account_id`),
+                `eway_bill_number` = VALUES(`eway_bill_number`),
+                `eway_bill_details_json` = VALUES(`eway_bill_details_json`),
+                `warehouse_id` = VALUES(`warehouse_id`),
+                `deduct_stock` = VALUES(`deduct_stock`),
+                `stock_deducted` = VALUES(`stock_deducted`),
+                `stock_deductions_json` = VALUES(`stock_deductions_json`),
+                `notes` = VALUES(`notes`)
+        ");
+        $stmt->execute([
+            $id, $invNumber, $invType, $projectId, $projectTitle, $bomId,
+            $customerId, $customerName, $customerGst, $customerAddr,
+            $customerState, $customerElectricityConsumerNo, $customerSanctionedLoadKw, $supplyType,
+            $invDate, $dueDate, $paymentTerms, $finalItemsJson, $subtotal, $gstPercent, $gstAmount, $installationCharge,
+            $cgstAmount, $sgstAmount, $igstAmount,
+            $einvoiceIrn, $einvoiceAckNo, $einvoiceAckDate, $einvoiceStatus,
+            $totalAmount, $baseStatus, $storedPaid, $returnedAmount, $refundedAmount, $storedBalance, $bankAccountId,
+            $ewayBill, $ewayDetailsJson, $warehouseId, $deductStock, $stockDeducted, $stockDeductionsJson, $notes
+        ]);
+        if ($startedTx) $pdo->commit();
+    } catch (Exception $e) {
+        if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+    $itemsArr = $finalItemsArr;
 
     $linkedBom = null;
     try {
@@ -3912,13 +4759,23 @@ function resolveEffectiveVendorInvoiceStatusPhp($rawStatus, $dueDate, $totalAmou
 }
 
 function mapVendorSalesItemRowPhp($r) {
-    return [
+    $pkgComps = null;
+    if (!empty($r['package_components_json'])) {
+        $dec = json_decode($r['package_components_json'], true);
+        if (is_array($dec)) $pkgComps = $dec;
+    }
+    $out = [
         'id' => $r['id'],
         'productId' => !empty($r['product_id']) ? $r['product_id'] : null,
+        'packageId' => !empty($r['package_id']) ? $r['package_id'] : null,
+        'isPackage' => !empty($r['is_package']),
         'description' => $r['description'],
         'hsnCode' => $r['hsn_code'] ?? '',
-        'quantity' => floatval($r['quantity'] ?? 0),
+        'quantity' => spRoundQty4Php($r['quantity'] ?? 0),
         'unit' => $r['unit'] ?? 'NOS',
+        'baseQuantity' => isset($r['base_quantity']) && $r['base_quantity'] !== null ? spRoundQty4Php($r['base_quantity']) : spRoundQty4Php($r['quantity'] ?? 0),
+        'baseUnit' => !empty($r['base_unit']) ? $r['base_unit'] : ($r['unit'] ?? 'NOS'),
+        'conversionFactor' => isset($r['conversion_factor']) && $r['conversion_factor'] !== null ? (floatval($r['conversion_factor']) ?: 1) : 1,
         'rate' => roundCurrencyPhp($r['rate'] ?? 0),
         'discountType' => (($r['discount_type'] ?? 'PERCENT') === 'FLAT') ? 'FLAT' : 'PERCENT',
         'discountValue' => roundCurrencyPhp($r['discount_value'] ?? 0),
@@ -3934,6 +4791,10 @@ function mapVendorSalesItemRowPhp($r) {
         'taxAmount' => roundCurrencyPhp($r['tax_amount'] ?? 0),
         'totalAmount' => roundCurrencyPhp($r['total_amount'] ?? 0)
     ];
+    if ($pkgComps !== null) {
+        $out['packageComponents'] = $pkgComps;
+    }
+    return $out;
 }
 
 function getBankAccountNameMapPhp($pdo) {
@@ -4019,6 +4880,8 @@ function mapVendorSalesInvoiceRowPhp($row, $items = [], $payments = [], $bankMap
         'balanceAmount' => $balanceAmount,
         'bankAccountId' => $bankAccountId,
         'bankAccountName' => $bankAccountId !== '' ? ($bankMap[$bankAccountId] ?? '') : '',
+        'warehouseId' => $row['warehouse_id'] ?? '',
+        'stockDeducted' => !empty($row['stock_deducted']),
         'status' => $status,
         'payments' => $payments,
         'createdBy' => $row['created_by'] ?? '',
@@ -4121,7 +4984,7 @@ function saveVendorSalesInvoicePhp($pdo, $item, $actor = null) {
             ? trim((string)$item['id'])
             : ('vsi-' . round(microtime(true) * 1000));
 
-        $exStmt = $pdo->prepare('SELECT * FROM `solar_vendor_sales_invoices` WHERE `id` = ? LIMIT 1');
+        $exStmt = $pdo->prepare('SELECT * FROM `solar_vendor_sales_invoices` WHERE `id` = ? LIMIT 1 FOR UPDATE');
         $exStmt->execute([$id]);
         $existing = $exStmt->fetch(PDO::FETCH_ASSOC) ?: null;
 
@@ -4283,9 +5146,31 @@ function saveVendorSalesInvoicePhp($pdo, $item, $actor = null) {
             $refundedAmount
         );
 
+        $warehouseId = trim((string)($item['warehouseId'] ?? ($item['warehouse_id'] ?? ($existing['warehouse_id'] ?? ''))));
         $actorName = trim((string)($actor['name'] ?? ($actor['email'] ?? ($item['updatedBy'] ?? ($item['createdBy'] ?? 'Admin')))));
         if ($actorName === '') $actorName = 'Admin';
         $createdBy = !empty($existing['created_by']) ? (string)$existing['created_by'] : trim((string)($item['createdBy'] ?? $actorName));
+
+        $enrichedComputedItems = [];
+        foreach ($computed['items'] as $idx => $cli) {
+            $src = $rawItems[$idx] ?? [];
+            $enrichedComputedItems[] = array_merge($cli, [
+                'packageId' => !empty($src['packageId']) ? $src['packageId'] : null,
+                'isPackage' => !empty($src['isPackage']) || !empty($src['packageId']),
+                'packageComponents' => is_array($src['packageComponents'] ?? null) ? $src['packageComponents'] : null
+            ]);
+        }
+
+        $shouldDeductNow = ($status !== 'DRAFT' && $status !== 'CANCELLED');
+        $stockRes = resolveAndApplyInvoiceStockTxPhp($pdo, [
+            'invoiceId' => $id,
+            'invoiceNumber' => $invoiceNumber,
+            'warehouseId' => $warehouseId,
+            'shouldDeduct' => $shouldDeductNow,
+            'items' => $enrichedComputedItems,
+            'existingRow' => $existing,
+            'actorName' => $actorName
+        ]);
 
         $pdo->prepare("
             INSERT INTO `solar_vendor_sales_invoices` (
@@ -4293,8 +5178,9 @@ function saveVendorSalesInvoicePhp($pdo, $item, $actor = null) {
               `vendor_address`, `vendor_city`, `vendor_state`, `vendor_contact_person`, `vendor_phone`, `vendor_email`,
               `company_state`, `supply_type`, `invoice_date`, `due_date`, `payment_terms`, `notes`,
               `gross_amount`, `discount_amount`, `subtotal`, `cgst_amount`, `sgst_amount`, `igst_amount`, `tax_amount`,
-              `total_amount`, `paid_amount`, `returned_amount`, `refunded_amount`, `balance_amount`, `bank_account_id`, `status`, `created_by`, `updated_by`
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              `total_amount`, `paid_amount`, `returned_amount`, `refunded_amount`, `balance_amount`, `bank_account_id`,
+              `warehouse_id`, `stock_deducted`, `stock_deductions_json`, `status`, `created_by`, `updated_by`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE
               `invoice_number` = VALUES(`invoice_number`),
               `vendor_id` = VALUES(`vendor_id`),
@@ -4326,6 +5212,9 @@ function saveVendorSalesInvoicePhp($pdo, $item, $actor = null) {
               `refunded_amount` = VALUES(`refunded_amount`),
               `balance_amount` = VALUES(`balance_amount`),
               `bank_account_id` = VALUES(`bank_account_id`),
+              `warehouse_id` = VALUES(`warehouse_id`),
+              `stock_deducted` = VALUES(`stock_deducted`),
+              `stock_deductions_json` = VALUES(`stock_deductions_json`),
               `status` = VALUES(`status`),
               `updated_by` = VALUES(`updated_by`)
         ")->execute([
@@ -4360,6 +5249,9 @@ function saveVendorSalesInvoicePhp($pdo, $item, $actor = null) {
             $refundedAmount,
             $balanceAmount,
             $bankAccountId,
+            $warehouseId,
+            !empty($stockRes['stockDeducted']) ? 1 : 0,
+            $stockRes['stockDeductionsJson'],
             $status,
             $createdBy,
             $actorName
@@ -4369,23 +5261,33 @@ function saveVendorSalesInvoicePhp($pdo, $item, $actor = null) {
         $pdo->prepare('DELETE FROM `solar_vendor_sales_invoice_items` WHERE `invoice_id` = ?')->execute([$id]);
         $itemInsert = $pdo->prepare("
             INSERT INTO `solar_vendor_sales_invoice_items` (
-              `id`, `invoice_id`, `product_id`, `line_order`, `description`, `hsn_code`,
-              `quantity`, `unit`, `rate`, `discount_type`, `discount_value`, `discount_amount`,
+              `id`, `invoice_id`, `product_id`, `package_id`, `is_package`, `line_order`, `description`, `hsn_code`,
+              `quantity`, `unit`, `base_quantity`, `base_unit`, `conversion_factor`, `package_components_json`,
+              `rate`, `discount_type`, `discount_value`, `discount_amount`,
               `taxable_amount`, `gst_rate`, `cgst_rate`, `cgst_amount`, `sgst_rate`, `sgst_amount`,
               `igst_rate`, `igst_amount`, `tax_amount`, `total_amount`
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ");
-        foreach ($computed['items'] as $idx => $li) {
+        foreach ($stockRes['enrichedItems'] as $idx => $li) {
             $lineId = 'vsii-' . $id . '-' . $idx . '-' . base_convert((string)round(microtime(true) * 1000), 10, 36);
+            $pkgCompsJson = (is_array($li['packageComponents'] ?? null) && !empty($li['packageComponents']))
+                ? json_encode($li['packageComponents'])
+                : null;
             $itemInsert->execute([
                 $lineId,
                 $id,
-                $li['productId'] ?: null,
+                !empty($li['productId']) ? $li['productId'] : null,
+                !empty($li['packageId']) ? $li['packageId'] : null,
+                !empty($li['isPackage']) ? 1 : 0,
                 $idx,
                 $li['description'],
                 $li['hsnCode'] ?: '',
                 $li['quantity'],
                 $li['unit'],
+                $li['baseQuantity'] ?? $li['quantity'],
+                $li['baseUnit'] ?? $li['unit'],
+                $li['conversionFactor'] ?? 1,
+                $pkgCompsJson,
                 $li['rate'],
                 $li['discountType'],
                 $li['discountValue'],
@@ -4442,9 +5344,10 @@ function deleteVendorSalesInvoicePhp($pdo, $id) {
     require_once __DIR__ . '/accounting.php';
     $pdo->beginTransaction();
     try {
-        $chk = $pdo->prepare('SELECT `id` FROM `solar_vendor_sales_invoices` WHERE `id` = ? LIMIT 1');
+        $chk = $pdo->prepare('SELECT * FROM `solar_vendor_sales_invoices` WHERE `id` = ? LIMIT 1 FOR UPDATE');
         $chk->execute([$id]);
-        if (!$chk->fetch(PDO::FETCH_ASSOC)) {
+        $invRow = $chk->fetch(PDO::FETCH_ASSOC);
+        if (!$invRow) {
             throw new Exception('Vendor sales invoice not found.', 404);
         }
 
@@ -4457,6 +5360,8 @@ function deleteVendorSalesInvoicePhp($pdo, $id) {
         } catch (Exception $e) {
             if ($e->getCode() === 400) throw $e;
         }
+
+        reverseInvoiceStockTxPhp($pdo, $invRow, $id);
 
         $payStmt = $pdo->prepare('SELECT * FROM `solar_vendor_sales_payments` WHERE `invoice_id` = ?');
         $payStmt->execute([$id]);
@@ -4857,30 +5762,46 @@ function saveStockMovementToDb($pdo, $item) {
     $prodName = $item['productName'] ?? $item['product_name'] ?? ($ex['product_name'] ?? 'Product');
     $sku = $item['sku'] ?? ($ex['sku'] ?? '');
     $type = $item['type'] ?? $item['movementType'] ?? $item['movement_type'] ?? ($ex['movement_type'] ?? 'IN');
-    $qty = floatval($item['quantity'] ?? ($ex['quantity'] ?? 0));
-    $balance = floatval($item['balanceAfter'] ?? $item['balance_after'] ?? ($ex['balance_after'] ?? 0));
-    $refNo = $item['referenceNumber'] ?? $item['reference_number'] ?? ($ex['reference_number'] ?? '');
+    $qty = spRoundQty4Php($item['quantity'] ?? ($ex['quantity'] ?? 0));
+    $unit = trim((string)($item['unit'] ?? ($ex['unit'] ?? '')));
+    $rawEntered = $item['enteredQuantity'] ?? $item['entered_quantity'] ?? ($ex['entered_quantity'] ?? null);
+    $enteredQty = $rawEntered !== null ? spRoundQty4Php($rawEntered) : null;
+    $enteredUnit = trim((string)($item['enteredUnit'] ?? $item['entered_unit'] ?? ($ex['entered_unit'] ?? '')));
+    $rawFactor = $item['conversionFactor'] ?? $item['conversion_factor'] ?? ($ex['conversion_factor'] ?? null);
+    $convFactor = $rawFactor !== null ? (floatval($rawFactor) ?: 1) : 1;
+    $pkgId = trim((string)($item['packageId'] ?? $item['package_id'] ?? ($ex['package_id'] ?? '')));
+    $pkgName = trim((string)($item['packageName'] ?? $item['package_name'] ?? ($ex['package_name'] ?? '')));
+    $balance = spRoundQty4Php($item['balanceAfter'] ?? $item['balance_after'] ?? ($ex['balance_after'] ?? 0));
+    $refNo = $item['referenceNumber'] ?? $item['reference_number'] ?? $item['movementNumber'] ?? ($ex['reference_number'] ?? '');
     $refId = $item['referenceId'] ?? $item['reference_id'] ?? ($ex['reference_id'] ?? '');
     $whId = $item['warehouseId'] ?? $item['warehouse_id'] ?? ($ex['warehouse_id'] ?? '');
     $whName = $item['warehouseName'] ?? $item['warehouse_name'] ?? ($ex['warehouse_name'] ?? '');
     $targetWhId = $item['targetWarehouseId'] ?? $item['target_warehouse_id'] ?? ($ex['target_warehouse_id'] ?? '');
     $targetWhName = $item['targetWarehouseName'] ?? $item['target_warehouse_name'] ?? ($ex['target_warehouse_name'] ?? '');
     $notes = $item['notes'] ?? ($ex['notes'] ?? '');
-    $rawTs = $item['timestamp'] ?? ($ex['timestamp'] ?? null);
+    $rawTs = $item['timestamp'] ?? $item['movementDate'] ?? ($ex['timestamp'] ?? null);
     $ts = !empty($rawTs) ? date('Y-m-d H:i:s', strtotime($rawTs)) : date('Y-m-d H:i:s');
     $by = $item['performedBy'] ?? $item['performed_by'] ?? ($ex['performed_by'] ?? 'System');
 
     $stmt = $pdo->prepare("
         INSERT INTO `solar_stock_movements` (
             `id`, `product_id`, `product_name`, `sku`, `movement_type`,
-            `quantity`, `balance_after`, `reference_number`, `reference_id`,
+            `quantity`, `unit`, `entered_quantity`, `entered_unit`, `conversion_factor`,
+            `package_id`, `package_name`,
+            `balance_after`, `reference_number`, `reference_id`,
             `warehouse_id`, `warehouse_name`, `target_warehouse_id`, `target_warehouse_name`,
             `notes`, `timestamp`, `performed_by`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
             `product_name` = VALUES(`product_name`),
             `movement_type` = VALUES(`movement_type`),
             `quantity` = VALUES(`quantity`),
+            `unit` = VALUES(`unit`),
+            `entered_quantity` = VALUES(`entered_quantity`),
+            `entered_unit` = VALUES(`entered_unit`),
+            `conversion_factor` = VALUES(`conversion_factor`),
+            `package_id` = VALUES(`package_id`),
+            `package_name` = VALUES(`package_name`),
             `balance_after` = VALUES(`balance_after`),
             `warehouse_id` = VALUES(`warehouse_id`),
             `warehouse_name` = VALUES(`warehouse_name`),
@@ -4890,7 +5811,9 @@ function saveStockMovementToDb($pdo, $item) {
     ");
     $stmt->execute([
         $id, $prodId, $prodName, $sku, $type,
-        $qty, $balance, $refNo, $refId,
+        $qty, $unit, $enteredQty, $enteredUnit, $convFactor,
+        $pkgId, $pkgName,
+        $balance, $refNo, $refId,
         $whId, $whName, $targetWhId, $targetWhName,
         $notes, $ts, $by
     ]);
@@ -4903,6 +5826,12 @@ function saveStockMovementToDb($pdo, $item) {
         'type' => $type,
         'movementType' => $type,
         'quantity' => $qty,
+        'unit' => $unit ?: null,
+        'enteredQuantity' => $enteredQty,
+        'enteredUnit' => $enteredUnit ?: null,
+        'conversionFactor' => $convFactor,
+        'packageId' => $pkgId ?: null,
+        'packageName' => $pkgName ?: null,
         'balanceAfter' => $balance,
         'referenceNumber' => $refNo,
         'referenceId' => $refId,
@@ -5983,31 +6912,35 @@ function deleteItemFromDb($pdo, $collection, $id, $actor = null) {
         return true;
     }
     if ($collection === 'sales_invoices') {
+        $startedTx = !$pdo->inTransaction();
+        if ($startedTx) $pdo->beginTransaction();
         try {
             $srChk = $pdo->prepare("SELECT COUNT(*) AS cnt FROM `solar_sales_returns` WHERE `target_type` = 'CUSTOMER_INVOICE' AND `invoice_id` = ?");
             $srChk->execute([$id]);
             if (intval($srChk->fetchColumn() ?: 0) > 0) {
                 throw new Exception('Cannot delete invoice with Sales Returns recorded. Delete the Sales Returns first.', 400);
             }
-        } catch (Exception $e) {
-            if ($e->getCode() === 400) throw $e;
-        }
-        try {
             $payChk = $pdo->prepare('SELECT COUNT(*) AS cnt FROM `solar_payments` WHERE `invoice_id` = ?');
             $payChk->execute([$id]);
             if (intval($payChk->fetchColumn() ?: 0) > 0) {
                 throw new Exception('Cannot delete invoice with Customer Receipts recorded. Delete the receipts first.', 400);
             }
-        } catch (Exception $e) {
-            if ($e->getCode() === 400) throw $e;
-        }
-        try {
+            $invStmt = $pdo->prepare('SELECT * FROM `solar_sales_invoices` WHERE `id` = ? FOR UPDATE');
+            $invStmt->execute([$id]);
+            $invRow = $invStmt->fetch(PDO::FETCH_ASSOC);
+            if ($invRow) {
+                reverseInvoiceStockTxPhp($pdo, $invRow, $id);
+            }
             $pdo->prepare("DELETE FROM `solar_acc_journal_entries` WHERE `reference_type` = 'SALES_INVOICE' AND `reference_id` = ?")->execute([$id]);
             require_once __DIR__ . '/accounting.php';
             accRecalcBalancesPhp($pdo);
-        } catch (Exception $e) {}
-        $pdo->prepare('DELETE FROM `solar_sales_invoices` WHERE `id` = ?')->execute([$id]);
-        return true;
+            $pdo->prepare('DELETE FROM `solar_sales_invoices` WHERE `id` = ?')->execute([$id]);
+            if ($startedTx) $pdo->commit();
+            return true;
+        } catch (Exception $e) {
+            if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+            throw $e;
+        }
     }
     $tableMap = [
         'customers' => 'solar_customers',
@@ -9759,10 +10692,16 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         $rows = $stmt->fetchAll();
         $data['products'] = array_map(function ($r) {
             $whStocks = !empty($r['warehouse_stocks_json']) ? (json_decode($r['warehouse_stocks_json'], true) ?: []) : [];
-            $minStock = isset($r['reorder_level']) ? floatval($r['reorder_level']) : 0.0;
+            $minStock = isset($r['reorder_level']) ? spRoundQty4Php($r['reorder_level']) : 0.0;
             $gst = isset($r['gst_rate']) ? floatval($r['gst_rate']) : 18.0;
             $unitPrice = floatval($r['unit_price'] ?? 0);
             $sellingPrice = floatval($r['selling_price'] ?? 0);
+            $unit = $r['unit'] ?? 'Nos';
+            $baseUnit = !empty($r['base_unit']) ? $r['base_unit'] : $unit;
+            $allowedSellingUnits = spParseAllowedUnitsPhp($r['allowed_selling_units_json'] ?? null);
+            $unitConversions = spParseUnitConversionsPhp($r['unit_conversions_json'] ?? null);
+            $quantityPrecision = isset($r['quantity_precision']) ? max(0, min(4, intval($r['quantity_precision']))) : 3;
+            $allowFractionalSale = isset($r['allow_fractional_sale']) ? (bool)$r['allow_fractional_sale'] : true;
             return [
                 'id' => $r['id'],
                 'name' => $r['name'],
@@ -9773,13 +10712,18 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
                 'model' => $r['model'] ?? '',
                 'specifications' => $r['specifications'] ?? '',
                 'specification' => $r['specifications'] ?? '',
-                'unit' => $r['unit'] ?? 'Nos',
+                'unit' => $unit,
+                'baseUnit' => $baseUnit,
+                'allowedSellingUnits' => $allowedSellingUnits,
+                'unitConversions' => $unitConversions,
+                'quantityPrecision' => $quantityPrecision,
+                'allowFractionalSale' => $allowFractionalSale,
                 'hsnCode' => $r['hsn_code'] ?? '',
                 'gstRate' => $gst,
                 'taxRate' => $gst,
                 'unitPrice' => $unitPrice,
                 'sellingPrice' => $sellingPrice,
-                'currentStock' => floatval($r['current_stock'] ?? 0),
+                'currentStock' => spRoundQty4Php($r['current_stock'] ?? 0),
                 'reorderLevel' => $minStock,
                 'minStockLevel' => $minStock,
                 'minStockThreshold' => $minStock,
@@ -10196,8 +11140,14 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
                 'sku' => $r['sku'] ?? '',
                 'type' => $r['movement_type'],
                 'movementType' => $r['movement_type'],
-                'quantity' => floatval($r['quantity'] ?? 0),
-                'balanceAfter' => floatval($r['balance_after'] ?? 0),
+                'quantity' => spRoundQty4Php($r['quantity'] ?? 0),
+                'unit' => $r['unit'] ?? '',
+                'enteredQuantity' => isset($r['entered_quantity']) && $r['entered_quantity'] !== null ? spRoundQty4Php($r['entered_quantity']) : null,
+                'enteredUnit' => !empty($r['entered_unit']) ? $r['entered_unit'] : null,
+                'conversionFactor' => isset($r['conversion_factor']) && $r['conversion_factor'] !== null ? floatval($r['conversion_factor']) : null,
+                'packageId' => !empty($r['package_id']) ? $r['package_id'] : null,
+                'packageName' => !empty($r['package_name']) ? $r['package_name'] : null,
+                'balanceAfter' => spRoundQty4Php($r['balance_after'] ?? 0),
                 'referenceNumber' => $r['reference_number'] ?? '',
                 'referenceId' => $r['reference_id'] ?? '',
                 'warehouseId' => $r['warehouse_id'] ?? '',
@@ -10384,14 +11334,17 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         }
         if ($bootUser && !isCustomerUserPhp($bootUser)) {
             require_once __DIR__ . '/accounting.php';
+            $data['product_packages'] = getProductPackagesPhp($pdo);
             $data['sales_returns'] = accGetSalesReturnsPhp($pdo);
             $data['purchase_returns'] = accGetPurchaseReturnsPhp($pdo);
         } else {
+            $data['product_packages'] = [];
             $data['sales_returns'] = [];
             $data['purchase_returns'] = [];
         }
     } catch (Exception $e) {
         if (!isset($data['vendor_sales_invoices'])) $data['vendor_sales_invoices'] = [];
+        if (!isset($data['product_packages'])) $data['product_packages'] = [];
         if (!isset($data['sales_returns'])) $data['sales_returns'] = [];
         if (!isset($data['purchase_returns'])) $data['purchase_returns'] = [];
         error_log('Notice hydrating vendor_sales_invoices / returns in bootstrap: ' . $e->getMessage());
@@ -12549,8 +13502,14 @@ if (in_array($cleanPath, ['/products', '/products/'], true)) {
         $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
         $items = array_map(function ($r) {
             $whStocks = !empty($r['warehouse_stocks_json']) ? (json_decode($r['warehouse_stocks_json'], true) ?: []) : [];
-            $minStock = isset($r['reorder_level']) ? floatval($r['reorder_level']) : 0.0;
+            $minStock = isset($r['reorder_level']) ? spRoundQty4Php($r['reorder_level']) : 0.0;
             $gst = isset($r['gst_rate']) ? floatval($r['gst_rate']) : 18.0;
+            $unit = $r['unit'] ?? 'Nos';
+            $baseUnit = !empty($r['base_unit']) ? $r['base_unit'] : $unit;
+            $allowedSellingUnits = spParseAllowedUnitsPhp($r['allowed_selling_units_json'] ?? null);
+            $unitConversions = spParseUnitConversionsPhp($r['unit_conversions_json'] ?? null);
+            $quantityPrecision = isset($r['quantity_precision']) ? max(0, min(4, intval($r['quantity_precision']))) : 3;
+            $allowFractionalSale = isset($r['allow_fractional_sale']) ? (bool)$r['allow_fractional_sale'] : true;
             return [
                 'id' => $r['id'],
                 'name' => $r['name'],
@@ -12561,13 +13520,18 @@ if (in_array($cleanPath, ['/products', '/products/'], true)) {
                 'model' => $r['model'] ?? '',
                 'specifications' => $r['specifications'] ?? '',
                 'specification' => $r['specifications'] ?? '',
-                'unit' => $r['unit'] ?? 'Nos',
+                'unit' => $unit,
+                'baseUnit' => $baseUnit,
+                'allowedSellingUnits' => $allowedSellingUnits,
+                'unitConversions' => $unitConversions,
+                'quantityPrecision' => $quantityPrecision,
+                'allowFractionalSale' => $allowFractionalSale,
                 'hsnCode' => $r['hsn_code'] ?? '',
                 'gstRate' => $gst,
                 'taxRate' => $gst,
                 'unitPrice' => floatval($r['unit_price'] ?? 0),
                 'sellingPrice' => floatval($r['selling_price'] ?? 0),
-                'currentStock' => floatval($r['current_stock'] ?? 0),
+                'currentStock' => spRoundQty4Php($r['current_stock'] ?? 0),
                 'reorderLevel' => $minStock,
                 'minStockLevel' => $minStock,
                 'minStockThreshold' => $minStock,
@@ -12617,6 +13581,147 @@ if (preg_match('#^/products/([^/]+)/?$#', $cleanPath, $matches)) {
             echo json_encode(['success' => true, 'message' => 'Product deleted from MySQL.']);
             exit;
         }
+    }
+}
+
+// GET|POST /api/product-packages
+if (in_array($cleanPath, ['/product-packages', '/product-packages/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot manage product packages.']);
+        exit;
+    }
+    try {
+        if ($method === 'GET') {
+            $items = getProductPackagesPhp($pdo);
+            http_response_code(200);
+            echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
+            exit;
+        }
+        if ($method === 'POST') {
+            $saved = saveProductPackagePhp($pdo, $body, $actor);
+            http_response_code(201);
+            echo json_encode(['success' => true, 'data' => $saved]);
+            exit;
+        }
+    } catch (Exception $e) {
+        $code = intval($e->getCode());
+        http_response_code(($code >= 400 && $code < 600) ? $code : 400);
+        echo json_encode(['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()]);
+        exit;
+    }
+}
+
+// PATCH|PUT|POST /api/product-packages/{id}/status
+if (($method === 'PATCH' || $method === 'PUT' || $method === 'POST') && preg_match('#^/product-packages/([^/]+)/status/?$#', $cleanPath, $matches)) {
+    $pkgId = urldecode($matches[1]);
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot manage product packages.']);
+        exit;
+    }
+    try {
+        $updated = toggleProductPackageStatusPhp($pdo, $pkgId, !empty($body['isActive']), $actor);
+        http_response_code(200);
+        echo json_encode(['success' => true, 'data' => $updated]);
+        exit;
+    } catch (Exception $e) {
+        $code = intval($e->getCode());
+        http_response_code(($code >= 400 && $code < 600) ? $code : 400);
+        echo json_encode(['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()]);
+        exit;
+    }
+}
+
+// PUT|POST|DELETE /api/product-packages/{id}
+if (preg_match('#^/product-packages/([^/]+)/?$#', $cleanPath, $matches)) {
+    $pkgId = urldecode($matches[1]);
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot manage product packages.']);
+        exit;
+    }
+    try {
+        if ($method === 'PUT' || $method === 'POST') {
+            $body['id'] = $pkgId;
+            $saved = saveProductPackagePhp($pdo, $body, $actor);
+            http_response_code(200);
+            echo json_encode(['success' => true, 'data' => $saved]);
+            exit;
+        }
+        if ($method === 'DELETE') {
+            deleteProductPackagePhp($pdo, $pkgId);
+            http_response_code(200);
+            echo json_encode(['success' => true, 'message' => 'Product package deleted from MySQL.']);
+            exit;
+        }
+    } catch (Exception $e) {
+        $code = intval($e->getCode());
+        http_response_code(($code >= 400 && $code < 600) ? $code : 400);
+        echo json_encode(['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()]);
+        exit;
+    }
+}
+
+// GET|POST /api/stock-movements
+if (in_array($cleanPath, ['/stock-movements', '/stock-movements/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if ($method === 'GET') {
+        $stmt = $pdo->query('SELECT * FROM `solar_stock_movements` ORDER BY `timestamp` DESC LIMIT 200');
+        $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+        $items = array_map(function ($r) {
+            return [
+                'id' => $r['id'],
+                'productId' => $r['product_id'],
+                'productName' => $r['product_name'],
+                'sku' => $r['sku'] ?? '',
+                'type' => $r['movement_type'],
+                'movementType' => $r['movement_type'],
+                'quantity' => spRoundQty4Php($r['quantity'] ?? 0),
+                'unit' => $r['unit'] ?? '',
+                'enteredQuantity' => isset($r['entered_quantity']) && $r['entered_quantity'] !== null ? spRoundQty4Php($r['entered_quantity']) : null,
+                'enteredUnit' => !empty($r['entered_unit']) ? $r['entered_unit'] : null,
+                'conversionFactor' => isset($r['conversion_factor']) && $r['conversion_factor'] !== null ? floatval($r['conversion_factor']) : null,
+                'packageId' => !empty($r['package_id']) ? $r['package_id'] : null,
+                'packageName' => !empty($r['package_name']) ? $r['package_name'] : null,
+                'balanceAfter' => spRoundQty4Php($r['balance_after'] ?? 0),
+                'referenceNumber' => $r['reference_number'] ?? '',
+                'referenceId' => $r['reference_id'] ?? '',
+                'warehouseId' => $r['warehouse_id'] ?? '',
+                'warehouseName' => $r['warehouse_name'] ?? '',
+                'targetWarehouseId' => $r['target_warehouse_id'] ?? null,
+                'targetWarehouseName' => $r['target_warehouse_name'] ?? null,
+                'notes' => $r['notes'] ?? '',
+                'timestamp' => $r['timestamp'],
+                'performedBy' => $r['performed_by'] ?? '',
+                'createdAt' => $r['created_at']
+            ];
+        }, $rows);
+        http_response_code(200);
+        echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
+        exit;
+    }
+    if ($method === 'POST') {
+        if (isCustomerUserPhp($actor)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot record stock movements.']);
+            exit;
+        }
+        $saved = saveStockMovementToDb($pdo, $body);
+        http_response_code(201);
+        echo json_encode(['success' => true, 'data' => $saved]);
+        exit;
     }
 }
 
@@ -14937,10 +16042,17 @@ if (in_array($cleanPath, ['/sales-invoices', '/sales-invoices/'], true)) {
             echo json_encode(['success' => false, 'error' => 'Forbidden: Customers have read-only access to sales invoices.']);
             exit;
         }
-        $saved = saveSalesInvoiceToDb($pdo, $body, $actor);
-        http_response_code(201);
-        echo json_encode(['success' => true, 'data' => $saved]);
-        exit;
+        try {
+            $saved = saveSalesInvoiceToDb($pdo, $body, $actor);
+            http_response_code(201);
+            echo json_encode(['success' => true, 'data' => $saved]);
+            exit;
+        } catch (Exception $e) {
+            $code = intval($e->getCode());
+            http_response_code(($code >= 400 && $code < 600) ? $code : 400);
+            echo json_encode(['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()]);
+            exit;
+        }
     }
 }
 
@@ -14981,11 +16093,18 @@ if (preg_match('#^/sales-invoices/([^/]+)/?$#', $cleanPath, $matches)) {
         exit;
     }
     if ($method === 'PUT' || $method === 'POST') {
-        $body['id'] = $invId;
-        $saved = saveSalesInvoiceToDb($pdo, $body, $actor);
-        http_response_code(200);
-        echo json_encode(['success' => true, 'data' => $saved]);
-        exit;
+        try {
+            $body['id'] = $invId;
+            $saved = saveSalesInvoiceToDb($pdo, $body, $actor);
+            http_response_code(200);
+            echo json_encode(['success' => true, 'data' => $saved]);
+            exit;
+        } catch (Exception $e) {
+            $code = intval($e->getCode());
+            http_response_code(($code >= 400 && $code < 600) ? $code : 400);
+            echo json_encode(['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()]);
+            exit;
+        }
     }
     if ($method === 'DELETE') {
         try {

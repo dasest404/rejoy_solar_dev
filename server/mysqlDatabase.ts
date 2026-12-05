@@ -19,6 +19,12 @@ import {
   determineVendorSupplyType,
   roundCurrency
 } from '../src/utils/gstTaxUtils';
+import {
+  roundQty4,
+  parseUnitConversionsJson,
+  parseAllowedUnitsJson,
+  convertToBaseQuantityServer
+} from './utils/units';
 
 export interface DbConfig {
   host: string;
@@ -257,6 +263,11 @@ class MySqlDatabaseManager {
           received_inflow: "DECIMAL(18,2) DEFAULT NULL"
         },
         solar_products: {
+          base_unit: "VARCHAR(32) DEFAULT ''",
+          allowed_selling_units_json: "LONGTEXT DEFAULT NULL",
+          unit_conversions_json: "LONGTEXT DEFAULT NULL",
+          quantity_precision: "INT NOT NULL DEFAULT 3",
+          allow_fractional_sale: "TINYINT(1) NOT NULL DEFAULT 1",
           gst_rate: "DECIMAL(5,2) DEFAULT 18.00",
           selling_price: "DECIMAL(12,2) DEFAULT 0.00",
           location: "VARCHAR(255) DEFAULT ''",
@@ -350,12 +361,24 @@ class MySqlDatabaseManager {
           returned_amount: "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
           refunded_amount: "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
           bank_account_id: "VARCHAR(64) DEFAULT ''",
+          stock_deductions_json: "LONGTEXT DEFAULT NULL",
           updated_at: "TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"
         },
         solar_vendor_sales_invoices: {
           returned_amount: "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
           refunded_amount: "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
-          bank_account_id: "VARCHAR(64) DEFAULT ''"
+          bank_account_id: "VARCHAR(64) DEFAULT ''",
+          warehouse_id: "VARCHAR(64) DEFAULT ''",
+          stock_deducted: "TINYINT(1) NOT NULL DEFAULT 0",
+          stock_deductions_json: "LONGTEXT DEFAULT NULL"
+        },
+        solar_vendor_sales_invoice_items: {
+          package_id: "VARCHAR(64) DEFAULT NULL",
+          is_package: "TINYINT(1) NOT NULL DEFAULT 0",
+          base_quantity: "DECIMAL(14,4) DEFAULT NULL",
+          base_unit: "VARCHAR(32) DEFAULT ''",
+          conversion_factor: "DECIMAL(14,6) NOT NULL DEFAULT 1.000000",
+          package_components_json: "LONGTEXT DEFAULT NULL"
         },
         solar_vendor_sales_payments: {
           bank_account_id: "VARCHAR(64) DEFAULT ''",
@@ -377,7 +400,13 @@ class MySqlDatabaseManager {
           warehouse_name: "VARCHAR(255) DEFAULT ''",
           target_warehouse_id: "VARCHAR(64) DEFAULT ''",
           target_warehouse_name: "VARCHAR(255) DEFAULT ''",
-          reference_id: "VARCHAR(64) DEFAULT ''"
+          reference_id: "VARCHAR(64) DEFAULT ''",
+          unit: "VARCHAR(32) DEFAULT ''",
+          entered_quantity: "DECIMAL(14,4) DEFAULT NULL",
+          entered_unit: "VARCHAR(32) DEFAULT ''",
+          conversion_factor: "DECIMAL(14,6) DEFAULT 1.000000",
+          package_id: "VARCHAR(64) DEFAULT ''",
+          package_name: "VARCHAR(255) DEFAULT ''"
         },
         solar_stock_audits: {
           items_audited: "INT DEFAULT 0",
@@ -398,17 +427,23 @@ class MySqlDatabaseManager {
         } catch {}
       }
 
-      // Safely widen currency columns to DECIMAL(18,2) so large contract values / inflows never hit 14,2 caps
-      const widenMigrations: Array<[string, string, string]> = [
-        ['solar_projects', 'total_value', 'DECIMAL(18,2) NOT NULL DEFAULT 0.00'],
-        ['solar_projects', 'received_inflow', 'DECIMAL(18,2) DEFAULT NULL'],
-        ['solar_payments', 'amount', 'DECIMAL(18,2) NOT NULL DEFAULT 0.00']
+      // Safely widen currency & fractional quantity columns
+      const widenMigrations: Array<[string, string, string, string]> = [
+        ['solar_projects', 'total_value', 'DECIMAL(18,2) NOT NULL DEFAULT 0.00', '(18,'],
+        ['solar_projects', 'received_inflow', 'DECIMAL(18,2) DEFAULT NULL', '(18,'],
+        ['solar_payments', 'amount', 'DECIMAL(18,2) NOT NULL DEFAULT 0.00', '(18,'],
+        ['solar_products', 'current_stock', 'DECIMAL(14,4) DEFAULT 0.0000', '(14,4)'],
+        ['solar_products', 'reorder_level', 'DECIMAL(14,4) DEFAULT 0.0000', '(14,4)'],
+        ['solar_stock_movements', 'quantity', 'DECIMAL(14,4) NOT NULL', '(14,4)'],
+        ['solar_stock_movements', 'balance_after', 'DECIMAL(14,4) NOT NULL', '(14,4)'],
+        ['solar_vendor_sales_invoice_items', 'quantity', 'DECIMAL(14,4) NOT NULL DEFAULT 1.0000', '(14,4)']
       ];
-      for (const [tbl, col, colDef] of widenMigrations) {
+      for (const [tbl, col, colDef, marker] of widenMigrations) {
         try {
-          const [colRows]: any = await this.pool.query(`SHOW COLUMNS FROM \`${tbl}\` LIKE ?`, [col]);
-          const currentType = String(colRows?.[0]?.Type || '').toLowerCase();
-          if (currentType && !currentType.includes('(18,')) {
+          const [colRows]: any = await this.pool.query(`SHOW COLUMNS FROM \`${tbl}\``);
+          const matchCol = (colRows as any[])?.find(c => String(c.Field).toLowerCase() === col.toLowerCase());
+          const currentType = String(matchCol?.Type || '').toLowerCase();
+          if (currentType && !currentType.includes(marker)) {
             await this.pool.query(`ALTER TABLE \`${tbl}\` MODIFY COLUMN \`${col}\` ${colDef}`);
           }
         } catch {}
@@ -809,6 +844,9 @@ class MySqlDatabaseManager {
             \`refunded_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
             \`balance_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
             \`bank_account_id\` VARCHAR(64) DEFAULT '',
+            \`warehouse_id\` VARCHAR(64) DEFAULT '',
+            \`stock_deducted\` TINYINT(1) NOT NULL DEFAULT 0,
+            \`stock_deductions_json\` LONGTEXT DEFAULT NULL,
             \`status\` VARCHAR(32) NOT NULL DEFAULT 'ISSUED',
             \`created_by\` VARCHAR(255) DEFAULT '',
             \`updated_by\` VARCHAR(255) DEFAULT '',
@@ -824,11 +862,17 @@ class MySqlDatabaseManager {
             \`id\` VARCHAR(64) PRIMARY KEY,
             \`invoice_id\` VARCHAR(64) NOT NULL,
             \`product_id\` VARCHAR(64) DEFAULT NULL,
+            \`package_id\` VARCHAR(64) DEFAULT NULL,
+            \`is_package\` TINYINT(1) NOT NULL DEFAULT 0,
             \`line_order\` INT NOT NULL DEFAULT 0,
             \`description\` VARCHAR(500) NOT NULL,
             \`hsn_code\` VARCHAR(32) DEFAULT '',
-            \`quantity\` DECIMAL(12,3) NOT NULL DEFAULT 1.000,
+            \`quantity\` DECIMAL(14,4) NOT NULL DEFAULT 1.0000,
             \`unit\` VARCHAR(32) NOT NULL DEFAULT 'NOS',
+            \`base_quantity\` DECIMAL(14,4) DEFAULT NULL,
+            \`base_unit\` VARCHAR(32) DEFAULT '',
+            \`conversion_factor\` DECIMAL(14,6) NOT NULL DEFAULT 1.000000,
+            \`package_components_json\` LONGTEXT DEFAULT NULL,
             \`rate\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
             \`discount_type\` VARCHAR(16) NOT NULL DEFAULT 'PERCENT',
             \`discount_value\` DECIMAL(12,2) NOT NULL DEFAULT 0.00,
@@ -868,8 +912,48 @@ class MySqlDatabaseManager {
             CONSTRAINT \`fk_vsip_invoice\` FOREIGN KEY (\`invoice_id\`) REFERENCES \`solar_vendor_sales_invoices\` (\`id\`) ON DELETE CASCADE
           ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
         `);
+        await this.pool.query(`
+          CREATE TABLE IF NOT EXISTS \`solar_product_packages\` (
+            \`id\` VARCHAR(64) PRIMARY KEY,
+            \`sku\` VARCHAR(64) NOT NULL UNIQUE,
+            \`name\` VARCHAR(255) NOT NULL,
+            \`description\` TEXT,
+            \`category\` VARCHAR(64) DEFAULT 'Package / Bundle',
+            \`package_unit\` VARCHAR(32) NOT NULL DEFAULT 'SET',
+            \`selling_price\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+            \`gst_rate\` DECIMAL(5,2) NOT NULL DEFAULT 18.00,
+            \`hsn_code\` VARCHAR(32) DEFAULT '',
+            \`computed_cost\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+            \`is_active\` TINYINT(1) NOT NULL DEFAULT 1,
+            \`notes\` TEXT,
+            \`created_by\` VARCHAR(255) DEFAULT '',
+            \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            INDEX \`idx_pkg_sku\` (\`sku\`),
+            INDEX \`idx_pkg_active\` (\`is_active\`)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        `);
+        await this.pool.query(`
+          CREATE TABLE IF NOT EXISTS \`solar_product_package_items\` (
+            \`id\` VARCHAR(64) PRIMARY KEY,
+            \`package_id\` VARCHAR(64) NOT NULL,
+            \`line_order\` INT NOT NULL DEFAULT 0,
+            \`product_id\` VARCHAR(64) NOT NULL,
+            \`product_name\` VARCHAR(255) NOT NULL,
+            \`sku\` VARCHAR(64) DEFAULT '',
+            \`quantity\` DECIMAL(14,4) NOT NULL DEFAULT 1.0000,
+            \`unit\` VARCHAR(32) NOT NULL DEFAULT 'NOS',
+            \`base_quantity\` DECIMAL(14,4) NOT NULL DEFAULT 1.0000,
+            \`conversion_factor\` DECIMAL(14,6) NOT NULL DEFAULT 1.000000,
+            \`unit_cost\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+            \`line_cost\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+            INDEX \`idx_pkgi_package\` (\`package_id\`),
+            INDEX \`idx_pkgi_product\` (\`product_id\`),
+            CONSTRAINT \`fk_pkgi_package\` FOREIGN KEY (\`package_id\`) REFERENCES \`solar_product_packages\` (\`id\`) ON DELETE CASCADE
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+        `);
       } catch (err: any) {
-        console.warn('[MySQL Migration] Notice ensuring vendor sales invoice tables:', err.message);
+        console.warn('[MySQL Migration] Notice ensuring vendor sales invoice / package tables:', err.message);
       }
 
       // Ensure live workforce tracking tables, columns, and indexes exist
@@ -5555,6 +5639,12 @@ class MySqlDatabaseManager {
       const gst = r.gst_rate != null ? Number(r.gst_rate) : 18;
       const unitPrice = r.unit_price != null ? Number(r.unit_price) : 0;
       const sellingPrice = r.selling_price != null ? Number(r.selling_price) : 0;
+      const unit = r.unit || 'Nos';
+      const baseUnit = r.base_unit || unit;
+      const allowedSellingUnits = parseAllowedUnitsJson(r.allowed_selling_units_json);
+      const unitConversions = parseUnitConversionsJson(r.unit_conversions_json);
+      const quantityPrecision = Math.max(0, Math.min(4, Number(r.quantity_precision ?? 3) || 0));
+      const allowFractionalSale = r.allow_fractional_sale != null ? Boolean(r.allow_fractional_sale) : true;
       return {
         id: r.id,
         name: r.name,
@@ -5565,13 +5655,18 @@ class MySqlDatabaseManager {
         model: r.model || '',
         specifications: r.specifications || '',
         specification: r.specifications || '',
-        unit: r.unit || 'Nos',
+        unit,
+        baseUnit,
+        allowedSellingUnits,
+        unitConversions,
+        quantityPrecision,
+        allowFractionalSale,
         hsnCode: r.hsn_code || '',
         gstRate: gst,
         taxRate: gst,
         unitPrice,
         sellingPrice,
-        currentStock: Number(r.current_stock ?? 0),
+        currentStock: roundQty4(Number(r.current_stock ?? 0)),
         reorderLevel: minStock,
         minStockLevel: minStock,
         minStockThreshold: minStock,
@@ -5600,7 +5695,24 @@ class MySqlDatabaseManager {
     const brand = item.brand ?? existing?.brand ?? '';
     const model = item.model ?? existing?.model ?? '';
     const specifications = item.specification ?? item.specifications ?? existing?.specifications ?? '';
-    const unit = item.unit ?? existing?.unit ?? 'Nos';
+    const unit = String(item.unit ?? item.baseUnit ?? item.base_unit ?? existing?.unit ?? 'Nos').trim() || 'Nos';
+    const baseUnit = String(item.baseUnit ?? item.base_unit ?? item.unit ?? existing?.base_unit ?? unit).trim() || unit;
+    const allowedSellingUnits = item.allowedSellingUnits !== undefined
+      ? parseAllowedUnitsJson(item.allowedSellingUnits)
+      : parseAllowedUnitsJson(existing?.allowed_selling_units_json);
+    const unitConversions = item.unitConversions !== undefined
+      ? parseUnitConversionsJson(item.unitConversions)
+      : parseUnitConversionsJson(existing?.unit_conversions_json);
+    const allowedSellingUnitsJson = JSON.stringify(allowedSellingUnits);
+    const unitConversionsJson = JSON.stringify(unitConversions);
+    const rawPrecision = item.quantityPrecision ?? item.quantity_precision ?? existing?.quantity_precision;
+    const quantityPrecision = rawPrecision != null ? Math.max(0, Math.min(4, Math.floor(Number(rawPrecision) || 0))) : 3;
+    const allowFractionalSale = (
+      item.allowFractionalSale !== undefined
+        ? Boolean(item.allowFractionalSale)
+        : (existing?.allow_fractional_sale != null ? Boolean(existing.allow_fractional_sale) : true)
+    ) ? 1 : 0;
+
     const hsnCode = item.hsnCode ?? item.hsn_code ?? existing?.hsn_code ?? '';
     const providedGst = item.gstRate ?? item.taxRate ?? item.gst_rate ?? item.tax_rate;
     let gstRate: number;
@@ -5620,9 +5732,9 @@ class MySqlDatabaseManager {
     const rawSellingPrice = item.sellingPrice ?? item.selling_price ?? existing?.selling_price;
     const sellingPrice = rawSellingPrice != null ? Number(rawSellingPrice) : unitPrice;
     const rawCurrentStock = item.currentStock ?? item.current_stock ?? existing?.current_stock;
-    const currentStock = rawCurrentStock != null ? Number(rawCurrentStock) : 0;
+    const currentStock = rawCurrentStock != null ? roundQty4(Number(rawCurrentStock) || 0) : 0;
     const rawReorder = item.minStockThreshold ?? item.reorderLevel ?? item.minStockLevel ?? item.reorder_level ?? existing?.reorder_level;
-    const reorderLevel = rawReorder != null ? Number(rawReorder) : 10;
+    const reorderLevel = rawReorder != null ? roundQty4(Number(rawReorder) || 0) : 10;
     const warehouseId = item.warehouseId ?? item.warehouse_id ?? existing?.warehouse_id ?? '';
     const warehouseName = item.warehouseName ?? item.warehouse_name ?? existing?.warehouse_name ?? '';
     const location = item.location ?? existing?.location ?? warehouseName ?? '';
@@ -5637,16 +5749,23 @@ class MySqlDatabaseManager {
     const sql = `
       INSERT INTO \`solar_products\` (
         \`id\`, \`name\`, \`sku\`, \`category\`, \`brand\`, \`model\`,
-        \`specifications\`, \`unit\`, \`hsn_code\`, \`gst_rate\`,
+        \`specifications\`, \`unit\`, \`base_unit\`, \`allowed_selling_units_json\`, \`unit_conversions_json\`,
+        \`quantity_precision\`, \`allow_fractional_sale\`,
+        \`hsn_code\`, \`gst_rate\`,
         \`unit_price\`, \`selling_price\`, \`current_stock\`, \`reorder_level\`,
         \`location\`, \`warehouse_id\`, \`warehouse_name\`, \`warehouse_stocks_json\`,
         \`preferred_vendor_id\`, \`preferred_vendor_name\`, \`status\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         \`name\` = VALUES(\`name\`), \`sku\` = VALUES(\`sku\`),
         \`category\` = VALUES(\`category\`), \`brand\` = VALUES(\`brand\`),
         \`model\` = VALUES(\`model\`), \`specifications\` = VALUES(\`specifications\`),
-        \`unit\` = VALUES(\`unit\`), \`hsn_code\` = VALUES(\`hsn_code\`),
+        \`unit\` = VALUES(\`unit\`), \`base_unit\` = VALUES(\`base_unit\`),
+        \`allowed_selling_units_json\` = VALUES(\`allowed_selling_units_json\`),
+        \`unit_conversions_json\` = VALUES(\`unit_conversions_json\`),
+        \`quantity_precision\` = VALUES(\`quantity_precision\`),
+        \`allow_fractional_sale\` = VALUES(\`allow_fractional_sale\`),
+        \`hsn_code\` = VALUES(\`hsn_code\`),
         \`gst_rate\` = VALUES(\`gst_rate\`), \`unit_price\` = VALUES(\`unit_price\`),
         \`selling_price\` = VALUES(\`selling_price\`), \`current_stock\` = VALUES(\`current_stock\`),
         \`reorder_level\` = VALUES(\`reorder_level\`), \`location\` = VALUES(\`location\`),
@@ -5658,7 +5777,9 @@ class MySqlDatabaseManager {
     `;
     await this.pool!.query(sql, [
       id, name, sku, category, brand, model,
-      specifications, unit, hsnCode, gstRate,
+      specifications, unit, baseUnit, allowedSellingUnitsJson, unitConversionsJson,
+      quantityPrecision, allowFractionalSale,
+      hsnCode, gstRate,
       unitPrice, sellingPrice, currentStock, reorderLevel,
       location, warehouseId, warehouseName, warehouseStocksJson,
       preferredVendorId, preferredVendorName, status
@@ -5676,6 +5797,11 @@ class MySqlDatabaseManager {
       specifications,
       specification: specifications,
       unit,
+      baseUnit,
+      allowedSellingUnits,
+      unitConversions,
+      quantityPrecision,
+      allowFractionalSale: Boolean(allowFractionalSale),
       hsnCode,
       gstRate,
       taxRate: gstRate,
@@ -6487,6 +6613,608 @@ class MySqlDatabaseManager {
   }
 
   // ==========================================================
+  // CRUD: PRODUCT PACKAGES / BUNDLES & ATOMIC INVOICE STOCK
+  // ==========================================================
+  public async getProductPackages(): Promise<any[]> {
+    if (!this.isConnected) return this.getFallbackItems('product_packages');
+    this.assertDbConnected();
+    const [pkgRows]: any = await this.pool!.query(
+      'SELECT * FROM `solar_product_packages` ORDER BY `created_at` DESC'
+    ).catch(() => [[]]);
+    if (!Array.isArray(pkgRows) || pkgRows.length === 0) {
+      this.setFallbackItems('product_packages', []);
+      return [];
+    }
+    const [itemRows]: any = await this.pool!.query(
+      'SELECT * FROM `solar_product_package_items` ORDER BY `line_order` ASC, `id` ASC'
+    ).catch(() => [[]]);
+    const [prodRows]: any = await this.pool!.query('SELECT * FROM `solar_products`').catch(() => [[]]);
+    const prodMap = new Map<string, any>((prodRows || []).map((p: any) => [String(p.id), p]));
+
+    const itemsByPkg = new Map<string, any[]>();
+    for (const r of (itemRows || []) as any[]) {
+      const prod = prodMap.get(String(r.product_id));
+      const qty = roundQty4(Number(r.quantity) || 0);
+      let baseQty = r.base_quantity != null ? roundQty4(Number(r.base_quantity) || 0) : qty;
+      let convFactor = r.conversion_factor != null ? Number(r.conversion_factor) || 1 : 1;
+      let baseUnit = r.base_unit || r.unit || 'NOS';
+      if (prod) {
+        const conv = convertToBaseQuantityServer(qty, r.unit || prod.base_unit || prod.unit, prod);
+        if (conv.isCompatible) {
+          baseQty = conv.baseQty;
+          convFactor = conv.conversionFactor;
+          baseUnit = conv.baseUnit;
+        }
+      }
+      const liveUnitCost = prod ? roundCurrency((Number(prod.unit_price) || 0) * convFactor) : roundCurrency(Number(r.unit_cost) || 0);
+      const liveLineCost = roundCurrency(qty * liveUnitCost);
+      const entry = {
+        id: r.id,
+        packageId: r.package_id,
+        productId: r.product_id,
+        productName: prod?.name || r.product_name || 'Product',
+        sku: prod?.sku || r.sku || '',
+        quantity: qty,
+        unit: r.unit || prod?.base_unit || prod?.unit || 'NOS',
+        baseQuantity: baseQty,
+        baseUnit,
+        conversionFactor: convFactor,
+        unitCost: liveUnitCost,
+        lineCost: liveLineCost,
+        availableBaseStock: prod ? roundQty4(Number(prod.current_stock ?? 0)) : 0
+      };
+      const list = itemsByPkg.get(String(r.package_id)) || [];
+      list.push(entry);
+      itemsByPkg.set(String(r.package_id), list);
+    }
+
+    const mapped = pkgRows.map((p: any) => {
+      const components = itemsByPkg.get(String(p.id)) || [];
+      const computedCost = roundCurrency(components.reduce((s, c) => s + (Number(c.lineCost) || 0), 0));
+      let maxBuildableQty = components.length > 0 ? Infinity : 0;
+      for (const comp of components) {
+        if (comp.baseQuantity <= 0) continue;
+        const possible = Math.floor(((comp.availableBaseStock / comp.baseQuantity) + 1e-9) * 10000) / 10000;
+        if (possible < maxBuildableQty) maxBuildableQty = possible;
+      }
+      if (!Number.isFinite(maxBuildableQty)) maxBuildableQty = 0;
+
+      return {
+        id: p.id,
+        packageCode: p.package_code || '',
+        name: p.name,
+        description: p.description || '',
+        category: p.category || 'Solar Kit',
+        packageUnit: p.package_unit || 'SET',
+        sellingPrice: roundCurrency(Number(p.selling_price) || 0),
+        gstRate: Number(p.gst_rate ?? 18) || 0,
+        hsnCode: p.hsn_code || '',
+        computedCost,
+        isActive: p.is_active != null ? Boolean(p.is_active) : true,
+        items: components,
+        maxBuildableQty: roundQty4(maxBuildableQty),
+        createdBy: p.created_by || '',
+        updatedBy: p.updated_by || '',
+        createdAt: p.created_at,
+        updatedAt: p.updated_at || p.created_at
+      };
+    });
+    this.setFallbackItems('product_packages', mapped);
+    return mapped;
+  }
+
+  public async saveProductPackage(item: any, actor?: any): Promise<any> {
+    this.assertDbConnected();
+    const id = String(item?.id || '').trim() || `pkg-${Date.now()}`;
+    const name = String(item?.name || '').trim();
+    if (!name) {
+      const err: any = new Error('Package name is required.');
+      err.statusCode = 400;
+      throw err;
+    }
+    const rawItems = Array.isArray(item?.items) ? item.items : [];
+    if (rawItems.length === 0) {
+      const err: any = new Error('Product package must contain at least one component product.');
+      err.statusCode = 400;
+      throw err;
+    }
+
+    const conn = await this.pool!.getConnection();
+    try {
+      await conn.beginTransaction();
+      const existing = await this.getExistingRow('solar_product_packages', id);
+      const packageCode = String(item?.packageCode ?? item?.package_code ?? existing?.package_code ?? `PKG-${Date.now().toString().slice(-5)}`).trim();
+      const description = String(item?.description ?? existing?.description ?? '').trim();
+      const category = String(item?.category ?? existing?.category ?? 'Solar Kit').trim() || 'Solar Kit';
+      const packageUnit = String(item?.packageUnit ?? item?.package_unit ?? existing?.package_unit ?? 'SET').trim() || 'SET';
+      const sellingPrice = roundCurrency(Number(item?.sellingPrice ?? item?.selling_price ?? existing?.selling_price ?? 0) || 0);
+      const gstRate = Number(item?.gstRate ?? item?.gst_rate ?? existing?.gst_rate ?? 18);
+      if (!Number.isFinite(gstRate) || gstRate < 0 || gstRate > 100) {
+        const err: any = new Error('Package GST rate must be between 0 and 100.');
+        err.statusCode = 400;
+        throw err;
+      }
+      const hsnCode = String(item?.hsnCode ?? item?.hsn_code ?? existing?.hsn_code ?? '').trim();
+      const isActive = (item?.isActive !== undefined ? Boolean(item.isActive) : (existing?.is_active != null ? Boolean(existing.is_active) : true)) ? 1 : 0;
+      const actorName = String(actor?.name || actor?.email || 'Admin');
+      const createdBy = existing?.created_by || actorName;
+
+      const resolvedItems: any[] = [];
+      let computedCost = 0;
+
+      for (let idx = 0; idx < rawItems.length; idx++) {
+        const li = rawItems[idx];
+        const pid = String(li?.productId || '').trim();
+        const qty = roundQty4(Number(li?.quantity) || 0);
+        if (!pid) {
+          const err: any = new Error(`Component #${idx + 1}: product selection is required.`);
+          err.statusCode = 400;
+          throw err;
+        }
+        if (!Number.isFinite(qty) || qty <= 0) {
+          const err: any = new Error(`Component #${idx + 1}: quantity must be greater than 0.`);
+          err.statusCode = 400;
+          throw err;
+        }
+        const [pRows]: any = await conn.query('SELECT * FROM `solar_products` WHERE `id` = ? LIMIT 1', [pid]);
+        const prod = pRows?.[0];
+        if (!prod) {
+          const err: any = new Error(`Component #${idx + 1}: product (${pid}) not found in catalog.`);
+          err.statusCode = 400;
+          throw err;
+        }
+        const chosenUnit = String(li?.unit || prod.base_unit || prod.unit || 'NOS').trim() || 'NOS';
+        const conv = convertToBaseQuantityServer(qty, chosenUnit, prod);
+        if (!conv.isCompatible) {
+          const err: any = new Error(`Component "${prod.name}": unit "${chosenUnit}" is incompatible with base unit "${conv.baseUnit}".`);
+          err.statusCode = 400;
+          throw err;
+        }
+        const unitCost = roundCurrency((Number(prod.unit_price) || 0) * conv.conversionFactor);
+        const lineCost = roundCurrency(qty * unitCost);
+        computedCost = roundCurrency(computedCost + lineCost);
+        resolvedItems.push({
+          id: String(li?.id || '').trim() || `pkgi-${id}-${idx}-${Date.now().toString(36)}`,
+          productId: prod.id,
+          productName: prod.name,
+          sku: prod.sku || '',
+          quantity: qty,
+          unit: chosenUnit,
+          baseQuantity: conv.baseQty,
+          baseUnit: conv.baseUnit,
+          conversionFactor: conv.conversionFactor,
+          unitCost,
+          lineCost
+        });
+      }
+
+      const finalSellingPrice = sellingPrice > 0 ? sellingPrice : computedCost;
+
+      await conn.query(
+        `INSERT INTO \`solar_product_packages\` (
+          \`id\`, \`package_code\`, \`name\`, \`description\`, \`category\`, \`package_unit\`,
+          \`selling_price\`, \`gst_rate\`, \`hsn_code\`, \`computed_cost\`, \`is_active\`, \`created_by\`, \`updated_by\`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          \`package_code\` = VALUES(\`package_code\`),
+          \`name\` = VALUES(\`name\`),
+          \`description\` = VALUES(\`description\`),
+          \`category\` = VALUES(\`category\`),
+          \`package_unit\` = VALUES(\`package_unit\`),
+          \`selling_price\` = VALUES(\`selling_price\`),
+          \`gst_rate\` = VALUES(\`gst_rate\`),
+          \`hsn_code\` = VALUES(\`hsn_code\`),
+          \`computed_cost\` = VALUES(\`computed_cost\`),
+          \`is_active\` = VALUES(\`is_active\`),
+          \`updated_by\` = VALUES(\`updated_by\`)`,
+        [id, packageCode, name, description, category, packageUnit, finalSellingPrice, gstRate, hsnCode, computedCost, isActive, createdBy, actorName]
+      );
+
+      await conn.query('DELETE FROM `solar_product_package_items` WHERE `package_id` = ?', [id]);
+      for (let i = 0; i < resolvedItems.length; i++) {
+        const comp = resolvedItems[i];
+        await conn.query(
+          `INSERT INTO \`solar_product_package_items\` (
+            \`id\`, \`package_id\`, \`product_id\`, \`product_name\`, \`sku\`, \`line_order\`,
+            \`quantity\`, \`unit\`, \`base_quantity\`, \`base_unit\`, \`conversion_factor\`, \`unit_cost\`, \`line_cost\`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [
+            comp.id, id, comp.productId, comp.productName, comp.sku, i,
+            comp.quantity, comp.unit, comp.baseQuantity, comp.baseUnit, comp.conversionFactor, comp.unitCost, comp.lineCost
+          ]
+        );
+      }
+
+      await conn.commit();
+      conn.release();
+      const all = await this.getProductPackages();
+      return all.find(p => p.id === id) || { id, packageCode, name, description, category, packageUnit, sellingPrice: finalSellingPrice, gstRate, hsnCode, computedCost, isActive: Boolean(isActive), items: resolvedItems };
+    } catch (err) {
+      try { await conn.rollback(); } catch {}
+      conn.release();
+      throw err;
+    }
+  }
+
+  public async toggleProductPackageStatus(id: string, isActive: boolean, actor?: any): Promise<any> {
+    this.assertDbConnected();
+    const actorName = String(actor?.name || actor?.email || 'Admin');
+    await this.pool!.query(
+      'UPDATE `solar_product_packages` SET `is_active` = ?, `updated_by` = ? WHERE `id` = ?',
+      [isActive ? 1 : 0, actorName, id]
+    );
+    const all = await this.getProductPackages();
+    return all.find(p => p.id === id) || null;
+  }
+
+  public async deleteProductPackage(id: string): Promise<boolean> {
+    this.assertDbConnected();
+    await this.pool!.query('DELETE FROM `solar_product_package_items` WHERE `package_id` = ?', [id]);
+    await this.pool!.query('DELETE FROM `solar_product_packages` WHERE `id` = ?', [id]);
+    const items = this.getFallbackItems('product_packages').filter(p => p.id !== id);
+    this.setFallbackItems('product_packages', items);
+    return true;
+  }
+
+  private async reverseInvoiceStockTx(conn: mysql.PoolConnection, existingRow: any, invoiceId: string): Promise<void> {
+    if (!existingRow) return;
+    let prevDeductions: any[] = [];
+    try {
+      if (existingRow.stock_deductions_json) {
+        const parsed = JSON.parse(existingRow.stock_deductions_json);
+        if (Array.isArray(parsed)) prevDeductions = parsed;
+      }
+    } catch {}
+
+    if (prevDeductions.length > 0) {
+      const grouped = new Map<string, { qty: number; whId: string }>();
+      for (const d of prevDeductions) {
+        const pid = String(d?.productId || '').trim();
+        const qty = roundQty4(Number(d?.qty) || 0);
+        if (!pid || qty <= 0) continue;
+        const whId = String(d?.warehouseId || existingRow.warehouse_id || '').trim();
+        const prev = grouped.get(pid);
+        if (prev) {
+          prev.qty = roundQty4(prev.qty + qty);
+        } else {
+          grouped.set(pid, { qty, whId });
+        }
+      }
+
+      for (const pid of Array.from(grouped.keys()).sort()) {
+        const entry = grouped.get(pid)!;
+        const [pRows]: any = await conn.query('SELECT * FROM `solar_products` WHERE `id` = ? FOR UPDATE', [pid]);
+        const prod = pRows?.[0];
+        if (!prod) continue;
+        const nextStock = roundQty4(Math.max(0, Number(prod.current_stock || 0) + entry.qty));
+        let whStocks: Record<string, number> = {};
+        try {
+          if (prod.warehouse_stocks_json) whStocks = JSON.parse(prod.warehouse_stocks_json) || {};
+        } catch {}
+        const targetWh = entry.whId || String(prod.warehouse_id || '').trim();
+        if (targetWh) {
+          whStocks[targetWh] = roundQty4(Math.max(0, Number(whStocks[targetWh] ?? 0) + entry.qty));
+        }
+        await conn.query(
+          'UPDATE `solar_products` SET `current_stock` = ?, `warehouse_stocks_json` = ? WHERE `id` = ?',
+          [nextStock, JSON.stringify(whStocks), pid]
+        );
+      }
+    }
+    await conn.query('DELETE FROM `solar_stock_movements` WHERE `reference_id` = ?', [invoiceId]);
+  }
+
+  private areInvoiceStockLinesEqual(oldItemsRaw: any[], newItemsRaw: any[]): boolean {
+    const norm = (arr: any[]) => (Array.isArray(arr) ? arr : [])
+      .filter(li => String(li?.productId || li?.packageId || '').trim() !== '')
+      .map(li => ({
+        productId: String(li?.productId || '').trim(),
+        packageId: String(li?.packageId || '').trim(),
+        quantity: roundQty4(Number(li?.quantity) || 0),
+        unit: String(li?.unit || '').trim().toUpperCase()
+      }));
+    const a = norm(oldItemsRaw);
+    const b = norm(newItemsRaw);
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (a[i].productId !== b[i].productId || a[i].packageId !== b[i].packageId || a[i].quantity !== b[i].quantity || a[i].unit !== b[i].unit) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private async resolveAndApplyInvoiceStockTx(
+    conn: mysql.PoolConnection,
+    opts: {
+      invoiceId: string;
+      invoiceNumber: string;
+      warehouseId: string;
+      shouldDeduct: boolean;
+      items: any[];
+      existingRow: any;
+      actorName: string;
+    }
+  ): Promise<{ stockDeducted: boolean; stockDeductionsJson: string | null; enrichedItems: any[] }> {
+    const existingRow = opts.existingRow;
+    const hasTrackedDeductions = Boolean(existingRow?.stock_deductions_json && existingRow.stock_deductions_json !== '[]' && existingRow.stock_deductions_json !== 'null');
+    if (existingRow && Boolean(existingRow.stock_deducted) && !hasTrackedDeductions && opts.shouldDeduct) {
+      let oldItems: any[] = [];
+      try {
+        if (existingRow.items_json) oldItems = JSON.parse(existingRow.items_json) || [];
+      } catch {}
+      if (oldItems.length > 0 && this.areInvoiceStockLinesEqual(oldItems, opts.items)) {
+        return {
+          stockDeducted: true,
+          stockDeductionsJson: existingRow.stock_deductions_json || null,
+          enrichedItems: opts.items
+        };
+      }
+    }
+
+    if (existingRow) {
+      await this.reverseInvoiceStockTx(conn, existingRow, opts.invoiceId);
+    }
+
+    if (!opts.shouldDeduct) {
+      return {
+        stockDeducted: false,
+        stockDeductionsJson: JSON.stringify([]),
+        enrichedItems: opts.items
+      };
+    }
+
+    // Preload any packages referenced
+    const pkgIds = Array.from(new Set(
+      opts.items.map(li => String(li?.packageId || '').trim()).filter(Boolean)
+    ));
+    const pkgMap = new Map<string, any>();
+    const pkgItemsMap = new Map<string, any[]>();
+    if (pkgIds.length > 0) {
+      const ph = pkgIds.map(() => '?').join(',');
+      const [pRows]: any = await conn.query(`SELECT * FROM \`solar_product_packages\` WHERE \`id\` IN (${ph})`, pkgIds);
+      for (const p of pRows || []) pkgMap.set(String(p.id), p);
+      const [piRows]: any = await conn.query(
+        `SELECT * FROM \`solar_product_package_items\` WHERE \`package_id\` IN (${ph}) ORDER BY \`line_order\` ASC`,
+        pkgIds
+      );
+      for (const pi of piRows || []) {
+        const list = pkgItemsMap.get(String(pi.package_id)) || [];
+        list.push(pi);
+        pkgItemsMap.set(String(pi.package_id), list);
+      }
+    }
+
+    // Collect all productIds needed (direct + package components)
+    const prodIdSet = new Set<string>();
+    for (const li of opts.items) {
+      const pid = String(li?.productId || '').trim();
+      const pkgId = String(li?.packageId || '').trim();
+      if (pkgId) {
+        const comps = pkgItemsMap.get(pkgId) || (Array.isArray(li?.packageComponents) ? li.packageComponents : []);
+        for (const c of comps) {
+          const cid = String(c?.product_id || c?.productId || '').trim();
+          if (cid) prodIdSet.add(cid);
+        }
+      } else if (pid) {
+        prodIdSet.add(pid);
+      }
+    }
+
+    const lockedProducts = new Map<string, any>();
+    for (const pid of Array.from(prodIdSet).sort()) {
+      const [pRows]: any = await conn.query('SELECT * FROM `solar_products` WHERE `id` = ? FOR UPDATE', [pid]);
+      if (pRows?.[0]) lockedProducts.set(pid, pRows[0]);
+    }
+
+    const requiredByProduct = new Map<string, number>();
+    const movementPlans: any[] = [];
+    const enrichedItems: any[] = [];
+
+    for (const li of opts.items) {
+      const qty = roundQty4(Number(li?.quantity) || 0);
+      const pkgId = String(li?.packageId || '').trim();
+      const isPkg = Boolean(li?.isPackage || pkgId);
+
+      if (isPkg && pkgId) {
+        const pkgRow = pkgMap.get(pkgId);
+        const dbComps = pkgItemsMap.get(pkgId);
+        const fallbackComps = Array.isArray(li?.packageComponents) ? li.packageComponents : [];
+        const comps = (dbComps && dbComps.length > 0) ? dbComps : fallbackComps;
+        if (comps.length === 0) {
+          const err: any = new Error(`Product package (${pkgId}) has no component items.`);
+          err.statusCode = 400;
+          throw err;
+        }
+        const compSnapshots: any[] = [];
+        for (const comp of comps) {
+          const cid = String(comp?.product_id || comp?.productId || '').trim();
+          if (!cid) continue;
+          const prod = lockedProducts.get(cid);
+          if (!prod) {
+            const err: any = new Error(`Package component product (${cid}) not found in MySQL inventory.`);
+            err.statusCode = 400;
+            throw err;
+          }
+          const compUnit = String(comp?.unit || prod.base_unit || prod.unit || 'NOS').trim();
+          const compQty = roundQty4(Number(comp?.quantity) || 0);
+          const conv = convertToBaseQuantityServer(compQty, compUnit, prod);
+          if (!conv.isCompatible) {
+            const err: any = new Error(`Package component "${prod.name}": incompatible unit "${compUnit}".`);
+            err.statusCode = 400;
+            throw err;
+          }
+          const deductBaseQty = roundQty4(conv.baseQty * qty);
+          const enteredQty = roundQty4(compQty * qty);
+          requiredByProduct.set(cid, roundQty4((requiredByProduct.get(cid) || 0) + deductBaseQty));
+          movementPlans.push({
+            productId: cid,
+            qty: deductBaseQty,
+            enteredQty,
+            enteredUnit: compUnit,
+            baseUnit: conv.baseUnit,
+            conversionFactor: conv.conversionFactor,
+            packageId: pkgId,
+            packageName: pkgRow?.name || li?.description || 'Product Package'
+          });
+          compSnapshots.push({
+            productId: cid,
+            productName: prod.name,
+            sku: prod.sku || '',
+            quantity: compQty,
+            unit: compUnit,
+            baseQuantity: conv.baseQty,
+            baseUnit: conv.baseUnit,
+            conversionFactor: conv.conversionFactor
+          });
+        }
+        enrichedItems.push({
+          ...li,
+          packageId: pkgId,
+          isPackage: true,
+          baseQuantity: qty,
+          baseUnit: pkgRow?.package_unit || li?.unit || 'SET',
+          conversionFactor: 1,
+          packageComponents: compSnapshots
+        });
+      } else {
+        const pid = String(li?.productId || '').trim();
+        if (pid && qty > 0) {
+          const prod = lockedProducts.get(pid);
+          if (!prod) {
+            const err: any = new Error(`Referenced product (${pid}) was not found in MySQL product catalog.`);
+            err.statusCode = 400;
+            throw err;
+          }
+          if (prod.allow_fractional_sale === 0 && Math.abs(qty - Math.round(qty)) > 0.0001) {
+            const err: any = new Error(`Product "${prod.name}" does not allow fractional quantities.`);
+            err.statusCode = 400;
+            throw err;
+          }
+          const chosenUnit = String(li?.unit || prod.base_unit || prod.unit || 'NOS').trim() || 'NOS';
+          const conv = convertToBaseQuantityServer(qty, chosenUnit, prod);
+          if (!conv.isCompatible) {
+            const err: any = new Error(`Unit "${chosenUnit}" is not compatible with "${prod.name}" base unit "${conv.baseUnit}".`);
+            err.statusCode = 400;
+            throw err;
+          }
+          requiredByProduct.set(pid, roundQty4((requiredByProduct.get(pid) || 0) + conv.baseQty));
+          movementPlans.push({
+            productId: pid,
+            qty: conv.baseQty,
+            enteredQty: qty,
+            enteredUnit: chosenUnit,
+            baseUnit: conv.baseUnit,
+            conversionFactor: conv.conversionFactor,
+            packageId: '',
+            packageName: ''
+          });
+          enrichedItems.push({
+            ...li,
+            unit: chosenUnit,
+            baseQuantity: conv.baseQty,
+            baseUnit: conv.baseUnit,
+            conversionFactor: conv.conversionFactor
+          });
+        } else {
+          enrichedItems.push(li);
+        }
+      }
+    }
+
+    // Check stock availability across all locked products BEFORE deducting
+    for (const [pid, totalReq] of requiredByProduct.entries()) {
+      const prod = lockedProducts.get(pid);
+      if (!prod) continue;
+      const available = roundQty4(Number(prod.current_stock || 0));
+      if (totalReq > available + 0.0001) {
+        const bUnit = prod.base_unit || prod.unit || 'Units';
+        const err: any = new Error(
+          `Insufficient stock for "${prod.name}": available ${available} ${bUnit}, required ${totalReq} ${bUnit}.`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+    }
+
+    // Resolve warehouse name if warehouseId provided
+    let resolvedWhName = '';
+    if (opts.warehouseId) {
+      const [whRows]: any = await conn.query('SELECT `name` FROM `solar_warehouses` WHERE `id` = ? LIMIT 1', [opts.warehouseId]);
+      resolvedWhName = whRows?.[0]?.name || '';
+    }
+
+    // Deduct stock per product and update running balance
+    const runningBalanceMap = new Map<string, number>();
+    const appliedDeductions: any[] = [];
+    for (const [pid, totalReq] of requiredByProduct.entries()) {
+      const prod = lockedProducts.get(pid)!;
+      const prevStock = roundQty4(Number(prod.current_stock || 0));
+      const nextStock = roundQty4(Math.max(0, prevStock - totalReq));
+      let whStocks: Record<string, number> = {};
+      try {
+        if (prod.warehouse_stocks_json) whStocks = JSON.parse(prod.warehouse_stocks_json) || {};
+      } catch {}
+      const targetWhId = String(opts.warehouseId || prod.warehouse_id || '').trim();
+      if (targetWhId) {
+        const prevWh = Number(whStocks[targetWhId] ?? 0);
+        whStocks[targetWhId] = roundQty4(Math.max(0, prevWh - totalReq));
+      }
+      await conn.query(
+        'UPDATE `solar_products` SET `current_stock` = ?, `warehouse_stocks_json` = ? WHERE `id` = ?',
+        [nextStock, JSON.stringify(whStocks), pid]
+      );
+      runningBalanceMap.set(pid, prevStock);
+      appliedDeductions.push({
+        productId: pid,
+        qty: totalReq,
+        warehouseId: targetWhId
+      });
+    }
+
+    // Insert stock movement rows
+    for (let i = 0; i < movementPlans.length; i++) {
+      const mv = movementPlans[i];
+      const prod = lockedProducts.get(mv.productId)!;
+      const prevBal = runningBalanceMap.get(mv.productId) ?? Number(prod.current_stock || 0);
+      const balAfter = roundQty4(Math.max(0, prevBal - mv.qty));
+      runningBalanceMap.set(mv.productId, balAfter);
+
+      const targetWhId = String(opts.warehouseId || prod.warehouse_id || '').trim();
+      const targetWhName = resolvedWhName || String(prod.warehouse_name || '').trim();
+      const smId = `sm-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
+      const mType = mv.packageId ? 'PACKAGE_SALE' : 'INVOICE_SALE';
+      const noteText = mv.packageId
+        ? `Package "${mv.packageName}" sold via Invoice ${opts.invoiceNumber}`
+        : `Sold via Invoice ${opts.invoiceNumber}`;
+      await conn.query(
+        `INSERT INTO \`solar_stock_movements\` (
+          \`id\`, \`product_id\`, \`product_name\`, \`sku\`, \`movement_type\`,
+          \`quantity\`, \`unit\`, \`entered_quantity\`, \`entered_unit\`, \`conversion_factor\`,
+          \`package_id\`, \`package_name\`,
+          \`balance_after\`, \`reference_number\`, \`reference_id\`,
+          \`warehouse_id\`, \`warehouse_name\`, \`target_warehouse_id\`, \`target_warehouse_name\`,
+          \`notes\`, \`timestamp\`, \`performed_by\`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, NOW(), ?)`,
+        [
+          smId, prod.id, prod.name, prod.sku || '', mType,
+          -mv.qty, mv.baseUnit, mv.enteredQty, mv.enteredUnit, mv.conversionFactor,
+          mv.packageId, mv.packageName,
+          balAfter, opts.invoiceNumber, opts.invoiceId,
+          targetWhId, targetWhName,
+          noteText, opts.actorName
+        ]
+      );
+    }
+
+    return {
+      stockDeducted: appliedDeductions.length > 0,
+      stockDeductionsJson: JSON.stringify(appliedDeductions),
+      enrichedItems
+    };
+  }
+
+  // ==========================================================
   // CRUD: SALES INVOICES
   // ==========================================================
   public async getSalesInvoices(): Promise<any[]> {
@@ -6872,7 +7600,6 @@ class MySqlDatabaseManager {
     const ewayBillDetailsJson = ewayObj ? JSON.stringify(ewayObj) : null;
     const warehouseId = item.warehouseId ?? item.warehouse_id ?? existing?.warehouse_id ?? '';
     const deductStock = (item.deductStock !== undefined ? item.deductStock : (existing?.deduct_stock !== undefined ? Boolean(existing.deduct_stock) : true)) ? 1 : 0;
-    const stockDeducted = (item.stockDeducted !== undefined ? item.stockDeducted : Boolean(existing?.stock_deducted)) ? 1 : 0;
     const hasExplicitTaxSplit =
       item.cgstAmount !== undefined ||
       item.cgst_amount !== undefined ||
@@ -6901,53 +7628,87 @@ class MySqlDatabaseManager {
     const einvoiceAckDate = item.einvoiceAckDate ?? item.einvoice_ack_date ?? existing?.einvoice_ack_date ?? '';
     const einvoiceStatus = item.einvoiceStatus ?? item.einvoice_status ?? existing?.einvoice_status ?? 'NOT_GENERATED';
     const notes = item.notes ?? existing?.notes ?? '';
+    const actorName = String(actor?.name || actor?.email || 'Accounts Officer');
+    const shouldDeductNow = deductStock === 1 && baseStatus !== 'DRAFT' && baseStatus !== 'CANCELLED';
 
-    const sql = `
-      INSERT INTO \`solar_sales_invoices\` (
-        \`id\`, \`invoice_number\`, \`invoice_type\`, \`project_id\`, \`project_title\`, \`bom_id\`,
-        \`customer_id\`, \`customer_name\`, \`customer_gst\`, \`customer_address\`,
-        \`customer_state\`, \`customer_electricity_consumer_no\`, \`customer_sanctioned_load_kw\`, \`supply_type\`,
-        \`invoice_date\`, \`due_date\`, \`payment_terms\`, \`items_json\`, \`subtotal\`, \`gst_percent\`, \`gst_amount\`, \`installation_charge\`,
-        \`cgst_amount\`, \`sgst_amount\`, \`igst_amount\`,
-        \`einvoice_irn\`, \`einvoice_ack_no\`, \`einvoice_ack_date\`, \`einvoice_status\`,
-        \`total_amount\`, \`payment_status\`, \`paid_amount\`, \`returned_amount\`, \`refunded_amount\`, \`balance_amount\`, \`bank_account_id\`,
-        \`eway_bill_number\`, \`eway_bill_details_json\`, \`warehouse_id\`, \`deduct_stock\`, \`stock_deducted\`, \`notes\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON DUPLICATE KEY UPDATE
-        \`invoice_type\` = VALUES(\`invoice_type\`), \`project_id\` = VALUES(\`project_id\`),
-        \`project_title\` = VALUES(\`project_title\`), \`bom_id\` = VALUES(\`bom_id\`),
-        \`customer_id\` = VALUES(\`customer_id\`),
-        \`customer_name\` = VALUES(\`customer_name\`), \`customer_gst\` = VALUES(\`customer_gst\`),
-        \`customer_address\` = VALUES(\`customer_address\`), \`customer_state\` = VALUES(\`customer_state\`),
-        \`customer_electricity_consumer_no\` = VALUES(\`customer_electricity_consumer_no\`),
-        \`customer_sanctioned_load_kw\` = VALUES(\`customer_sanctioned_load_kw\`),
-        \`supply_type\` = VALUES(\`supply_type\`), \`invoice_date\` = VALUES(\`invoice_date\`),
-        \`due_date\` = VALUES(\`due_date\`), \`payment_terms\` = VALUES(\`payment_terms\`),
-        \`items_json\` = VALUES(\`items_json\`), \`subtotal\` = VALUES(\`subtotal\`),
-        \`gst_percent\` = VALUES(\`gst_percent\`),
-        \`gst_amount\` = VALUES(\`gst_amount\`), \`installation_charge\` = VALUES(\`installation_charge\`),
-        \`cgst_amount\` = VALUES(\`cgst_amount\`),
-        \`sgst_amount\` = VALUES(\`sgst_amount\`), \`igst_amount\` = VALUES(\`igst_amount\`),
-        \`einvoice_irn\` = VALUES(\`einvoice_irn\`), \`einvoice_ack_no\` = VALUES(\`einvoice_ack_no\`),
-        \`einvoice_ack_date\` = VALUES(\`einvoice_ack_date\`), \`einvoice_status\` = VALUES(\`einvoice_status\`),
-        \`total_amount\` = VALUES(\`total_amount\`), \`payment_status\` = VALUES(\`payment_status\`),
-        \`paid_amount\` = VALUES(\`paid_amount\`), \`returned_amount\` = VALUES(\`returned_amount\`),
-        \`refunded_amount\` = VALUES(\`refunded_amount\`), \`balance_amount\` = VALUES(\`balance_amount\`),
-        \`bank_account_id\` = VALUES(\`bank_account_id\`),
-        \`eway_bill_number\` = VALUES(\`eway_bill_number\`), \`eway_bill_details_json\` = VALUES(\`eway_bill_details_json\`),
-        \`warehouse_id\` = VALUES(\`warehouse_id\`), \`deduct_stock\` = VALUES(\`deduct_stock\`),
-        \`stock_deducted\` = VALUES(\`stock_deducted\`), \`notes\` = VALUES(\`notes\`)
-    `;
-    await this.pool!.query(sql, [
-      id, invoiceNumber, invoiceType, projectId, projectTitle, bomId,
-      customerId, customerName, customerGst, customerAddress,
-      customerState, customerElectricityConsumerNo, customerSanctionedLoadKw, supplyType,
-      invoiceDate, dueDate, paymentTerms, itemsJson, subtotal, gstPercent, gstAmount, installationCharge,
-      cgstAmount, sgstAmount, igstAmount,
-      einvoiceIrn, einvoiceAckNo, einvoiceAckDate, einvoiceStatus,
-      totalAmount, baseStatus, storedPaid, returnedAmount, refundedAmount, storedBalance, bankAccountId,
-      ewayBillNumber, ewayBillDetailsJson, warehouseId, deductStock, stockDeducted, notes
-    ]);
+    let finalItemsArr = itemsArr;
+    let stockDeducted = 0;
+    let stockDeductionsJson: string | null = existing?.stock_deductions_json ?? null;
+
+    const conn = await this.pool!.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [lockedExistingRows]: any = await conn.query('SELECT * FROM `solar_sales_invoices` WHERE `id` = ? FOR UPDATE', [id]);
+      const lockedExisting = lockedExistingRows?.[0] || existing || null;
+
+      const stockRes = await this.resolveAndApplyInvoiceStockTx(conn, {
+        invoiceId: id,
+        invoiceNumber,
+        warehouseId,
+        shouldDeduct: shouldDeductNow,
+        items: itemsArr,
+        existingRow: lockedExisting,
+        actorName
+      });
+      finalItemsArr = stockRes.enrichedItems;
+      stockDeducted = stockRes.stockDeducted ? 1 : 0;
+      stockDeductionsJson = stockRes.stockDeductionsJson;
+      const finalItemsJson = JSON.stringify(finalItemsArr);
+
+      const sql = `
+        INSERT INTO \`solar_sales_invoices\` (
+          \`id\`, \`invoice_number\`, \`invoice_type\`, \`project_id\`, \`project_title\`, \`bom_id\`,
+          \`customer_id\`, \`customer_name\`, \`customer_gst\`, \`customer_address\`,
+          \`customer_state\`, \`customer_electricity_consumer_no\`, \`customer_sanctioned_load_kw\`, \`supply_type\`,
+          \`invoice_date\`, \`due_date\`, \`payment_terms\`, \`items_json\`, \`subtotal\`, \`gst_percent\`, \`gst_amount\`, \`installation_charge\`,
+          \`cgst_amount\`, \`sgst_amount\`, \`igst_amount\`,
+          \`einvoice_irn\`, \`einvoice_ack_no\`, \`einvoice_ack_date\`, \`einvoice_status\`,
+          \`total_amount\`, \`payment_status\`, \`paid_amount\`, \`returned_amount\`, \`refunded_amount\`, \`balance_amount\`, \`bank_account_id\`,
+          \`eway_bill_number\`, \`eway_bill_details_json\`, \`warehouse_id\`, \`deduct_stock\`, \`stock_deducted\`, \`stock_deductions_json\`, \`notes\`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          \`invoice_type\` = VALUES(\`invoice_type\`), \`project_id\` = VALUES(\`project_id\`),
+          \`project_title\` = VALUES(\`project_title\`), \`bom_id\` = VALUES(\`bom_id\`),
+          \`customer_id\` = VALUES(\`customer_id\`),
+          \`customer_name\` = VALUES(\`customer_name\`), \`customer_gst\` = VALUES(\`customer_gst\`),
+          \`customer_address\` = VALUES(\`customer_address\`), \`customer_state\` = VALUES(\`customer_state\`),
+          \`customer_electricity_consumer_no\` = VALUES(\`customer_electricity_consumer_no\`),
+          \`customer_sanctioned_load_kw\` = VALUES(\`customer_sanctioned_load_kw\`),
+          \`supply_type\` = VALUES(\`supply_type\`), \`invoice_date\` = VALUES(\`invoice_date\`),
+          \`due_date\` = VALUES(\`due_date\`), \`payment_terms\` = VALUES(\`payment_terms\`),
+          \`items_json\` = VALUES(\`items_json\`), \`subtotal\` = VALUES(\`subtotal\`),
+          \`gst_percent\` = VALUES(\`gst_percent\`),
+          \`gst_amount\` = VALUES(\`gst_amount\`), \`installation_charge\` = VALUES(\`installation_charge\`),
+          \`cgst_amount\` = VALUES(\`cgst_amount\`),
+          \`sgst_amount\` = VALUES(\`sgst_amount\`), \`igst_amount\` = VALUES(\`igst_amount\`),
+          \`einvoice_irn\` = VALUES(\`einvoice_irn\`), \`einvoice_ack_no\` = VALUES(\`einvoice_ack_no\`),
+          \`einvoice_ack_date\` = VALUES(\`einvoice_ack_date\`), \`einvoice_status\` = VALUES(\`einvoice_status\`),
+          \`total_amount\` = VALUES(\`total_amount\`), \`payment_status\` = VALUES(\`payment_status\`),
+          \`paid_amount\` = VALUES(\`paid_amount\`), \`returned_amount\` = VALUES(\`returned_amount\`),
+          \`refunded_amount\` = VALUES(\`refunded_amount\`), \`balance_amount\` = VALUES(\`balance_amount\`),
+          \`bank_account_id\` = VALUES(\`bank_account_id\`),
+          \`eway_bill_number\` = VALUES(\`eway_bill_number\`), \`eway_bill_details_json\` = VALUES(\`eway_bill_details_json\`),
+          \`warehouse_id\` = VALUES(\`warehouse_id\`), \`deduct_stock\` = VALUES(\`deduct_stock\`),
+          \`stock_deducted\` = VALUES(\`stock_deducted\`), \`stock_deductions_json\` = VALUES(\`stock_deductions_json\`), \`notes\` = VALUES(\`notes\`)
+      `;
+      await conn.query(sql, [
+        id, invoiceNumber, invoiceType, projectId, projectTitle, bomId,
+        customerId, customerName, customerGst, customerAddress,
+        customerState, customerElectricityConsumerNo, customerSanctionedLoadKw, supplyType,
+        invoiceDate, dueDate, paymentTerms, finalItemsJson, subtotal, gstPercent, gstAmount, installationCharge,
+        cgstAmount, sgstAmount, igstAmount,
+        einvoiceIrn, einvoiceAckNo, einvoiceAckDate, einvoiceStatus,
+        totalAmount, baseStatus, storedPaid, returnedAmount, refundedAmount, storedBalance, bankAccountId,
+        ewayBillNumber, ewayBillDetailsJson, warehouseId, deductStock, stockDeducted, stockDeductionsJson, notes
+      ]);
+
+      await conn.commit();
+      conn.release();
+    } catch (txErr) {
+      try { await conn.rollback(); } catch {}
+      conn.release();
+      throw txErr;
+    }
 
     // Auto-ensure linked BOM has non-duplicate Installation Charge item
     let linkedBom: any = null;
@@ -6961,10 +7722,10 @@ class MySqlDatabaseManager {
         customerId,
         customerName,
         warehouseId,
-        itemsArr,
+        itemsArr: finalItemsArr,
         installationCharge,
         hasExplicitInstallCharge,
-        actorName: actor?.name || actor?.email || 'Accounts Officer'
+        actorName
       });
       if (linkedBom?.id && linkedBom.id !== bomId) {
         bomId = linkedBom.id;
@@ -7032,7 +7793,7 @@ class MySqlDatabaseManager {
       invoiceDate,
       dueDate: dueDate || '',
       paymentTerms,
-      items: itemsArr,
+      items: finalItemsArr,
       subtotal,
       gstPercent,
       taxAmount: gstAmount,
@@ -7091,12 +7852,27 @@ class MySqlDatabaseManager {
       err.statusCode = 400;
       throw err;
     }
-    await this.pool!.query(
-      "DELETE FROM `solar_acc_journal_entries` WHERE `reference_type` = 'SALES_INVOICE' AND `reference_id` = ?",
-      [id]
-    ).catch(() => {});
-    await accountingService.recalculateAccountBalances(this.pool!).catch(() => {});
-    await this.pool!.query('DELETE FROM `solar_sales_invoices` WHERE `id` = ?', [id]);
+    const conn = await this.pool!.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [invRows]: any = await conn.query('SELECT * FROM `solar_sales_invoices` WHERE `id` = ? FOR UPDATE', [id]);
+      const inv = invRows?.[0];
+      if (inv) {
+        await this.reverseInvoiceStockTx(conn, inv, id);
+      }
+      await conn.query(
+        "DELETE FROM `solar_acc_journal_entries` WHERE `reference_type` = 'SALES_INVOICE' AND `reference_id` = ?",
+        [id]
+      );
+      await accountingService.recalculateAccountBalances(conn);
+      await conn.query('DELETE FROM `solar_sales_invoices` WHERE `id` = ?', [id]);
+      await conn.commit();
+      conn.release();
+    } catch (err) {
+      try { await conn.rollback(); } catch {}
+      conn.release();
+      throw err;
+    }
     const items = this.getFallbackItems('sales_invoices').filter(i => i.id !== id);
     this.setFallbackItems('sales_invoices', items);
     return true;
@@ -7187,6 +7963,8 @@ class MySqlDatabaseManager {
       balanceAmount,
       bankAccountId,
       bankAccountName: bankAccountId ? (bankMap?.get(bankAccountId) || '') : '',
+      warehouseId: row.warehouse_id || '',
+      stockDeducted: Boolean(row.stock_deducted),
       status,
       payments,
       createdBy: row.created_by || '',
@@ -7197,13 +7975,26 @@ class MySqlDatabaseManager {
   }
 
   private mapVendorSalesItemRow(r: any): any {
+    let packageComponents: any[] | undefined = undefined;
+    try {
+      if (r.package_components_json) {
+        const parsed = JSON.parse(r.package_components_json);
+        if (Array.isArray(parsed)) packageComponents = parsed;
+      }
+    } catch {}
     return {
       id: r.id,
       productId: r.product_id || undefined,
+      packageId: r.package_id || undefined,
+      isPackage: Boolean(r.is_package),
       description: r.description,
       hsnCode: r.hsn_code || '',
-      quantity: Number(r.quantity) || 0,
+      quantity: roundQty4(Number(r.quantity) || 0),
       unit: r.unit || 'NOS',
+      baseQuantity: r.base_quantity != null ? roundQty4(Number(r.base_quantity) || 0) : roundQty4(Number(r.quantity) || 0),
+      baseUnit: r.base_unit || r.unit || 'NOS',
+      conversionFactor: r.conversion_factor != null ? Number(r.conversion_factor) || 1 : 1,
+      packageComponents,
       rate: roundCurrency(Number(r.rate) || 0),
       discountType: r.discount_type === 'FLAT' ? 'FLAT' : 'PERCENT',
       discountValue: roundCurrency(Number(r.discount_value) || 0),
@@ -7508,8 +8299,31 @@ class MySqlDatabaseManager {
         refundedAmount
       );
 
+      const warehouseId = String(item.warehouseId ?? item.warehouse_id ?? existing?.warehouse_id ?? '').trim();
       const actorName = String(actor?.name || actor?.email || item.updatedBy || item.createdBy || 'Admin');
       const createdBy = existing?.created_by || String(item.createdBy || actorName);
+
+      // Prepare line items with package metadata preserved before stock resolution
+      const enrichedComputedItems = computed.items.map((cli: any, idx: number) => {
+        const src = rawItems[idx] || {};
+        return {
+          ...cli,
+          packageId: src.packageId || undefined,
+          isPackage: Boolean(src.isPackage || src.packageId),
+          packageComponents: Array.isArray(src.packageComponents) ? src.packageComponents : undefined
+        };
+      });
+
+      const shouldDeductNow = status !== 'DRAFT' && status !== 'CANCELLED';
+      const stockRes = await this.resolveAndApplyInvoiceStockTx(conn, {
+        invoiceId: id,
+        invoiceNumber,
+        warehouseId,
+        shouldDeduct: shouldDeductNow,
+        items: enrichedComputedItems,
+        existingRow: existing,
+        actorName
+      });
 
       await conn.query(
         `INSERT INTO \`solar_vendor_sales_invoices\` (
@@ -7517,8 +8331,9 @@ class MySqlDatabaseManager {
           \`vendor_address\`, \`vendor_city\`, \`vendor_state\`, \`vendor_contact_person\`, \`vendor_phone\`, \`vendor_email\`,
           \`company_state\`, \`supply_type\`, \`invoice_date\`, \`due_date\`, \`payment_terms\`, \`notes\`,
           \`gross_amount\`, \`discount_amount\`, \`subtotal\`, \`cgst_amount\`, \`sgst_amount\`, \`igst_amount\`, \`tax_amount\`,
-          \`total_amount\`, \`paid_amount\`, \`returned_amount\`, \`refunded_amount\`, \`balance_amount\`, \`bank_account_id\`, \`status\`, \`created_by\`, \`updated_by\`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          \`total_amount\`, \`paid_amount\`, \`returned_amount\`, \`refunded_amount\`, \`balance_amount\`, \`bank_account_id\`,
+          \`warehouse_id\`, \`stock_deducted\`, \`stock_deductions_json\`, \`status\`, \`created_by\`, \`updated_by\`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
           \`invoice_number\` = VALUES(\`invoice_number\`),
           \`vendor_id\` = VALUES(\`vendor_id\`),
@@ -7550,6 +8365,9 @@ class MySqlDatabaseManager {
           \`refunded_amount\` = VALUES(\`refunded_amount\`),
           \`balance_amount\` = VALUES(\`balance_amount\`),
           \`bank_account_id\` = VALUES(\`bank_account_id\`),
+          \`warehouse_id\` = VALUES(\`warehouse_id\`),
+          \`stock_deducted\` = VALUES(\`stock_deducted\`),
+          \`stock_deductions_json\` = VALUES(\`stock_deductions_json\`),
           \`status\` = VALUES(\`status\`),
           \`updated_by\` = VALUES(\`updated_by\`)`,
         [
@@ -7584,6 +8402,9 @@ class MySqlDatabaseManager {
           refundedAmount,
           balanceAmount,
           bankAccountId,
+          warehouseId,
+          stockRes.stockDeducted ? 1 : 0,
+          stockRes.stockDeductionsJson,
           status,
           createdBy,
           actorName
@@ -7591,25 +8412,35 @@ class MySqlDatabaseManager {
       );
 
       await conn.query('DELETE FROM `solar_vendor_sales_invoice_items` WHERE `invoice_id` = ?', [id]);
-      for (let idx = 0; idx < computed.items.length; idx++) {
-        const li = computed.items[idx];
+      for (let idx = 0; idx < stockRes.enrichedItems.length; idx++) {
+        const li = stockRes.enrichedItems[idx];
         const lineId = `vsii-${id}-${idx}-${Date.now().toString(36)}`;
+        const pkgCompsJson = Array.isArray(li.packageComponents) && li.packageComponents.length > 0
+          ? JSON.stringify(li.packageComponents)
+          : null;
         await conn.query(
           `INSERT INTO \`solar_vendor_sales_invoice_items\` (
-            \`id\`, \`invoice_id\`, \`product_id\`, \`line_order\`, \`description\`, \`hsn_code\`,
-            \`quantity\`, \`unit\`, \`rate\`, \`discount_type\`, \`discount_value\`, \`discount_amount\`,
+            \`id\`, \`invoice_id\`, \`product_id\`, \`package_id\`, \`is_package\`, \`line_order\`, \`description\`, \`hsn_code\`,
+            \`quantity\`, \`unit\`, \`base_quantity\`, \`base_unit\`, \`conversion_factor\`, \`package_components_json\`,
+            \`rate\`, \`discount_type\`, \`discount_value\`, \`discount_amount\`,
             \`taxable_amount\`, \`gst_rate\`, \`cgst_rate\`, \`cgst_amount\`, \`sgst_rate\`, \`sgst_amount\`,
             \`igst_rate\`, \`igst_amount\`, \`tax_amount\`, \`total_amount\`
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
             lineId,
             id,
             li.productId || null,
+            li.packageId || null,
+            li.isPackage ? 1 : 0,
             idx,
             li.description,
             li.hsnCode || '',
             li.quantity,
             li.unit,
+            li.baseQuantity ?? li.quantity,
+            li.baseUnit ?? li.unit,
+            li.conversionFactor ?? 1,
+            pkgCompsJson,
             li.rate,
             li.discountType,
             li.discountValue,
@@ -7689,6 +8520,12 @@ class MySqlDatabaseManager {
         const err: any = new Error('Cannot delete vendor sales invoice with Sales Returns recorded. Delete the Sales Returns first.');
         err.statusCode = 400;
         throw err;
+      }
+
+      const [invRows]: any = await conn.query('SELECT * FROM `solar_vendor_sales_invoices` WHERE `id` = ? FOR UPDATE', [id]);
+      const inv = invRows?.[0];
+      if (inv) {
+        await this.reverseInvoiceStockTx(conn, inv, id);
       }
 
       const [payRows]: any = await conn.query('SELECT * FROM `solar_vendor_sales_payments` WHERE `invoice_id` = ?', [id]);
@@ -7858,8 +8695,14 @@ class MySqlDatabaseManager {
       sku: r.sku || '',
       type: r.movement_type,
       movementType: r.movement_type,
-      quantity: Number(r.quantity) || 0,
-      balanceAfter: Number(r.balance_after) || 0,
+      quantity: roundQty4(Number(r.quantity) || 0),
+      unit: r.unit || '',
+      enteredQuantity: r.entered_quantity != null ? roundQty4(Number(r.entered_quantity) || 0) : undefined,
+      enteredUnit: r.entered_unit || undefined,
+      conversionFactor: r.conversion_factor != null ? Number(r.conversion_factor) : undefined,
+      packageId: r.package_id || undefined,
+      packageName: r.package_name || undefined,
+      balanceAfter: roundQty4(Number(r.balance_after) || 0),
       referenceNumber: r.reference_number || '',
       referenceId: r.reference_id || '',
       movementNumber: r.reference_number || r.id,
@@ -7884,8 +8727,16 @@ class MySqlDatabaseManager {
     const productName = item.productName ?? item.product_name ?? existing?.product_name ?? 'Solar Product';
     const sku = item.sku ?? existing?.sku ?? '';
     const movementType = item.type ?? item.movementType ?? item.movement_type ?? existing?.movement_type ?? 'IN';
-    const quantity = Number(item.quantity ?? existing?.quantity) || 0;
-    const balanceAfter = Number(item.balanceAfter ?? item.balance_after ?? existing?.balance_after) || 0;
+    const quantity = roundQty4(Number(item.quantity ?? existing?.quantity) || 0);
+    const unit = String(item.unit ?? existing?.unit ?? '').trim();
+    const rawEnteredQty = item.enteredQuantity ?? item.entered_quantity ?? existing?.entered_quantity;
+    const enteredQuantity = rawEnteredQty != null ? roundQty4(Number(rawEnteredQty) || 0) : null;
+    const enteredUnit = item.enteredUnit ?? item.entered_unit ?? existing?.entered_unit ?? '';
+    const rawFactor = item.conversionFactor ?? item.conversion_factor ?? existing?.conversion_factor;
+    const conversionFactor = rawFactor != null ? (Number(rawFactor) || 1) : 1;
+    const packageId = item.packageId ?? item.package_id ?? existing?.package_id ?? '';
+    const packageName = item.packageName ?? item.package_name ?? existing?.package_name ?? '';
+    const balanceAfter = roundQty4(Number(item.balanceAfter ?? item.balance_after ?? existing?.balance_after) || 0);
     const referenceNumber = item.referenceNumber ?? item.reference_number ?? item.movementNumber ?? existing?.reference_number ?? '';
     const referenceId = item.referenceId ?? item.reference_id ?? existing?.reference_id ?? '';
     const warehouseId = item.warehouseId ?? item.warehouse_id ?? existing?.warehouse_id ?? '';
@@ -7900,14 +8751,21 @@ class MySqlDatabaseManager {
     const sql = `
       INSERT INTO \`solar_stock_movements\` (
         \`id\`, \`product_id\`, \`product_name\`, \`sku\`, \`movement_type\`,
-        \`quantity\`, \`balance_after\`, \`reference_number\`, \`reference_id\`,
+        \`quantity\`, \`unit\`, \`entered_quantity\`, \`entered_unit\`, \`conversion_factor\`,
+        \`package_id\`, \`package_name\`, \`balance_after\`, \`reference_number\`, \`reference_id\`,
         \`warehouse_id\`, \`warehouse_name\`, \`target_warehouse_id\`, \`target_warehouse_name\`,
         \`notes\`, \`timestamp\`, \`performed_by\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         \`product_name\` = VALUES(\`product_name\`),
         \`movement_type\` = VALUES(\`movement_type\`),
         \`quantity\` = VALUES(\`quantity\`),
+        \`unit\` = VALUES(\`unit\`),
+        \`entered_quantity\` = VALUES(\`entered_quantity\`),
+        \`entered_unit\` = VALUES(\`entered_unit\`),
+        \`conversion_factor\` = VALUES(\`conversion_factor\`),
+        \`package_id\` = VALUES(\`package_id\`),
+        \`package_name\` = VALUES(\`package_name\`),
         \`balance_after\` = VALUES(\`balance_after\`),
         \`warehouse_id\` = VALUES(\`warehouse_id\`),
         \`warehouse_name\` = VALUES(\`warehouse_name\`),
@@ -7918,7 +8776,8 @@ class MySqlDatabaseManager {
     `;
     await this.pool!.query(sql, [
       id, productId, productName, sku, movementType,
-      quantity, balanceAfter, referenceNumber, referenceId,
+      quantity, unit, enteredQuantity, enteredUnit, conversionFactor,
+      packageId, packageName, balanceAfter, referenceNumber, referenceId,
       warehouseId, warehouseName, targetWarehouseId, targetWarehouseName,
       notes, ts, performedBy
     ]);
@@ -7932,6 +8791,12 @@ class MySqlDatabaseManager {
       type: movementType,
       movementType,
       quantity,
+      unit: unit || undefined,
+      enteredQuantity: enteredQuantity ?? undefined,
+      enteredUnit: enteredUnit || undefined,
+      conversionFactor,
+      packageId: packageId || undefined,
+      packageName: packageName || undefined,
       balanceAfter,
       referenceNumber,
       referenceId,
@@ -12259,6 +13124,7 @@ class MySqlDatabaseManager {
       payments,
       expenses,
       products,
+      product_packages,
       vendors,
       purchase_orders,
       sales_invoices,
@@ -12289,6 +13155,7 @@ class MySqlDatabaseManager {
       this.getPayments(),
       this.getExpenses(),
       this.getProducts(),
+      this.getProductPackages().catch(() => []),
       this.getVendors(),
       this.getPurchaseOrders(),
       this.getSalesInvoices(),
@@ -12321,6 +13188,7 @@ class MySqlDatabaseManager {
       payments,
       expenses,
       products,
+      product_packages,
       vendors,
       purchase_orders,
       sales_invoices,

@@ -2,6 +2,12 @@ import React, { useState, useMemo } from 'react';
 import { PurchaseOrder } from '../../../types/solar';
 import { storageService } from '../../../services/storage';
 import {
+  convertToBaseQuantity,
+  formatStockQty,
+  getProductBaseUnit,
+  roundStockInternal
+} from '../../../utils/units';
+import {
   Truck,
   X,
   CheckCircle2,
@@ -47,6 +53,8 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState('');
 
+  const catalogProducts = useMemo(() => storageService.getProducts(), []);
+
   // Initial receipt state per line item: default arrivingQuantity to remaining pending
   const [receiptItems, setReceiptItems] = useState<Record<string, ItemReceiptState>>(() => {
     const initial: Record<string, ItemReceiptState> = {};
@@ -64,7 +72,7 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
   });
 
   const handleArrivingQtyChange = (lineItemId: string, val: number) => {
-    const qty = Math.max(0, val);
+    const qty = Math.max(0, Number.isFinite(val) ? val : 0);
     setReceiptItems(prev => ({
       ...prev,
       [lineItemId]: {
@@ -75,7 +83,7 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
   };
 
   const handleRejectedQtyChange = (lineItemId: string, val: number) => {
-    const qty = Math.max(0, val);
+    const qty = Math.max(0, Number.isFinite(val) ? val : 0);
     setReceiptItems(prev => ({
       ...prev,
       [lineItemId]: {
@@ -157,10 +165,10 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
     order.items.forEach(it => {
       const state = receiptItems[it.id];
       if (!state) return;
-      totalArriving += state.arrivingQuantity;
-      totalRejected += state.rejectedQuantity;
+      totalArriving = roundStockInternal(totalArriving + state.arrivingQuantity);
+      totalRejected = roundStockInternal(totalRejected + state.rejectedQuantity);
 
-      const isExcess = state.arrivingQuantity > it.pendingQuantity;
+      const isExcess = state.arrivingQuantity > it.pendingQuantity + 1e-6;
       if (isExcess) {
         excessWarningCount++;
         if (!state.isExcessApproved || !state.excessApprovalReason.trim()) {
@@ -169,13 +177,15 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
       }
     });
 
-    const totalRemainingPendingAfter = order.items.reduce((sum, it) => {
-      const state = receiptItems[it.id];
-      const arriving = state ? state.arrivingQuantity : 0;
-      return sum + Math.max(0, it.pendingQuantity - arriving);
-    }, 0);
+    const totalRemainingPendingAfter = roundStockInternal(
+      order.items.reduce((sum, it) => {
+        const state = receiptItems[it.id];
+        const arriving = state ? state.arrivingQuantity : 0;
+        return sum + Math.max(0, it.pendingQuantity - arriving);
+      }, 0)
+    );
 
-    const willBeFullyReceived = totalRemainingPendingAfter === 0 && totalArriving > 0;
+    const willBeFullyReceived = totalRemainingPendingAfter <= 0.0001 && totalArriving > 0;
 
     return {
       totalArriving,
@@ -212,8 +222,8 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
         if (state.arrivingQuantity === 0 && state.rejectedQuantity === 0) return null;
         return {
           lineItemId: it.id,
-          receivedQuantity: state.arrivingQuantity,
-          rejectedQuantity: state.rejectedQuantity,
+          receivedQuantity: roundStockInternal(state.arrivingQuantity),
+          rejectedQuantity: roundStockInternal(state.rejectedQuantity),
           rejectionReason: state.rejectionReason.trim() || undefined,
           isExcessApproved: state.isExcessApproved,
           excessApprovalReason: state.excessApprovalReason.trim() || undefined
@@ -422,9 +432,21 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
                       excessApprovalReason: ''
                     };
 
-                    const isExcess = itemState.arrivingQuantity > it.pendingQuantity;
-                    const excessDiff = itemState.arrivingQuantity - it.pendingQuantity;
-                    const remainingAfterThis = Math.max(0, it.pendingQuantity - itemState.arrivingQuantity);
+                    const isExcess = itemState.arrivingQuantity > it.pendingQuantity + 1e-6;
+                    const excessDiff = roundStockInternal(itemState.arrivingQuantity - it.pendingQuantity);
+                    const remainingAfterThis = roundStockInternal(
+                      Math.max(0, it.pendingQuantity - itemState.arrivingQuantity)
+                    );
+                    const matchedProd = catalogProducts.find(p => p.id === it.productId);
+                    const baseU = matchedProd ? getProductBaseUnit(matchedProd) : (it.baseUnit || it.unit);
+                    const conv = matchedProd
+                      ? convertToBaseQuantity(itemState.arrivingQuantity, it.unit, matchedProd)
+                      : {
+                          baseQty: roundStockInternal(itemState.arrivingQuantity * (it.conversionFactor || 1)),
+                          conversionFactor: it.conversionFactor || 1,
+                          baseUnit: baseU,
+                          isCompatible: true
+                        };
 
                     return (
                       <React.Fragment key={it.id}>
@@ -436,11 +458,16 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
                                 {it.sku}
                               </span>
                               <span className="text-[10px] text-slate-400">Unit: {it.unit}</span>
+                              {itemState.arrivingQuantity > 0 && baseU.toUpperCase() !== String(it.unit || '').trim().toUpperCase() && (
+                                <span className="text-[10px] font-mono text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200">
+                                  +{formatStockQty(conv.baseQty, 4)} {baseU}
+                                </span>
+                              )}
                             </div>
                           </td>
 
                           <td className="p-3 text-center font-bold text-slate-800">
-                            {it.orderedQuantity} {it.unit}
+                            {formatStockQty(it.orderedQuantity, 4)} {it.unit}
                           </td>
 
                           <td className="p-3 text-center">
@@ -451,7 +478,7 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
                                   : 'text-slate-400'
                               }`}
                             >
-                              {it.receivedQuantity} {it.unit}
+                              {formatStockQty(it.receivedQuantity, 4)} {it.unit}
                             </span>
                           </td>
 
@@ -463,7 +490,7 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
                                   : 'bg-slate-100 text-slate-500'
                               }`}
                             >
-                              {it.pendingQuantity} {it.unit}
+                              {formatStockQty(it.pendingQuantity, 4)} {it.unit}
                             </span>
                           </td>
 
@@ -473,6 +500,7 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
                               <input
                                 type="number"
                                 min="0"
+                                step="any"
                                 value={itemState.arrivingQuantity}
                                 onChange={e => handleArrivingQtyChange(it.id, Number(e.target.value))}
                                 className={`w-24 px-2.5 py-1 text-center font-mono font-bold text-xs bg-white rounded-lg border focus:ring-2 ${
@@ -482,10 +510,10 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
                                 }`}
                               />
                               <span className="text-[10px] text-slate-500 mt-1">
-                                {remainingAfterThis === 0 && itemState.arrivingQuantity > 0 ? (
+                                {remainingAfterThis <= 0.0001 && itemState.arrivingQuantity > 0 ? (
                                   <span className="text-emerald-700 font-semibold">Fully cleared</span>
                                 ) : (
-                                  `${remainingAfterThis} ${it.unit} will remain pending`
+                                  `${formatStockQty(remainingAfterThis, 4)} ${it.unit} will remain pending`
                                 )}
                               </span>
                             </div>
@@ -496,6 +524,7 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
                             <input
                               type="number"
                               min="0"
+                              step="any"
                               value={itemState.rejectedQuantity}
                               onChange={e => handleRejectedQtyChange(it.id, Number(e.target.value))}
                               className="w-20 px-2 py-1 text-center font-mono text-xs bg-white border border-slate-300 rounded-lg text-rose-700 focus:ring-2 focus:ring-rose-500/20"
@@ -520,8 +549,8 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
                                 <div className="flex items-center gap-2 text-amber-900 font-bold text-xs">
                                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
                                   <span>
-                                    Excess Delivery Warning: Arriving quantity ({itemState.arrivingQuantity} {it.unit})
-                                    exceeds remaining pending order by +{excessDiff} {it.unit}.
+                                    Excess Delivery Warning: Arriving quantity ({formatStockQty(itemState.arrivingQuantity, 4)} {it.unit})
+                                    exceeds remaining pending order by +{formatStockQty(excessDiff, 4)} {it.unit}.
                                   </span>
                                 </div>
                                 <p className="text-[11px] text-amber-800">
@@ -535,7 +564,7 @@ export const GoodsReceiptModal: React.FC<GoodsReceiptModalProps> = ({
                                       onChange={e => handleExcessApprovalToggle(it.id, e.target.checked)}
                                       className="w-4 h-4 text-amber-600 rounded border-amber-400 focus:ring-amber-500"
                                     />
-                                    <span>Approve Excess Quantity Delivery (+{excessDiff} {it.unit})</span>
+                                    <span>Approve Excess Quantity Delivery (+{formatStockQty(excessDiff, 4)} {it.unit})</span>
                                   </label>
 
                                   <input

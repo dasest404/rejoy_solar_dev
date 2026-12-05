@@ -229,7 +229,7 @@ apiRouter.get('/db/status', (_req: Request, res: Response) => {
         'solar_project_stages', 'solar_site_surveys', 'solar_quotations',
         'solar_payments', 'solar_expenses', 'solar_employees', 'solar_attendance',
         'solar_payslips', 'solar_holidays', 'solar_leave_requests', 'solar_leave_balances', 'solar_service_tickets', 'solar_amc_contracts',
-        'solar_notifications', 'solar_products', 'solar_vendors', 'solar_purchase_orders',
+        'solar_notifications', 'solar_products', 'solar_product_packages', 'solar_product_package_items', 'solar_vendors', 'solar_purchase_orders',
         'solar_boms', 'solar_sales_invoices', 'solar_vendor_sales_invoices', 'solar_vendor_sales_invoice_items', 'solar_vendor_sales_payments',
         'solar_sales_returns', 'solar_sales_return_items', 'solar_purchase_returns', 'solar_purchase_return_items',
         'solar_warehouses', 'solar_stock_movements',
@@ -317,6 +317,7 @@ apiRouter.get('/bootstrap', async (req: Request, res: Response) => {
       data.sales_returns = [];
       data.purchase_returns = [];
       data.purchase_orders = [];
+      data.product_packages = [];
     }
     res.json({
       success: true,
@@ -2154,6 +2155,84 @@ apiRouter.delete('/products/:id', async (req: Request, res: Response) => {
     res.json({ success: true, message: 'Product deleted from MySQL.' });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to delete product');
+  }
+});
+
+// Product Packages / Bundles
+apiRouter.get(['/product-packages', '/product-packages/'], async (req: Request, res: Response) => {
+  try {
+    const actor = (req as any).user;
+    if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
+    if (isCustomerUser(actor)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot access internal product packages.' });
+    }
+    const items = await dbManager.getProductPackages();
+    res.json({ success: true, count: items.length, data: items });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to fetch product packages');
+  }
+});
+
+apiRouter.post(['/product-packages', '/product-packages/'], async (req: Request, res: Response) => {
+  try {
+    const actor = (req as any).user;
+    if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
+    if (isCustomerUser(actor)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot create product packages.' });
+    }
+    const pkg = { ...(req.body || {}), id: req.body?.id || `pkg-${Date.now()}` };
+    const saved = await dbManager.saveProductPackage(pkg, actor);
+    res.status(201).json({ success: true, data: saved });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to save product package');
+  }
+});
+
+apiRouter.put(['/product-packages/:id', '/product-packages/:id/'], async (req: Request, res: Response) => {
+  try {
+    const actor = (req as any).user;
+    if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
+    if (isCustomerUser(actor)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot update product packages.' });
+    }
+    const saved = await dbManager.saveProductPackage({ ...(req.body || {}), id: req.params.id }, actor);
+    res.json({ success: true, data: saved });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to update product package');
+  }
+});
+
+const handlePackageStatusToggle = async (req: Request, res: Response) => {
+  try {
+    const actor = (req as any).user;
+    if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
+    if (isCustomerUser(actor)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot modify product packages.' });
+    }
+    const isActive = req.body?.isActive !== undefined ? Boolean(req.body.isActive) : true;
+    const updated = await dbManager.toggleProductPackageStatus(req.params.id, isActive, actor);
+    if (!updated) {
+      return res.status(404).json({ success: false, error: 'Product package not found.' });
+    }
+    res.json({ success: true, data: updated });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to toggle product package status');
+  }
+};
+apiRouter.patch(['/product-packages/:id/status', '/product-packages/:id/status/'], handlePackageStatusToggle);
+apiRouter.post(['/product-packages/:id/status', '/product-packages/:id/status/'], handlePackageStatusToggle);
+
+apiRouter.delete(['/product-packages/:id', '/product-packages/:id/'], async (req: Request, res: Response) => {
+  try {
+    const actor = (req as any).user;
+    if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
+    if (isCustomerUser(actor)) {
+      return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot delete product packages.' });
+    }
+    await dbManager.deleteProductPackage(req.params.id);
+    res.json({ success: true, message: 'Product package deleted from MySQL.' });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to delete product package');
   }
 });
 

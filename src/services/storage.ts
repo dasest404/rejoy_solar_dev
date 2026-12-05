@@ -22,6 +22,7 @@ import {
   StageStatus,
   LeadStatus,
   ProductItem,
+  ProductPackage,
   Vendor,
   PurchaseOrder,
   PurchaseItem,
@@ -48,6 +49,7 @@ import { safeStorage, safeSessionStorage } from './safeStorage';
 import { apiClient } from './apiClient';
 import { buildStandardWorkflowStages, WorkflowProgressLevel } from './workflowStages';
 import { getCurrentSalaryMonth } from '../utils/payrollPeriods';
+import { convertToBaseQuantity, getProductBaseUnit, roundStockInternal } from '../utils/units';
 import {
   validateCustomer,
   validateProduct,
@@ -90,6 +92,7 @@ const STORAGE_KEYS = {
   SURVEYS: 'solar_erp_surveys_v3',
   QUOTATIONS: 'solar_erp_quotations_v3',
   PRODUCTS: 'solar_erp_products_v3',
+  PRODUCT_PACKAGES: 'solar_erp_product_packages_v3',
   VENDORS: 'solar_erp_vendors_v3',
   PURCHASE_ORDERS: 'solar_erp_purchase_orders_v3',
   BOMS: 'solar_erp_boms_v3',
@@ -123,6 +126,7 @@ const initialNotifications: AppNotification[] = [];
 const initialSurveys: SiteSurveyData[] = [];
 const initialQuotations: Quotation[] = [];
 const initialProducts: ProductItem[] = [];
+const initialProductPackages: ProductPackage[] = [];
 const initialVendors: Vendor[] = [];
 const initialPurchaseOrders: PurchaseOrder[] = [];
 const initialBOMs: BillOfMaterials[] = [];
@@ -165,6 +169,7 @@ const KEY_TO_COLLECTION: Record<string, string> = {
   [STORAGE_KEYS.SURVEYS]: 'surveys',
   [STORAGE_KEYS.QUOTATIONS]: 'quotations',
   [STORAGE_KEYS.PRODUCTS]: 'products',
+  [STORAGE_KEYS.PRODUCT_PACKAGES]: 'product_packages',
   [STORAGE_KEYS.VENDORS]: 'vendors',
   [STORAGE_KEYS.PURCHASE_ORDERS]: 'purchase_orders',
   [STORAGE_KEYS.BOMS]: 'boms',
@@ -2844,13 +2849,36 @@ class StorageService {
     const existingProd = existingIdx >= 0 ? products[existingIdx] : undefined;
     const whId = product.warehouseId || existingProd?.warehouseId || this.getDefaultWarehouse()?.id;
     const whStocks = { ...(existingProd?.warehouseStocks || {}), ...(product.warehouseStocks || {}) };
+    const roundedStock = Math.max(0, roundStockInternal(Number(product.currentStock) || 0));
+    const roundedThreshold = Math.max(0, roundStockInternal(Number(product.minStockThreshold) || 0));
     if (whId && (existingIdx < 0 || Object.keys(whStocks).length === 0)) {
-      whStocks[whId] = Math.max(0, Number(product.currentStock) || 0);
+      whStocks[whId] = roundedStock;
     }
+
+    const baseUnit = String(product.baseUnit || product.unit || existingProd?.baseUnit || existingProd?.unit || 'NOS').trim().toUpperCase();
+    const allowedUnitsRaw = Array.isArray(product.allowedSellingUnits)
+      ? product.allowedSellingUnits
+      : existingProd?.allowedSellingUnits;
+    const allowedSellingUnits = Array.from(
+      new Set([baseUnit, ...(allowedUnitsRaw || []).map(u => String(u || '').trim().toUpperCase()).filter(Boolean)])
+    );
+    const unitConversions = Array.isArray(product.unitConversions)
+      ? product.unitConversions
+          .filter(c => c && String(c.unit || '').trim() && Number(c.factorToBase) > 0)
+          .map(c => ({ unit: String(c.unit).trim().toUpperCase(), factorToBase: Number(c.factorToBase) }))
+      : existingProd?.unitConversions;
 
     const candidate: ProductItem = {
       ...product,
       id: product.id || `prod-${Date.now()}`,
+      unit: baseUnit as ProductItem['unit'],
+      baseUnit,
+      allowedSellingUnits,
+      unitConversions: unitConversions && unitConversions.length > 0 ? unitConversions : undefined,
+      quantityPrecision: Math.max(0, Math.min(4, Math.round(Number(product.quantityPrecision ?? existingProd?.quantityPrecision ?? 3)))),
+      allowFractionalSale: product.allowFractionalSale !== undefined ? Boolean(product.allowFractionalSale) : (existingProd?.allowFractionalSale ?? true),
+      currentStock: roundedStock,
+      minStockThreshold: roundedThreshold,
       warehouseId: whId || product.warehouseId,
       warehouseStocks: Object.keys(whStocks).length > 0 ? whStocks : undefined,
       createdAt: product.createdAt || existingProd?.createdAt || now,
@@ -2868,6 +2896,56 @@ class StorageService {
     this.memStore.set(STORAGE_KEYS.PRODUCTS, nextList);
     this.notifyStorageUpdated();
     return committed;
+  }
+
+  // ==========================================
+  // Product Packages & Bundles
+  // ==========================================
+  getProductPackages(): ProductPackage[] {
+    return this.get<ProductPackage[]>(STORAGE_KEYS.PRODUCT_PACKAGES, initialProductPackages);
+  }
+
+  async fetchProductPackagesAsync(): Promise<ProductPackage[]> {
+    const list = await apiClient.getProductPackages();
+    const cleaned = Array.isArray(list) ? list : [];
+    this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, cleaned);
+    this.notifyStorageUpdated();
+    return cleaned;
+  }
+
+  async saveProductPackageAsync(pkg: Partial<ProductPackage>, isEdit: boolean = false): Promise<ProductPackage> {
+    const saved = await apiClient.saveProductPackage({ ...pkg, _isEdit: isEdit });
+    const nextList = [...this.getProductPackages()];
+    const idx = nextList.findIndex(p => p.id === saved.id);
+    if (idx >= 0) {
+      nextList[idx] = saved;
+    } else {
+      nextList.unshift(saved);
+    }
+    this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, nextList);
+    this.notifyStorageUpdated();
+    return saved;
+  }
+
+  async toggleProductPackageStatusAsync(id: string, isActive: boolean): Promise<ProductPackage> {
+    const updated = await apiClient.toggleProductPackageStatus(id, isActive);
+    const nextList = [...this.getProductPackages()];
+    const idx = nextList.findIndex(p => p.id === updated.id);
+    if (idx >= 0) {
+      nextList[idx] = updated;
+    } else {
+      nextList.unshift(updated);
+    }
+    this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, nextList);
+    this.notifyStorageUpdated();
+    return updated;
+  }
+
+  async deleteProductPackageAsync(id: string): Promise<void> {
+    await apiClient.deleteProductPackage(id);
+    const nextList = this.getProductPackages().filter(p => p.id !== id);
+    this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, nextList);
+    this.notifyStorageUpdated();
   }
 
   async deleteProductAsync(id: string): Promise<void> {
@@ -2936,6 +3014,7 @@ class StorageService {
       throw new Error('Selected product record was not found in MySQL.');
     }
     const existingProd = products[prodIdx];
+    const baseUnit = getProductBaseUnit(existingProd);
 
     const warehouses = this.getWarehouses();
     const wh = warehouseId ? warehouses.find(w => w.id === warehouseId) : this.getDefaultWarehouse();
@@ -2943,12 +3022,14 @@ class StorageService {
     const targetWhName = warehouseName || wh?.name || 'Central Solar Logistics Hub';
 
     const nextWhStocks = { ...(existingProd.warehouseStocks || {}) };
-    const previousWhQty = nextWhStocks[targetWhId] ?? (wh?.isDefault || !existingProd.warehouseStocks ? existingProd.currentStock : 0);
-    const clampedNewQty = Math.max(0, Number(newQty) || 0);
-    const diff = clampedNewQty - previousWhQty;
+    const previousWhQty = roundStockInternal(
+      nextWhStocks[targetWhId] ?? (wh?.isDefault || !existingProd.warehouseStocks ? existingProd.currentStock : 0)
+    );
+    const clampedNewQty = Math.max(0, roundStockInternal(Number(newQty) || 0));
+    const diff = roundStockInternal(clampedNewQty - previousWhQty);
     nextWhStocks[targetWhId] = clampedNewQty;
 
-    const nextTotalStock = Math.max(0, (existingProd.currentStock || 0) + diff);
+    const nextTotalStock = Math.max(0, roundStockInternal((existingProd.currentStock || 0) + diff));
     const updatedProd: ProductItem = {
       ...existingProd,
       warehouseStocks: nextWhStocks,
@@ -2965,9 +3046,13 @@ class StorageService {
       movementType: isAudit ? 'AUDIT_RECONCILIATION' : 'ADJUSTMENT',
       quantity: diff,
       balanceAfter: updatedProd.currentStock,
+      unit: baseUnit,
+      enteredQuantity: diff,
+      enteredUnit: baseUnit,
+      conversionFactor: 1,
       warehouseId: targetWhId,
       warehouseName: targetWhName,
-      notes: reason || `Inventory count adjustment at ${targetWhName} from ${previousWhQty} to ${clampedNewQty}`,
+      notes: reason || `Inventory count adjustment at ${targetWhName} from ${previousWhQty} ${baseUnit} to ${clampedNewQty} ${baseUnit}`,
       performedBy,
       timestamp: new Date().toISOString()
     };
@@ -3129,17 +3214,17 @@ class StorageService {
     const orders = this.get<PurchaseOrder[]>(STORAGE_KEYS.PURCHASE_ORDERS, initialPurchaseOrders);
     return orders.map(order => {
       const items: PurchaseLineItem[] = (order.items || []).map((item, idx) => {
-        const orderedQty = Math.max(0, Number(item.orderedQuantity ?? item.quantity ?? 0));
-        let receivedQty = Math.max(0, Number(item.receivedQuantity ?? 0));
+        const orderedQty = Math.max(0, roundStockInternal(Number(item.orderedQuantity ?? item.quantity ?? 0)));
+        let receivedQty = Math.max(0, roundStockInternal(Number(item.receivedQuantity ?? 0)));
         if (item.receivedQuantity === undefined && (order.status === 'RECEIVED' || order.stockUpdated)) {
           receivedQty = orderedQty;
         }
-        const pendingQty = Math.max(0, Number(item.pendingQuantity ?? Math.max(0, orderedQty - receivedQty)));
-        const rejectedQty = Math.max(0, Number(item.rejectedQuantity ?? 0));
+        const pendingQty = Math.max(0, roundStockInternal(Number(item.pendingQuantity ?? Math.max(0, orderedQty - receivedQty))));
+        const rejectedQty = Math.max(0, roundStockInternal(Number(item.rejectedQuantity ?? 0)));
         const unitPrice = Math.max(0, Number(item.unitPrice || 0));
         const taxPercent = Math.max(0, Number(item.taxPercent ?? item.taxRatePercent ?? 12));
-        const taxAmount = Math.round((orderedQty * unitPrice * taxPercent) / 100);
-        const totalAmount = (orderedQty * unitPrice) + taxAmount;
+        const taxAmount = Math.round(((orderedQty * unitPrice * taxPercent) / 100) * 100) / 100;
+        const totalAmount = Math.round(((orderedQty * unitPrice) + taxAmount) * 100) / 100;
 
         return {
           ...item,
@@ -3215,15 +3300,18 @@ class StorageService {
   }
 
   private normalizePurchaseOrderForSave(order: PurchaseOrder): PurchaseOrder {
+    const products = this.getProducts();
     const items: PurchaseLineItem[] = (order.items || []).map((item, i) => {
-      const orderedQty = Math.max(0, Number(item.orderedQuantity ?? item.quantity ?? 0));
-      const receivedQty = Math.max(0, Number(item.receivedQuantity ?? 0));
-      const pendingQty = Math.max(0, orderedQty - receivedQty);
-      const rejectedQty = Math.max(0, Number(item.rejectedQuantity ?? 0));
+      const orderedQty = Math.max(0, roundStockInternal(Number(item.orderedQuantity ?? item.quantity ?? 0)));
+      const receivedQty = Math.max(0, roundStockInternal(Number(item.receivedQuantity ?? 0)));
+      const pendingQty = Math.max(0, roundStockInternal(orderedQty - receivedQty));
+      const rejectedQty = Math.max(0, roundStockInternal(Number(item.rejectedQuantity ?? 0)));
       const unitPrice = Math.max(0, Number(item.unitPrice || 0));
       const taxPercent = Math.max(0, Number(item.taxPercent ?? item.taxRatePercent ?? 12));
-      const taxAmount = Math.round((orderedQty * unitPrice * taxPercent) / 100);
-      const totalAmount = (orderedQty * unitPrice) + taxAmount;
+      const taxAmount = Math.round(((orderedQty * unitPrice * taxPercent) / 100) * 100) / 100;
+      const totalAmount = Math.round(((orderedQty * unitPrice) + taxAmount) * 100) / 100;
+      const matchedProd = products.find(p => p.id === item.productId || p.sku === item.sku);
+      const conv = convertToBaseQuantity(orderedQty, item.unit, matchedProd);
 
       return {
         ...item,
@@ -3232,6 +3320,9 @@ class StorageService {
         receivedQuantity: receivedQty,
         pendingQuantity: pendingQty,
         rejectedQuantity: rejectedQty,
+        baseQuantity: matchedProd ? conv.baseQty : (item.baseQuantity ?? orderedQty),
+        baseUnit: matchedProd ? conv.baseUnit : (item.baseUnit ?? item.unit),
+        conversionFactor: matchedProd ? conv.conversionFactor : (item.conversionFactor ?? 1),
         unitPrice,
         taxPercent,
         taxAmount,
@@ -3242,14 +3333,14 @@ class StorageService {
       };
     });
 
-    const subtotal = items.reduce((sum, it) => sum + (it.orderedQuantity * it.unitPrice), 0);
-    const taxAmount = items.reduce((sum, it) => sum + it.taxAmount, 0);
-    const totalAmount = subtotal + taxAmount;
+    const subtotal = Math.round(items.reduce((sum, it) => sum + (it.orderedQuantity * it.unitPrice), 0) * 100) / 100;
+    const taxAmount = Math.round(items.reduce((sum, it) => sum + it.taxAmount, 0) * 100) / 100;
+    const totalAmount = Math.round((subtotal + taxAmount) * 100) / 100;
 
     let status = order.status;
     if (status !== 'CANCELLED' && status !== 'DRAFT') {
-      const allReceived = items.length > 0 && items.every(it => it.receivedQuantity >= it.orderedQuantity);
-      const anyReceived = items.some(it => it.receivedQuantity > 0);
+      const allReceived = items.length > 0 && items.every(it => it.receivedQuantity >= it.orderedQuantity - 0.0001);
+      const anyReceived = items.some(it => it.receivedQuantity > 0.0001);
       if (allReceived) {
         status = 'RECEIVED';
       } else if (anyReceived) {
@@ -3351,8 +3442,8 @@ class StorageService {
       const inputItem = receiptInput.items.find(i => i.lineItemId === lineItem.id);
       if (!inputItem) return { ...lineItem };
 
-      const arrivingQty = Math.max(0, Number(inputItem.receivedQuantity || 0));
-      const rejectedQty = Math.max(0, Number(inputItem.rejectedQuantity || 0));
+      const arrivingQty = Math.max(0, roundStockInternal(Number(inputItem.receivedQuantity || 0)));
+      const rejectedQty = Math.max(0, roundStockInternal(Number(inputItem.rejectedQuantity || 0)));
 
       if (arrivingQty > 0 || rejectedQty > 0) {
         receiptItems.push({
@@ -3376,13 +3467,23 @@ class StorageService {
             ...baseProd,
             warehouseStocks: { ...(baseProd.warehouseStocks || {}) }
           };
-          prod.currentStock = (prod.currentStock || 0) + arrivingQty;
+          const conv = convertToBaseQuantity(arrivingQty, lineItem.unit, prod);
+          const stockDelta = conv.baseQty;
+
+          prod.currentStock = roundStockInternal((prod.currentStock || 0) + stockDelta);
           if (existingOrder.warehouseId) {
             prod.warehouseStocks = prod.warehouseStocks || {};
-            prod.warehouseStocks[existingOrder.warehouseId] = (prod.warehouseStocks[existingOrder.warehouseId] || 0) + arrivingQty;
+            prod.warehouseStocks[existingOrder.warehouseId] = roundStockInternal(
+              (prod.warehouseStocks[existingOrder.warehouseId] || 0) + stockDelta
+            );
           }
           prod.updatedAt = now;
           productClones.set(prod.id, prod);
+
+          const unitConvNote =
+            conv.conversionFactor !== 1
+              ? ` (${arrivingQty} ${lineItem.unit} -> +${stockDelta} ${conv.baseUnit})`
+              : '';
 
           newMovements.push({
             id: `sm-${Date.now()}-${newMovements.length}-${Math.floor(Math.random() * 1000)}`,
@@ -3390,26 +3491,30 @@ class StorageService {
             productName: prod.name,
             sku: prod.sku,
             movementType: 'PURCHASE_RECEIPT',
-            quantity: arrivingQty,
+            quantity: stockDelta,
             balanceAfter: prod.currentStock,
+            unit: conv.baseUnit,
+            enteredQuantity: arrivingQty,
+            enteredUnit: lineItem.unit,
+            conversionFactor: conv.conversionFactor,
             warehouseId: existingOrder.warehouseId,
             warehouseName: existingOrder.warehouseName,
             referenceId: existingOrder.id,
             referenceNumber: existingOrder.purchaseNumber,
-            notes: `Goods Receipt ${receiptNumber}${receiptInput.deliveryChallanNo ? ' (DC: ' + receiptInput.deliveryChallanNo + ')' : ''} from ${existingOrder.vendorName}${existingOrder.warehouseName ? ' into ' + existingOrder.warehouseName : ''}`,
+            notes: `Goods Receipt ${receiptNumber}${receiptInput.deliveryChallanNo ? ' (DC: ' + receiptInput.deliveryChallanNo + ')' : ''} from ${existingOrder.vendorName}${existingOrder.warehouseName ? ' into ' + existingOrder.warehouseName : ''}${unitConvNote}`,
             performedBy: performedBy || receiptInput.receivedBy,
             timestamp: now
           });
         }
       }
 
-      const nextReceived = (lineItem.receivedQuantity || 0) + arrivingQty;
-      const nextRejected = (lineItem.rejectedQuantity || 0) + rejectedQty;
+      const nextReceived = roundStockInternal((lineItem.receivedQuantity || 0) + arrivingQty);
+      const nextRejected = roundStockInternal((lineItem.rejectedQuantity || 0) + rejectedQty);
       return {
         ...lineItem,
         receivedQuantity: nextReceived,
         rejectedQuantity: nextRejected,
-        pendingQuantity: Math.max(0, lineItem.orderedQuantity - nextReceived),
+        pendingQuantity: Math.max(0, roundStockInternal(lineItem.orderedQuantity - nextReceived)),
         quantity: lineItem.orderedQuantity
       };
     });
@@ -3426,8 +3531,8 @@ class StorageService {
       createdAt: now
     };
 
-    const allReceived = updatedLineItems.length > 0 && updatedLineItems.every(it => it.receivedQuantity >= it.orderedQuantity);
-    const anyReceived = updatedLineItems.some(it => it.receivedQuantity > 0);
+    const allReceived = updatedLineItems.length > 0 && updatedLineItems.every(it => it.receivedQuantity >= it.orderedQuantity - 0.0001);
+    const anyReceived = updatedLineItems.some(it => it.receivedQuantity > 0.0001);
 
     const updatedOrder: PurchaseOrder = {
       ...existingOrder,
@@ -3923,7 +4028,7 @@ class StorageService {
   async saveSalesInvoiceAsync(
     invoice: SalesInvoice,
     deductStockNow: boolean = false,
-    performedBy: string = 'Accounts Officer'
+    _performedBy: string = 'Accounts Officer'
   ): Promise<SalesInvoice> {
     const invoices = this.getSalesInvoices();
     if (!invoice.customerId && !invoice.customerName?.trim()) {
@@ -3944,90 +4049,26 @@ class StorageService {
 
     const now = new Date().toISOString();
     const existingInv = invoices.find(i => i.id === invoice.id);
-
     const updated: SalesInvoice = {
       ...invoice,
       id: invoice.id || `inv-${Date.now()}`,
+      deductStock: Boolean(deductStockNow || invoice.deductStock),
       stockDeducted: Boolean(invoice.stockDeducted ?? existingInv?.stockDeducted ?? false),
       createdAt: invoice.createdAt || existingInv?.createdAt || now,
       updatedAt: now
     };
 
-    const productClones = new Map<string, ProductItem>();
-    const newMovements: StockMovement[] = [];
-    const isFinalStatus = updated.status !== 'DRAFT' && updated.status !== 'CANCELLED';
-    const shouldDeduct = isFinalStatus && (deductStockNow || updated.deductStock) && !updated.stockDeducted;
+    // Stock validation, fractional conversion, package component deduction & reversal happen atomically on backend MySQL
+    const committedInvoice = await apiClient.saveSalesInvoice(updated);
 
-    if (shouldDeduct) {
-      const currentProducts = this.getProducts();
-      const defaultWh = this.getDefaultWarehouse();
-
-      updated.items.forEach(item => {
-        if (item.productId && item.quantity > 0) {
-          const baseProd = currentProducts.find(p => p.id === item.productId);
-          if (baseProd) {
-            const prod = productClones.get(baseProd.id) || {
-              ...baseProd,
-              warehouseStocks: { ...(baseProd.warehouseStocks || {}) }
-            };
-            prod.currentStock = Math.max(0, (prod.currentStock || 0) - item.quantity);
-            const targetWhId = prod.warehouseId || defaultWh?.id;
-            const targetWhName = prod.warehouseName || defaultWh?.name;
-            if (targetWhId && prod.warehouseStocks && prod.warehouseStocks[targetWhId] !== undefined) {
-              prod.warehouseStocks[targetWhId] = Math.max(0, prod.warehouseStocks[targetWhId] - item.quantity);
-            }
-            prod.updatedAt = now;
-            productClones.set(prod.id, prod);
-
-            newMovements.push({
-              id: `sm-${Date.now()}-${newMovements.length}-${Math.floor(Math.random() * 1000)}`,
-              productId: prod.id,
-              productName: prod.name,
-              sku: prod.sku,
-              movementType: 'INVOICE_SALE',
-              quantity: -item.quantity,
-              balanceAfter: prod.currentStock,
-              warehouseId: targetWhId,
-              warehouseName: targetWhName,
-              referenceId: updated.id,
-              referenceNumber: updated.invoiceNumber,
-              notes: `Dispatched to ${updated.customerName} via Invoice ${updated.invoiceNumber}`,
-              performedBy,
-              timestamp: now
-            });
-          }
-        }
-      });
-
-      if (productClones.size > 0) {
-        updated.stockDeducted = true;
-      }
-    }
-
-    const committedProducts = await Promise.all(
-      Array.from(productClones.values()).map(p => this.confirmSyncPush('products', p))
-    );
-    const committedMovements = await Promise.all(
-      newMovements.map(m => this.confirmSyncPush('stock_movements', m))
-    );
-    const committedInvoice = await this.confirmSyncPush('sales_invoices', updated);
-
-    if (committedProducts.length > 0) {
-      const nextProducts = [...this.getProducts()];
-      committedProducts.forEach(cp => {
-        const idx = nextProducts.findIndex(p => p.id === cp.id);
-        if (idx >= 0) nextProducts[idx] = cp;
-      });
-      this.memStore.set(STORAGE_KEYS.PRODUCTS, nextProducts);
-    }
-
-    if (committedMovements.length > 0) {
-      const committedIds = new Set(committedMovements.map(m => m.id));
-      this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, [
-        ...committedMovements.reverse(),
-        ...this.getStockMovements().filter(m => !committedIds.has(m.id))
-      ]);
-    }
+    const [latestProducts, latestMovements, latestPackages] = await Promise.all([
+      apiClient.getProducts().catch(() => null),
+      apiClient.getStockMovements().catch(() => null),
+      apiClient.getProductPackages().catch(() => null)
+    ]);
+    if (Array.isArray(latestProducts)) this.memStore.set(STORAGE_KEYS.PRODUCTS, latestProducts);
+    if (Array.isArray(latestMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, latestMovements);
+    if (Array.isArray(latestPackages)) this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, latestPackages);
 
     // Synchronize auto-created/updated BOM with Installation Charge in memory immediately
     const linkedBom = (committedInvoice as any)?.linkedBom as BillOfMaterials | undefined;
@@ -4076,9 +4117,17 @@ class StorageService {
   }
 
   async deleteSalesInvoiceAsync(id: string): Promise<void> {
-    await this.confirmSyncDelete('sales_invoices', id);
+    await apiClient.deleteSalesInvoice(id);
     const nextInvoices = this.getSalesInvoices().filter(i => i.id !== id);
     this.memStore.set(STORAGE_KEYS.SALES_INVOICES, nextInvoices);
+    const [latestProducts, latestMovements, latestPackages] = await Promise.all([
+      apiClient.getProducts().catch(() => null),
+      apiClient.getStockMovements().catch(() => null),
+      apiClient.getProductPackages().catch(() => null)
+    ]);
+    if (Array.isArray(latestProducts)) this.memStore.set(STORAGE_KEYS.PRODUCTS, latestProducts);
+    if (Array.isArray(latestMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, latestMovements);
+    if (Array.isArray(latestPackages)) this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, latestPackages);
     this.notifyStorageUpdated();
   }
 
@@ -4174,6 +4223,14 @@ class StorageService {
       nextList.unshift(saved);
     }
     this.memStore.set(STORAGE_KEYS.VENDOR_SALES_INVOICES, nextList);
+    const [latestProducts, latestMovements, latestPackages] = await Promise.all([
+      apiClient.getProducts().catch(() => null),
+      apiClient.getStockMovements().catch(() => null),
+      apiClient.getProductPackages().catch(() => null)
+    ]);
+    if (Array.isArray(latestProducts)) this.memStore.set(STORAGE_KEYS.PRODUCTS, latestProducts);
+    if (Array.isArray(latestMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, latestMovements);
+    if (Array.isArray(latestPackages)) this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, latestPackages);
     this.notifyStorageUpdated();
     return saved;
   }
@@ -4199,6 +4256,14 @@ class StorageService {
     await apiClient.deleteVendorSalesInvoice(id);
     const nextList = this.getVendorSalesInvoices().filter(i => i.id !== id);
     this.memStore.set(STORAGE_KEYS.VENDOR_SALES_INVOICES, nextList);
+    const [latestProducts, latestMovements, latestPackages] = await Promise.all([
+      apiClient.getProducts().catch(() => null),
+      apiClient.getStockMovements().catch(() => null),
+      apiClient.getProductPackages().catch(() => null)
+    ]);
+    if (Array.isArray(latestProducts)) this.memStore.set(STORAGE_KEYS.PRODUCTS, latestProducts);
+    if (Array.isArray(latestMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, latestMovements);
+    if (Array.isArray(latestPackages)) this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, latestPackages);
     this.notifyStorageUpdated();
   }
 
@@ -4271,12 +4336,13 @@ class StorageService {
 
   async createSalesReturnAsync(payload: any): Promise<any> {
     const res = await apiClient.createSalesReturn(payload);
-    const [returnsList, salesInvoices, vendorSalesInvoices, products, stockMovements, projects] = await Promise.all([
+    const [returnsList, salesInvoices, vendorSalesInvoices, products, stockMovements, productPackages, projects] = await Promise.all([
       apiClient.getSalesReturns().catch(() => null),
       apiClient.getSalesInvoices().catch(() => null),
       apiClient.getVendorSalesInvoices().catch(() => null),
       apiClient.getProducts().catch(() => null),
       apiClient.getStockMovements().catch(() => null),
+      apiClient.getProductPackages().catch(() => null),
       apiClient.getProjects().catch(() => null)
     ]);
     if (Array.isArray(returnsList)) this.memStore.set(STORAGE_KEYS.SALES_RETURNS, returnsList);
@@ -4284,6 +4350,7 @@ class StorageService {
     if (Array.isArray(vendorSalesInvoices)) this.memStore.set(STORAGE_KEYS.VENDOR_SALES_INVOICES, vendorSalesInvoices);
     if (Array.isArray(products)) this.memStore.set(STORAGE_KEYS.PRODUCTS, products);
     if (Array.isArray(stockMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, stockMovements);
+    if (Array.isArray(productPackages)) this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, productPackages);
     if (Array.isArray(projects)) this.memStore.set(STORAGE_KEYS.PROJECTS, projects);
     this.notifyStorageUpdated();
     return res;
@@ -4291,12 +4358,13 @@ class StorageService {
 
   async deleteSalesReturnAsync(id: string): Promise<void> {
     await apiClient.deleteSalesReturn(id);
-    const [returnsList, salesInvoices, vendorSalesInvoices, products, stockMovements, projects] = await Promise.all([
+    const [returnsList, salesInvoices, vendorSalesInvoices, products, stockMovements, productPackages, projects] = await Promise.all([
       apiClient.getSalesReturns().catch(() => null),
       apiClient.getSalesInvoices().catch(() => null),
       apiClient.getVendorSalesInvoices().catch(() => null),
       apiClient.getProducts().catch(() => null),
       apiClient.getStockMovements().catch(() => null),
+      apiClient.getProductPackages().catch(() => null),
       apiClient.getProjects().catch(() => null)
     ]);
     if (Array.isArray(returnsList)) {
@@ -4308,6 +4376,7 @@ class StorageService {
     if (Array.isArray(vendorSalesInvoices)) this.memStore.set(STORAGE_KEYS.VENDOR_SALES_INVOICES, vendorSalesInvoices);
     if (Array.isArray(products)) this.memStore.set(STORAGE_KEYS.PRODUCTS, products);
     if (Array.isArray(stockMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, stockMovements);
+    if (Array.isArray(productPackages)) this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, productPackages);
     if (Array.isArray(projects)) this.memStore.set(STORAGE_KEYS.PROJECTS, projects);
     this.notifyStorageUpdated();
   }
@@ -4652,7 +4721,8 @@ class StorageService {
     if (!prod) {
       throw new Error('Product not found in MySQL.');
     }
-    if (quantity <= 0) {
+    const transferQty = roundStockInternal(Number(quantity) || 0);
+    if (transferQty <= 0) {
       throw new Error('Transfer quantity must be greater than 0.');
     }
     if (fromWarehouseId === toWarehouseId) {
@@ -4666,14 +4736,17 @@ class StorageService {
       throw new Error('Source or destination warehouse is invalid.');
     }
 
+    const baseUnit = getProductBaseUnit(prod);
     const nextWhStocks = { ...(prod.warehouseStocks || {}) };
-    const currentFromStock = nextWhStocks[fromWarehouseId] ?? (fromWh.isDefault || !prod.warehouseStocks ? prod.currentStock : 0);
-    if (currentFromStock < quantity) {
-      throw new Error(`Insufficient stock at ${fromWh.name}. Available: ${currentFromStock} ${prod.unit}`);
+    const currentFromStock = roundStockInternal(
+      nextWhStocks[fromWarehouseId] ?? (fromWh.isDefault || !prod.warehouseStocks ? prod.currentStock : 0)
+    );
+    if (currentFromStock + 0.0001 < transferQty) {
+      throw new Error(`Insufficient stock at ${fromWh.name}. Available: ${currentFromStock} ${baseUnit}`);
     }
 
-    nextWhStocks[fromWarehouseId] = currentFromStock - quantity;
-    nextWhStocks[toWarehouseId] = (nextWhStocks[toWarehouseId] ?? 0) + quantity;
+    nextWhStocks[fromWarehouseId] = Math.max(0, roundStockInternal(currentFromStock - transferQty));
+    nextWhStocks[toWarehouseId] = roundStockInternal((nextWhStocks[toWarehouseId] ?? 0) + transferQty);
     const now = new Date().toISOString();
 
     const updatedProd: ProductItem = {
@@ -4688,13 +4761,17 @@ class StorageService {
       productName: updatedProd.name,
       sku: updatedProd.sku,
       movementType: 'WAREHOUSE_TRANSFER',
-      quantity: -quantity,
+      quantity: -transferQty,
       balanceAfter: nextWhStocks[fromWarehouseId],
+      unit: baseUnit,
+      enteredQuantity: -transferQty,
+      enteredUnit: baseUnit,
+      conversionFactor: 1,
       warehouseId: fromWarehouseId,
       warehouseName: fromWh.name,
       targetWarehouseId: toWarehouseId,
       targetWarehouseName: toWh.name,
-      notes: notes || `Transferred ${quantity} ${updatedProd.unit} from ${fromWh.name} to ${toWh.name}`,
+      notes: notes || `Transferred ${transferQty} ${baseUnit} from ${fromWh.name} to ${toWh.name}`,
       performedBy,
       timestamp: now
     };
@@ -4705,13 +4782,17 @@ class StorageService {
       productName: updatedProd.name,
       sku: updatedProd.sku,
       movementType: 'WAREHOUSE_TRANSFER',
-      quantity: quantity,
+      quantity: transferQty,
       balanceAfter: nextWhStocks[toWarehouseId],
+      unit: baseUnit,
+      enteredQuantity: transferQty,
+      enteredUnit: baseUnit,
+      conversionFactor: 1,
       warehouseId: toWarehouseId,
       warehouseName: toWh.name,
       targetWarehouseId: fromWarehouseId,
       targetWarehouseName: fromWh.name,
-      notes: notes || `Received transfer of ${quantity} ${updatedProd.unit} from ${fromWh.name}`,
+      notes: notes || `Received transfer of ${transferQty} ${baseUnit} from ${fromWh.name}`,
       performedBy,
       timestamp: now
     };

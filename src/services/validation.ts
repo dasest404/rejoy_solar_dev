@@ -282,6 +282,80 @@ export function validateProduct(
     }
   }
 
+  // 4. Quantity precision check (0 to 4 decimals)
+  if (candidate.quantityPrecision !== undefined && candidate.quantityPrecision !== null) {
+    const prec = Number(candidate.quantityPrecision);
+    if (!Number.isFinite(prec) || prec < 0 || prec > 4) {
+      return {
+        valid: false,
+        field: 'quantityPrecision',
+        message: 'Quantity decimal precision must be between 0 and 4.'
+      };
+    }
+  }
+
+  // 5. Custom unit conversions check
+  if (Array.isArray(candidate.unitConversions)) {
+    for (const conv of candidate.unitConversions) {
+      const unitLabel = String(conv?.unit || '').trim();
+      const factor = Number(conv?.factorToBase);
+      if (!unitLabel) {
+        return {
+          valid: false,
+          field: 'unitConversions',
+          message: 'Every custom unit conversion must specify a unit name.'
+        };
+      }
+      if (!Number.isFinite(factor) || factor <= 0) {
+        return {
+          valid: false,
+          field: 'unitConversions',
+          message: `Conversion factor for unit "${unitLabel}" must be greater than 0.`
+        };
+      }
+    }
+  }
+
+  return { valid: true };
+}
+
+/**
+ * Validates positive integer or fractional quantities respecting precision.
+ */
+export function validateQuantity(
+  quantity: unknown,
+  options: { allowFractional?: boolean; maxPrecision?: number; fieldName?: string } = {}
+): ValidationResult {
+  const fieldName = options.fieldName || 'quantity';
+  const allowFractional = options.allowFractional !== false;
+  const maxPrecision = Math.max(0, Math.min(4, Math.round(options.maxPrecision ?? 4)));
+  const qty = Number(quantity);
+
+  if (!Number.isFinite(qty) || qty <= 0) {
+    return {
+      valid: false,
+      field: fieldName,
+      message: `${fieldName} must be a valid number greater than 0.`
+    };
+  }
+
+  if (!allowFractional && Math.abs(qty - Math.round(qty)) > 1e-6) {
+    return {
+      valid: false,
+      field: fieldName,
+      message: `Fractional quantities are not enabled for this item (received ${qty}).`
+    };
+  }
+
+  const scale = Math.pow(10, maxPrecision);
+  if (Math.abs(qty * scale - Math.round(qty * scale)) > 1e-4) {
+    return {
+      valid: false,
+      field: fieldName,
+      message: `${fieldName} supports up to ${maxPrecision} decimal places.`
+    };
+  }
+
   return { valid: true };
 }
 

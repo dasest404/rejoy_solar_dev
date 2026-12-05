@@ -2,11 +2,29 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
-import { SalesInvoice, InvoiceLineItem, BankAccount, Customer } from '../../types/solar';
+import {
+  SalesInvoice,
+  InvoiceLineItem,
+  BankAccount,
+  Customer,
+  ProductItem,
+  ProductPackage,
+  ProductPackageItem,
+  Warehouse
+} from '../../types/solar';
 import { PrintPortal, triggerSafeWindowPrint } from '../common/PrintPortal';
 import { SearchableCustomerSelect } from '../common/SearchableCustomerSelect';
 import { QuickCustomerModal } from '../common/QuickCustomerModal';
+import { ProductPackagesModal } from './ProductPackagesModal';
 import { determineVendorSupplyType } from '../../utils/gstTaxUtils';
+import {
+  computePriceForUnit,
+  convertToBaseQuantity,
+  formatStockQty,
+  getAvailableUnitsForProduct,
+  getProductBaseUnit,
+  roundStockInternal
+} from '../../utils/units';
 import { numberToIndianWords } from '../../utils/indianNumberWords';
 import {
   FileText,
@@ -26,6 +44,7 @@ import {
   Pencil,
   CreditCard,
   Landmark,
+  Layers,
   UserPlus,
   Wrench,
   ShieldCheck
@@ -96,6 +115,7 @@ export const InvoiceCreator: React.FC = () => {
   const [formError, setFormError] = useState<string | null>(null);
   const [isQuickCustomerOpen, setIsQuickCustomerOpen] = useState(false);
   const [quickCustomerPrefill, setQuickCustomerPrefill] = useState('');
+  const [isPackagesModalOpen, setIsPackagesModalOpen] = useState(false);
 
   // Form states
   const [formCustomerId, setFormCustomerId] = useState('');
@@ -117,6 +137,7 @@ export const InvoiceCreator: React.FC = () => {
   const [formPaymentTerms, setFormPaymentTerms] = useState('15 Days Net');
   const [formNotes, setFormNotes] = useState('');
   const [formDeductStock, setFormDeductStock] = useState(true);
+  const [formWarehouseId, setFormWarehouseId] = useState('');
   const [formBankAccountId, setFormBankAccountId] = useState('');
   const [formInitialPaidAmount, setFormInitialPaidAmount] = useState<number>(0);
   const [formPaymentMode, setFormPaymentMode] = useState('Bank NEFT/RTGS');
@@ -124,10 +145,13 @@ export const InvoiceCreator: React.FC = () => {
 
   // Dynamic items in modal
   const [lineItems, setLineItems] = useState<DraftInvoiceLineItem[]>([]);
+  const [itemMode, setItemMode] = useState<'PRODUCT' | 'PACKAGE'>('PRODUCT');
   const [selectedProductId, setSelectedProductId] = useState('');
+  const [selectedPackageId, setSelectedPackageId] = useState('');
   const [customItemDesc, setCustomItemDesc] = useState('');
   const [itemHsn, setItemHsn] = useState('85414011');
   const [itemQty, setItemQty] = useState<number>(1);
+  const [itemUnit, setItemUnit] = useState('NOS');
   const [itemUnitPrice, setItemUnitPrice] = useState<number>(0);
   const [itemTaxRate, setItemTaxRate] = useState<number>(0);
 
@@ -139,19 +163,19 @@ export const InvoiceCreator: React.FC = () => {
 
   useEffect(() => {
     let mounted = true;
-    storageService
-      .fetchAccountingBankAccountsAsync()
-      .then(list => {
-        if (!mounted || !Array.isArray(list)) return;
-        const active = list.filter((b: any) => b && b.isActive !== false);
-        setBankAccounts(active);
-        const primary = active.find((b: any) => b.isPrimary) || active[0];
-        if (primary) {
-          setPayBankAccountId(prev => (prev && active.some((b: any) => b.id === prev) ? prev : primary.id));
-          setFormBankAccountId(prev => (prev && active.some((b: any) => b.id === prev) ? prev : primary.id));
-        }
-      })
-      .catch(() => {});
+    Promise.all([
+      storageService.fetchAccountingBankAccountsAsync().catch(() => null),
+      storageService.fetchProductPackagesAsync().catch(() => null)
+    ]).then(([list]) => {
+      if (!mounted || !Array.isArray(list)) return;
+      const active = list.filter((b: any) => b && b.isActive !== false);
+      setBankAccounts(active);
+      const primary = active.find((b: any) => b.isPrimary) || active[0];
+      if (primary) {
+        setPayBankAccountId(prev => (prev && active.some((b: any) => b.id === prev) ? prev : primary.id));
+        setFormBankAccountId(prev => (prev && active.some((b: any) => b.id === prev) ? prev : primary.id));
+      }
+    });
     return () => {
       mounted = false;
     };
@@ -174,6 +198,14 @@ export const InvoiceCreator: React.FC = () => {
     () => storageService.getProducts(),
     [refreshTrigger, localUpdateCounter]
   );
+  const productPackages = useMemo<ProductPackage[]>(
+    () => storageService.getProductPackages(),
+    [refreshTrigger, localUpdateCounter]
+  );
+  const warehouses = useMemo<Warehouse[]>(
+    () => storageService.getWarehouses(),
+    [refreshTrigger, localUpdateCounter]
+  );
   const settings = useMemo(
     () => storageService.getSettings(),
     [refreshTrigger, localUpdateCounter, viewingInvoiceId]
@@ -182,6 +214,41 @@ export const InvoiceCreator: React.FC = () => {
     () => (viewingInvoiceId ? invoices.find(inv => inv.id === viewingInvoiceId) || null : null),
     [viewingInvoiceId, invoices]
   );
+
+  const getProductAvailableStock = (prod: ProductItem | undefined, whId: string): number => {
+    if (!prod) return 0;
+    if (whId && prod.warehouseStocks && Object.keys(prod.warehouseStocks).length > 0) {
+      return Number(prod.warehouseStocks[whId] ?? 0);
+    }
+    return Number(prod.currentStock || 0);
+  };
+
+  const getPackageAvailableQty = (pkg: ProductPackage | undefined, whId: string): number => {
+    if (!pkg || !Array.isArray(pkg.items) || pkg.items.length === 0) return 0;
+    let minQty = Infinity;
+    for (const comp of pkg.items) {
+      const prod = products.find(p => p.id === comp.productId);
+      const avail = getProductAvailableStock(prod, whId);
+      const baseNeed = Number(comp.baseQuantity || comp.quantity || 0);
+      if (baseNeed <= 0) continue;
+      const ratio = Math.floor((avail / baseNeed) * 10000) / 10000;
+      minQty = Math.min(minQty, ratio);
+    }
+    return Number.isFinite(minQty) ? Math.max(0, roundStockInternal(minQty)) : 0;
+  };
+
+  const builderSelectedProduct = useMemo(
+    () => products.find(p => p.id === selectedProductId) || null,
+    [products, selectedProductId]
+  );
+  const builderSelectedPackage = useMemo(
+    () => productPackages.find(p => p.id === selectedPackageId) || null,
+    [productPackages, selectedPackageId]
+  );
+  const builderUnitConversion = useMemo(() => {
+    if (!builderSelectedProduct) return null;
+    return convertToBaseQuantity(itemQty, itemUnit, builderSelectedProduct);
+  }, [builderSelectedProduct, itemQty, itemUnit]);
 
   // Calculations for summary metrics
   const metrics = useMemo(() => {
@@ -260,16 +327,21 @@ export const InvoiceCreator: React.FC = () => {
     setFormPaymentTerms('15 Days Net');
     setFormNotes('');
     setFormDeductStock(true);
+    const defaultWh = warehouses.find(w => w.isDefault && w.status === 'ACTIVE') || warehouses[0];
+    setFormWarehouseId(defaultWh?.id || '');
     setFormInitialPaidAmount(0);
     setFormPaymentMode('Bank NEFT/RTGS');
     setFormPaymentReference('');
     const primaryBank = bankAccounts.find(b => b.isPrimary) || bankAccounts[0];
     setFormBankAccountId(primaryBank?.id || '');
     setLineItems([createDefaultInstallLineItem(0)]);
+    setItemMode('PRODUCT');
     setSelectedProductId('');
+    setSelectedPackageId('');
     setCustomItemDesc('');
     setItemHsn('85414011');
     setItemQty(1);
+    setItemUnit('NOS');
     setItemUnitPrice(0);
     setItemTaxRate(0);
     setFormError(null);
@@ -315,7 +387,13 @@ export const InvoiceCreator: React.FC = () => {
         seenInstall = true;
         cleanedItems.push({ ...it, sku: it.sku || 'SVC-INSTALL', description: 'Installation Charge' });
       } else {
-        cleanedItems.push({ ...it });
+        cleanedItems.push({
+          ...it,
+          isPackage: Boolean(it.isPackage || it.packageId),
+          baseQuantity: it.baseQuantity ?? Number(it.quantity || 0),
+          baseUnit: it.baseUnit || it.unit || 'NOS',
+          conversionFactor: it.conversionFactor ?? 1
+        });
       }
     }
 
@@ -330,6 +408,8 @@ export const InvoiceCreator: React.FC = () => {
     setFormPaymentTerms(inv.paymentTerms || '15 Days Net');
     setFormNotes(inv.notes || '');
     setFormDeductStock(Boolean(inv.deductStock));
+    const defaultWh = warehouses.find(w => w.isDefault && w.status === 'ACTIVE') || warehouses[0];
+    setFormWarehouseId(inv.warehouseId || defaultWh?.id || '');
     setFormBankAccountId(
       inv.bankAccountId || bankAccounts.find(b => b.isPrimary)?.id || bankAccounts[0]?.id || ''
     );
@@ -337,10 +417,13 @@ export const InvoiceCreator: React.FC = () => {
     setFormPaymentMode('Bank NEFT/RTGS');
     setFormPaymentReference('');
     setLineItems(cleanedItems);
+    setItemMode('PRODUCT');
     setSelectedProductId('');
+    setSelectedPackageId('');
     setCustomItemDesc('');
     setItemHsn('85414011');
     setItemQty(1);
+    setItemUnit('NOS');
     setItemUnitPrice(0);
     setFormError(null);
     setIsQuickCustomerOpen(false);
@@ -449,8 +532,10 @@ export const InvoiceCreator: React.FC = () => {
     if (!prodId) return;
     const prod = products.find(p => p.id === prodId);
     if (prod) {
+      const baseU = getProductBaseUnit(prod);
       setCustomItemDesc(prod.name);
       setItemHsn(prod.hsnCode || '85414011');
+      setItemUnit(baseU);
       setItemUnitPrice(prod.sellingPrice || prod.unitPrice || 0);
       if (
         formManualGstPercent.trim() !== '' &&
@@ -467,7 +552,45 @@ export const InvoiceCreator: React.FC = () => {
     }
   };
 
+  const handleItemUnitChange = (nextUnit: string) => {
+    setItemUnit(nextUnit);
+    if (!selectedProductId) return;
+    const prod = products.find(p => p.id === selectedProductId);
+    if (!prod) return;
+    const baseU = getProductBaseUnit(prod);
+    const basePrice = Number(prod.sellingPrice || prod.unitPrice || 0);
+    setItemUnitPrice(computePriceForUnit(basePrice, baseU, nextUnit, prod.unitConversions));
+  };
+
+  const handlePackageSelect = (pkgId: string) => {
+    setSelectedPackageId(pkgId);
+    if (!pkgId) return;
+    const pkg = productPackages.find(p => p.id === pkgId);
+    if (!pkg) return;
+    setCustomItemDesc(pkg.name);
+    setItemHsn(pkg.hsnCode || '85414011');
+    setItemUnit(pkg.packageUnit || 'SET');
+    setItemUnitPrice(Number(pkg.sellingPrice || 0));
+    if (
+      formManualGstPercent.trim() !== '' &&
+      Number.isFinite(Number(formManualGstPercent)) &&
+      Number(formManualGstPercent) > 0
+    ) {
+      setItemTaxRate(Number(formManualGstPercent));
+    } else if (
+      pkg.gstRate !== undefined &&
+      pkg.gstRate !== null &&
+      Number.isFinite(Number(pkg.gstRate))
+    ) {
+      setItemTaxRate(Number(pkg.gstRate));
+    }
+  };
+
   const handleAddLineItem = () => {
+    if (itemMode === 'PACKAGE' && !selectedPackageId) {
+      showToast('Please select a Product Package bundle to add', 'warning');
+      return;
+    }
     if (!customItemDesc.trim()) {
       showToast('Please enter an item description', 'warning');
       return;
@@ -482,12 +605,48 @@ export const InvoiceCreator: React.FC = () => {
         ? Math.min(100, Math.max(0, Number(itemTaxRate)))
         : 0
       : Number(formManualGstPercent || itemTaxRate || 0);
-    const prod = products.find(p => p.id === selectedProductId);
 
-    const candidateInstall = isInstallationLineItem({
-      sku: prod?.sku,
-      description: customItemDesc.trim()
-    });
+    const pkg = itemMode === 'PACKAGE' ? productPackages.find(p => p.id === selectedPackageId) : undefined;
+    const prod = itemMode === 'PRODUCT' ? products.find(p => p.id === selectedProductId) : undefined;
+
+    const candidateInstall =
+      itemMode === 'PRODUCT' &&
+      isInstallationLineItem({
+        sku: prod?.sku,
+        description: customItemDesc.trim()
+      });
+
+    let resolvedUnit = candidateInstall ? 'LS' : itemUnit.trim() || prod?.unit || 'NOS';
+    let baseQuantity = roundStockInternal(itemQty);
+    let baseUnit = resolvedUnit;
+    let conversionFactor = 1;
+
+    if (itemMode === 'PRODUCT' && prod && !candidateInstall) {
+      const conv = convertToBaseQuantity(itemQty, resolvedUnit, prod);
+      if (!conv.isCompatible) {
+        showToast(
+          `Unit "${resolvedUnit}" is incompatible with base unit "${conv.baseUnit}" for ${prod.name}.`,
+          'warning'
+        );
+        return;
+      }
+      if (
+        prod.allowFractionalSale === false &&
+        Math.abs(conv.baseQty - Math.round(conv.baseQty)) > 0.0001
+      ) {
+        showToast(
+          `Fractional sales are disabled for ${prod.name} (base unit: ${conv.baseUnit}).`,
+          'warning'
+        );
+        return;
+      }
+      baseQuantity = conv.baseQty;
+      baseUnit = conv.baseUnit;
+      conversionFactor = conv.conversionFactor;
+    } else if (pkg) {
+      resolvedUnit = pkg.packageUnit || 'SET';
+      baseUnit = resolvedUnit;
+    }
 
     const baseAmount = itemQty * itemUnitPrice;
     const taxAmt = Number(((baseAmount * effectiveRate) / 100).toFixed(2));
@@ -506,6 +665,7 @@ export const InvoiceCreator: React.FC = () => {
         setSelectedProductId('');
         setCustomItemDesc('');
         setItemQty(1);
+        setItemUnit('NOS');
         setItemUnitPrice(0);
         return;
       }
@@ -513,11 +673,17 @@ export const InvoiceCreator: React.FC = () => {
 
     const newItem: DraftInvoiceLineItem = {
       productId: prod?.id,
-      sku: candidateInstall ? 'SVC-INSTALL' : prod?.sku,
+      packageId: pkg?.id,
+      isPackage: Boolean(pkg),
+      packageComponents: pkg?.items,
+      sku: candidateInstall ? 'SVC-INSTALL' : pkg?.sku || prod?.sku,
       description: candidateInstall ? 'Installation Charge' : customItemDesc.trim(),
       hsnCode: candidateInstall ? '9954' : itemHsn.trim(),
       quantity: itemQty,
-      unit: candidateInstall ? 'LS' : prod?.unit || 'NOS',
+      unit: resolvedUnit,
+      baseQuantity,
+      baseUnit,
+      conversionFactor,
       unitPrice: itemUnitPrice,
       taxRatePercent: effectiveRate,
       taxAmount: taxAmt,
@@ -526,8 +692,10 @@ export const InvoiceCreator: React.FC = () => {
 
     setLineItems(prev => [...prev, newItem]);
     setSelectedProductId('');
+    setSelectedPackageId('');
     setCustomItemDesc('');
     setItemQty(1);
+    setItemUnit('NOS');
     setItemUnitPrice(0);
     const fallbackRate =
       formManualGstPercent.trim() !== '' && Number.isFinite(Number(formManualGstPercent))
@@ -540,10 +708,24 @@ export const InvoiceCreator: React.FC = () => {
     setLineItems(prev => {
       const updated = prev.map((it, i) => {
         if (i !== index) return it;
-        const nextQty = patch.quantity !== undefined ? patch.quantity : it.quantity;
-        const nextPrice = patch.unitPrice !== undefined ? patch.unitPrice : it.unitPrice;
-        const nextTaxRate =
-          patch.taxRatePercent !== undefined ? patch.taxRatePercent : it.taxRatePercent;
+        const merged: DraftInvoiceLineItem = { ...it, ...patch };
+        if (merged.productId && !merged.isPackage && !isInstallationLineItem(merged)) {
+          const prod = products.find(p => p.id === merged.productId);
+          if (prod) {
+            if (patch.unit !== undefined && patch.unit !== it.unit && patch.unitPrice === undefined) {
+              const baseU = getProductBaseUnit(prod);
+              const basePrice = Number(prod.sellingPrice || prod.unitPrice || 0);
+              merged.unitPrice = computePriceForUnit(basePrice, baseU, patch.unit, prod.unitConversions);
+            }
+            const conv = convertToBaseQuantity(Number(merged.quantity || 0), merged.unit, prod);
+            merged.baseQuantity = conv.baseQty;
+            merged.baseUnit = conv.baseUnit;
+            merged.conversionFactor = conv.conversionFactor;
+          }
+        }
+        const nextQty = merged.quantity;
+        const nextPrice = merged.unitPrice;
+        const nextTaxRate = merged.taxRatePercent;
         const safeQty = Number.isFinite(Number(nextQty)) ? Number(nextQty) : 0;
         const safePrice = Number.isFinite(Number(nextPrice)) ? Math.max(0, Number(nextPrice)) : 0;
         const safeTaxRate = Number.isFinite(Number(nextTaxRate))
@@ -553,8 +735,7 @@ export const InvoiceCreator: React.FC = () => {
         const taxAmt = Number(((baseAmount * safeTaxRate) / 100).toFixed(2));
         const totalAmt = Number((baseAmount + taxAmt).toFixed(2));
         return {
-          ...it,
-          ...patch,
+          ...merged,
           quantity: safeQty,
           unitPrice: safePrice,
           taxRatePercent: safeTaxRate,
@@ -707,6 +888,27 @@ export const InvoiceCreator: React.FC = () => {
         showToast(msg, 'warning');
         return;
       }
+      if (it.productId && !it.isPackage && !isInstallationLineItem(it)) {
+        const prod = products.find(p => p.id === it.productId);
+        if (prod) {
+          const conv = convertToBaseQuantity(it.quantity, it.unit, prod);
+          if (!conv.isCompatible) {
+            const msg = `Unit "${it.unit}" is incompatible with "${prod.name}" base unit "${conv.baseUnit}".`;
+            setFormError(msg);
+            showToast(msg, 'warning');
+            return;
+          }
+          if (
+            prod.allowFractionalSale === false &&
+            Math.abs(conv.baseQty - Math.round(conv.baseQty)) > 0.0001
+          ) {
+            const msg = `Fractional sales are disabled for "${prod.name}" (base unit: ${conv.baseUnit}).`;
+            setFormError(msg);
+            showToast(msg, 'warning');
+            return;
+          }
+        }
+      }
     }
 
     // Ensure deduplicated Installation Charge item is always present once on every saved Sales Invoice
@@ -718,12 +920,27 @@ export const InvoiceCreator: React.FC = () => {
       const rate = Number.isFinite(Number(it.taxRatePercent)) ? Number(it.taxRatePercent) : 0;
       const baseAmt = qty * price;
       const tAmt = Number(((baseAmt * rate) / 100).toFixed(2));
+      let baseQuantity = it.baseQuantity ?? roundStockInternal(qty);
+      let baseUnit = it.baseUnit || it.unit;
+      let conversionFactor = it.conversionFactor ?? 1;
+      if (it.productId && !it.isPackage && !isInstallationLineItem(it)) {
+        const prod = products.find(p => p.id === it.productId);
+        if (prod) {
+          const conv = convertToBaseQuantity(qty, it.unit, prod);
+          baseQuantity = conv.baseQty;
+          baseUnit = conv.baseUnit;
+          conversionFactor = conv.conversionFactor;
+        }
+      }
       const row: InvoiceLineItem = {
         ...it,
         id: it.id || `ili-${Date.now()}-${idx}`,
         sku: isInstallationLineItem(it) ? 'SVC-INSTALL' : it.sku,
         description: isInstallationLineItem(it) ? 'Installation Charge' : it.description,
         quantity: qty,
+        baseQuantity,
+        baseUnit,
+        conversionFactor,
         unitPrice: price,
         taxRatePercent: rate,
         taxAmount: tAmt,
@@ -820,6 +1037,69 @@ export const InvoiceCreator: React.FC = () => {
       formStatus !== 'DRAFT' &&
       formStatus !== 'CANCELLED';
 
+    // Pre-submit stock validation when stock deduction applies
+    if (
+      (canDeductNow || alreadyDeducted) &&
+      formStatus !== 'DRAFT' &&
+      formStatus !== 'CANCELLED'
+    ) {
+      const requiredByProduct = new Map<string, number>();
+      const addNeed = (pid: string, qtyBase: number) => {
+        if (!pid || qtyBase <= 0) return;
+        requiredByProduct.set(pid, roundStockInternal((requiredByProduct.get(pid) || 0) + qtyBase));
+      };
+      for (const it of normalizedLineItems) {
+        if (it.isPackage && Array.isArray(it.packageComponents) && it.packageComponents.length > 0) {
+          for (const comp of it.packageComponents) {
+            const compBase = Number(comp.baseQuantity || comp.quantity || 0);
+            addNeed(comp.productId, roundStockInternal(it.quantity * compBase));
+          }
+        } else if (it.productId && !isInstallationLineItem(it)) {
+          addNeed(it.productId, Number(it.baseQuantity || it.quantity || 0));
+        }
+      }
+
+      const prevByProduct = new Map<string, number>();
+      if (alreadyDeducted && editingInvoice) {
+        const sameWh = !editingInvoice.warehouseId || !formWarehouseId || editingInvoice.warehouseId === formWarehouseId;
+        if (sameWh) {
+          for (const oldIt of editingInvoice.items || []) {
+            if (oldIt.isPackage && Array.isArray(oldIt.packageComponents)) {
+              for (const comp of oldIt.packageComponents) {
+                const cBase = Number(comp.baseQuantity || comp.quantity || 0);
+                prevByProduct.set(
+                  comp.productId,
+                  roundStockInternal((prevByProduct.get(comp.productId) || 0) + Number(oldIt.quantity || 0) * cBase)
+                );
+              }
+            } else if (oldIt.productId && !isInstallationLineItem(oldIt)) {
+              const prod = products.find(p => p.id === oldIt.productId);
+              const oldBase = oldIt.baseQuantity ?? convertToBaseQuantity(Number(oldIt.quantity || 0), oldIt.unit, prod).baseQty;
+              prevByProduct.set(
+                oldIt.productId,
+                roundStockInternal((prevByProduct.get(oldIt.productId) || 0) + Number(oldBase || 0))
+              );
+            }
+          }
+        }
+      }
+
+      for (const [pid, needed] of requiredByProduct.entries()) {
+        const prod = products.find(p => p.id === pid);
+        if (!prod) continue;
+        const baseU = getProductBaseUnit(prod);
+        const precision = prod.quantityPrecision ?? 3;
+        const availNow = getProductAvailableStock(prod, formWarehouseId);
+        const effectiveAvail = roundStockInternal(availNow + (prevByProduct.get(pid) || 0));
+        if (needed > effectiveAvail + 0.0001) {
+          const msg = `Insufficient stock for "${prod.name}" (${prod.sku}): needs ${formatStockQty(needed, precision)} ${baseU}, available ${formatStockQty(effectiveAvail, precision)} ${baseU}.`;
+          setFormError(msg);
+          showToast(msg, 'error');
+          return;
+        }
+      }
+    }
+
     const payloadInvoice: SalesInvoice & { paymentMode?: string; transactionReference?: string } = {
       id: editingInvoice ? editingInvoice.id : `inv-${Date.now()}`,
       invoiceNumber: editingInvoice
@@ -845,6 +1125,7 @@ export const InvoiceCreator: React.FC = () => {
             0
         ) || 0,
       supplyType: formSupplyType,
+      warehouseId: formWarehouseId || undefined,
       projectId: formProjectId || '',
       projectTitle: formProjectId
         ? project?.title || editingInvoice?.projectTitle || ''
@@ -1101,15 +1382,25 @@ export const InvoiceCreator: React.FC = () => {
         </div>
 
         {canManageInvoices && (
-          <button
-            id="btn-create-invoice"
-            type="button"
-            onClick={openCreateModal}
-            className="flex items-center gap-2 px-4 py-2.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-sm font-semibold shadow-xs transition-colors cursor-pointer"
-          >
-            <Plus className="w-4 h-4" />
-            Create Sales Invoice
-          </button>
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setIsPackagesModalOpen(true)}
+              className="flex items-center gap-1.5 px-3.5 py-2.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+            >
+              <Layers className="w-4 h-4" />
+              Product Packages ({productPackages.length})
+            </button>
+            <button
+              id="btn-create-invoice"
+              type="button"
+              onClick={openCreateModal}
+              className="flex items-center gap-2 px-4 py-2.5 bg-amber-500 hover:bg-amber-600 text-white rounded-xl text-sm font-semibold shadow-xs transition-colors cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Create Sales Invoice
+            </button>
+          </div>
         )}
       </div>
 
@@ -1607,33 +1898,86 @@ export const InvoiceCreator: React.FC = () => {
 
               {/* Line Items Section */}
               <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/70 space-y-4">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between flex-wrap gap-2">
                   <h4 className="text-xs font-bold text-slate-800 uppercase tracking-wider">
                     Billable Line Items ({lineItems.length})
                   </h4>
-                  <span className="text-[11px] text-slate-500">
-                    Add items below or edit rows inline in the table
-                  </span>
+                  <div className="inline-flex rounded-lg bg-slate-200/80 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setItemMode('PRODUCT');
+                        setSelectedPackageId('');
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                        itemMode === 'PRODUCT'
+                          ? 'bg-white text-slate-900 shadow-2xs'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      Product / Service
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setItemMode('PACKAGE');
+                        setSelectedProductId('');
+                      }}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                        itemMode === 'PACKAGE'
+                          ? 'bg-indigo-600 text-white shadow-2xs'
+                          : 'text-slate-600'
+                      }`}
+                    >
+                      Product Package ({productPackages.filter(p => p.isActive).length})
+                    </button>
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-                  <div className="sm:col-span-4">
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                      Choose Product (Optional)
-                    </label>
-                    <select
-                      value={selectedProductId}
-                      onChange={e => handleProductSelect(e.target.value)}
-                      className="w-full px-3 py-1.5 text-xs bg-white text-slate-900 border border-slate-300 rounded-lg"
-                    >
-                      <option value="">-- Or type manual description below --</option>
-                      {products.map(p => (
-                        <option key={p.id} value={p.id}>
-                          {p.sku} - {p.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
+                  {itemMode === 'PRODUCT' ? (
+                    <div className="sm:col-span-4">
+                      <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        Choose Product (Optional)
+                      </label>
+                      <select
+                        value={selectedProductId}
+                        onChange={e => handleProductSelect(e.target.value)}
+                        className="w-full px-3 py-1.5 text-xs bg-white text-slate-900 border border-slate-300 rounded-lg"
+                      >
+                        <option value="">-- Or type manual description below --</option>
+                        {products.map(p => {
+                          const baseU = getProductBaseUnit(p);
+                          const avail = getProductAvailableStock(p, formWarehouseId);
+                          return (
+                            <option key={p.id} value={p.id}>
+                              {p.sku} - {p.name} (Stock: {formatStockQty(avail, p.quantityPrecision ?? 3)} {baseU})
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                  ) : (
+                    <div className="sm:col-span-4">
+                      <label className="block text-[11px] font-semibold text-indigo-700 mb-1">
+                        Choose Product Package Bundle *
+                      </label>
+                      <select
+                        value={selectedPackageId}
+                        onChange={e => handlePackageSelect(e.target.value)}
+                        className="w-full px-3 py-1.5 text-xs bg-white text-slate-900 border border-indigo-300 rounded-lg"
+                      >
+                        <option value="">-- Select Active Package Bundle --</option>
+                        {productPackages
+                          .filter(pkg => pkg.isActive)
+                          .map(pkg => (
+                            <option key={pkg.id} value={pkg.id}>
+                              {pkg.sku} - {pkg.name} (Buildable: {formatStockQty(getPackageAvailableQty(pkg, formWarehouseId), 2)} {pkg.packageUnit})
+                            </option>
+                          ))}
+                      </select>
+                    </div>
+                  )}
 
                   <div className="sm:col-span-4">
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">
@@ -1641,7 +1985,7 @@ export const InvoiceCreator: React.FC = () => {
                     </label>
                     <input
                       type="text"
-                      placeholder="e.g. 540W Modules Supply or Milestone 1"
+                      placeholder="e.g. 540W Modules Supply, Package, or Milestone 1"
                       value={customItemDesc}
                       onChange={e => setCustomItemDesc(e.target.value)}
                       className="w-full px-3 py-1.5 text-xs bg-white text-slate-900 border border-slate-300 rounded-lg"
@@ -1684,21 +2028,48 @@ export const InvoiceCreator: React.FC = () => {
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-                  <div className="sm:col-span-4">
+                  <div className="sm:col-span-3">
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                       Quantity
                     </label>
                     <input
                       type="number"
                       step="any"
-                      min="0.01"
+                      min="0.0001"
                       value={itemQty}
                       onChange={e => setItemQty(Number(e.target.value))}
                       className="w-full px-3 py-1.5 text-xs bg-white text-slate-900 border border-slate-300 rounded-lg tabular-nums"
                     />
                   </div>
 
-                  <div className="sm:col-span-5">
+                  <div className="sm:col-span-3">
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Selling Unit
+                    </label>
+                    {itemMode === 'PRODUCT' && builderSelectedProduct ? (
+                      <select
+                        value={itemUnit}
+                        onChange={e => handleItemUnitChange(e.target.value)}
+                        className="w-full px-3 py-1.5 text-xs bg-white text-slate-900 border border-slate-300 rounded-lg"
+                      >
+                        {getAvailableUnitsForProduct(builderSelectedProduct).map(opt => (
+                          <option key={opt.unit} value={opt.unit}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type="text"
+                        readOnly={itemMode === 'PACKAGE'}
+                        value={itemUnit}
+                        onChange={e => setItemUnit(e.target.value)}
+                        className="w-full px-3 py-1.5 text-xs bg-white text-slate-900 border border-slate-300 rounded-lg read-only:bg-slate-100"
+                      />
+                    )}
+                  </div>
+
+                  <div className="sm:col-span-3">
                     <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                       Unit Price (₹ excl. tax)
                     </label>
@@ -1724,6 +2095,62 @@ export const InvoiceCreator: React.FC = () => {
                   </div>
                 </div>
 
+                {itemMode === 'PRODUCT' && builderSelectedProduct && builderUnitConversion && (
+                  <div className="text-[11px] px-3 py-1.5 rounded-lg bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-slate-600">
+                      Base stock equivalent:{' '}
+                      <strong className="font-mono text-slate-900">
+                        {formatStockQty(builderUnitConversion.baseQty, builderSelectedProduct.quantityPrecision ?? 3)}{' '}
+                        {builderUnitConversion.baseUnit}
+                      </strong>
+                      {!builderUnitConversion.isCompatible && (
+                        <span className="ml-2 text-rose-600 font-semibold">Incompatible unit</span>
+                      )}
+                    </span>
+                    {(() => {
+                      const avail = getProductAvailableStock(builderSelectedProduct, formWarehouseId);
+                      const ok = builderUnitConversion.baseQty <= avail + 0.0001;
+                      return (
+                        <span className={`font-mono font-semibold ${ok ? 'text-emerald-700' : 'text-rose-600'}`}>
+                          Available Stock: {formatStockQty(avail, builderSelectedProduct.quantityPrecision ?? 3)}{' '}
+                          {builderUnitConversion.baseUnit}
+                        </span>
+                      );
+                    })()}
+                  </div>
+                )}
+
+                {itemMode === 'PACKAGE' && builderSelectedPackage && (
+                  <div className="text-[11px] px-3 py-2 rounded-lg bg-indigo-50/70 border border-indigo-200 space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-semibold text-indigo-900">
+                      <span>Bundle Components ({builderSelectedPackage.items.length}) — Qty {itemQty}</span>
+                      <span className="font-mono">
+                        Max Buildable: {formatStockQty(getPackageAvailableQty(builderSelectedPackage, formWarehouseId), 2)} {builderSelectedPackage.packageUnit}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-2 text-[10px] text-indigo-800">
+                      {builderSelectedPackage.items.map((comp, cIdx) => {
+                        const prod = products.find(p => p.id === comp.productId);
+                        const avail = getProductAvailableStock(prod, formWarehouseId);
+                        const need = roundStockInternal(itemQty * Number(comp.baseQuantity || comp.quantity || 0));
+                        const short = need > avail + 0.0001;
+                        return (
+                          <span
+                            key={`${comp.productId}-${cIdx}`}
+                            className={`px-2 py-0.5 rounded border ${
+                              short
+                                ? 'bg-rose-50 border-rose-200 text-rose-700'
+                                : 'bg-white border-indigo-200 text-indigo-800'
+                            }`}
+                          >
+                            {comp.productName}: {formatStockQty(need, 3)} {comp.baseUnit || comp.unit} (Avail: {formatStockQty(avail, 3)})
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
                 {/* Inline-Editable Items List Table */}
                 <div className="border border-slate-200 rounded-lg overflow-x-auto bg-white">
                   <table className="w-full text-left text-xs">
@@ -1731,7 +2158,7 @@ export const InvoiceCreator: React.FC = () => {
                       <tr>
                         <th className="p-2.5 min-w-[180px]">Item Description</th>
                         <th className="p-2.5 text-center w-24">HSN</th>
-                        <th className="p-2.5 text-center w-24">Qty</th>
+                        <th className="p-2.5 text-center w-36">Qty / Unit</th>
                         <th className="p-2.5 text-right w-28">Unit Price (₹)</th>
                         <th className="p-2.5 text-center w-24">GST %</th>
                         <th className="p-2.5 text-right w-24">Tax (₹)</th>
@@ -1742,6 +2169,17 @@ export const InvoiceCreator: React.FC = () => {
                     <tbody className="divide-y divide-slate-100">
                       {lineItems.map((it, idx) => {
                         const isInstallRow = isInstallationLineItem(it);
+                        const rowProduct =
+                          it.productId && !it.isPackage && !isInstallRow
+                            ? products.find(p => p.id === it.productId)
+                            : undefined;
+                        const rowUnitOptions = rowProduct
+                          ? getAvailableUnitsForProduct(rowProduct)
+                          : [];
+                        const showBaseHint =
+                          rowProduct &&
+                          it.baseUnit &&
+                          it.unit.toUpperCase() !== it.baseUnit.toUpperCase();
                         return (
                         <tr
                           key={it.id || idx}
@@ -1766,6 +2204,20 @@ export const InvoiceCreator: React.FC = () => {
                                 </span>
                               )}
                             </div>
+                            {it.isPackage && (
+                              <div className="mt-1 space-y-0.5">
+                                <span className="inline-block text-[10px] font-bold px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                  Package Bundle
+                                </span>
+                                {Array.isArray(it.packageComponents) && it.packageComponents.length > 0 && (
+                                  <div className="text-[10px] text-slate-500">
+                                    {it.packageComponents
+                                      .map(c => `${formatStockQty(Number(it.quantity || 0) * Number(c.quantity || 0), 3)} ${c.unit} ${c.productName}`)
+                                      .join(' • ')}
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </td>
                           <td className="p-2">
                             <input
@@ -1782,17 +2234,41 @@ export const InvoiceCreator: React.FC = () => {
                               <input
                                 type="number"
                                 step="any"
-                                min="0.01"
+                                min="0.0001"
                                 value={it.quantity}
                                 onChange={e =>
                                   handleUpdateLineItem(idx, {
                                     quantity: Number(e.target.value)
                                   })
                                 }
-                                className="w-14 px-1.5 py-1 text-center font-bold text-slate-700 border border-slate-200 rounded bg-white tabular-nums"
+                                className="w-16 px-1.5 py-1 text-center font-bold text-slate-700 border border-slate-200 rounded bg-white tabular-nums"
                               />
-                              <span className="text-[10px] text-slate-500">{it.unit}</span>
+                              {rowProduct ? (
+                                <select
+                                  value={it.unit}
+                                  onChange={e =>
+                                    handleUpdateLineItem(idx, { unit: e.target.value })
+                                  }
+                                  className="px-1.5 py-1 text-[11px] border border-slate-200 rounded bg-white"
+                                >
+                                  {!rowUnitOptions.some(o => o.unit === it.unit) && (
+                                    <option value={it.unit}>{it.unit}</option>
+                                  )}
+                                  {rowUnitOptions.map(opt => (
+                                    <option key={opt.unit} value={opt.unit}>
+                                      {opt.unit}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : (
+                                <span className="text-[10px] text-slate-500">{it.unit}</span>
+                              )}
                             </div>
+                            {showBaseHint && it.baseQuantity != null && (
+                              <div className="text-[10px] text-slate-500 font-mono text-center mt-0.5">
+                                = {formatStockQty(it.baseQuantity, rowProduct.quantityPrecision ?? 3)} {it.baseUnit}
+                              </div>
+                            )}
                           </td>
                           <td className="p-2 text-right">
                             <input
@@ -1922,26 +2398,47 @@ export const InvoiceCreator: React.FC = () => {
                 </div>
               </div>
 
-              {/* Stock Synchronization Option */}
-              <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-xl p-3 flex items-start gap-3">
-                <input
-                  type="checkbox"
-                  id="chk-deduct-stock"
-                  checked={editingInvoice?.stockDeducted ? true : formDeductStock}
-                  disabled={Boolean(editingInvoice?.stockDeducted)}
-                  onChange={e => setFormDeductStock(e.target.checked)}
-                  className="mt-0.5 rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4 disabled:opacity-60"
-                />
-                <label htmlFor="chk-deduct-stock" className="text-xs text-slate-700 select-none">
-                  <span className="font-bold block text-emerald-900">
+              {/* Stock Synchronization & Dispatch Warehouse Option */}
+              <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-3">
+                  <input
+                    type="checkbox"
+                    id="chk-deduct-stock"
+                    checked={editingInvoice?.stockDeducted ? true : formDeductStock}
+                    disabled={Boolean(editingInvoice?.stockDeducted)}
+                    onChange={e => setFormDeductStock(e.target.checked)}
+                    className="mt-0.5 rounded text-emerald-600 focus:ring-emerald-500 w-4 h-4 disabled:opacity-60"
+                  />
+                  <label htmlFor="chk-deduct-stock" className="text-xs text-slate-700 select-none">
+                    <span className="font-bold block text-emerald-900">
+                      {editingInvoice?.stockDeducted
+                        ? 'Inventory Stock Deducted (Auto-Synced on Edit)'
+                        : 'Deduct items from Inventory Stock upon Invoice Issuance'}
+                    </span>
                     {editingInvoice?.stockDeducted
-                      ? 'Inventory Stock Already Deducted'
-                      : 'Deduct items from Inventory Stock upon Invoice Issuance'}
-                  </span>
-                  {editingInvoice?.stockDeducted
-                    ? 'Stock movements were already recorded for this invoice. Editing fields will not deduct inventory a second time.'
-                    : 'Automatically updates product on-hand quantities and records an INVOICE_SALE stock movement in the audit ledger.'}
-                </label>
+                      ? 'Modifying quantities reverses prior deductions and deducts updated quantities atomically.'
+                      : 'Automatically deducts fractional base quantities and bundle components in the audit ledger.'}
+                  </label>
+                </div>
+                {warehouses.length > 0 && (
+                  <div className="sm:w-64 shrink-0">
+                    <label className="block text-[10px] font-bold text-emerald-900 uppercase mb-1">
+                      Dispatch Warehouse
+                    </label>
+                    <select
+                      value={formWarehouseId}
+                      onChange={e => setFormWarehouseId(e.target.value)}
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-emerald-300 rounded-lg"
+                    >
+                      <option value="">-- Default / Auto Warehouse --</option>
+                      {warehouses.map(w => (
+                        <option key={w.id} value={w.id}>
+                          {w.name} ({w.code}){w.isDefault ? ' ★' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
 
               {/* Settlement Cash/Bank Account when saving as PAID or PARTIAL */}
@@ -2843,6 +3340,15 @@ export const InvoiceCreator: React.FC = () => {
             setFormProjectId(createdProject.id);
           }
           showToast(`Customer "${createdCustomer.name}" saved & selected`, 'success');
+        }}
+      />
+
+      <ProductPackagesModal
+        isOpen={isPackagesModalOpen}
+        onClose={() => setIsPackagesModalOpen(false)}
+        onChanged={() => {
+          storageService.fetchProductPackagesAsync().catch(() => null);
+          triggerRefresh();
         }}
       />
     </div>

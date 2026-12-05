@@ -6,6 +6,14 @@ import { apiClient } from '../../services/apiClient';
 import { PurchaseOrder, PurchaseLineItem, Vendor, ProductItem, SolarProject, BankAccount, VendorBillAttachment } from '../../types/solar';
 import { validatePOLineItem, validatePOLineItems, validatePurchaseOrder } from '../../services/validation';
 import {
+  computePriceForUnit,
+  convertToBaseQuantity,
+  formatStockQty,
+  getAvailableUnitsForProduct,
+  getProductBaseUnit,
+  roundStockInternal
+} from '../../utils/units';
+import {
   ShoppingCart,
   Plus,
   Search,
@@ -91,6 +99,7 @@ export const PurchaseOrderEntry: React.FC = () => {
   const [lineItems, setLineItems] = useState<PurchaseLineItem[]>([]);
   const [selectedProductId, setSelectedProductId] = useState('');
   const [itemQty, setItemQty] = useState<number>(10);
+  const [itemUnit, setItemUnit] = useState<string>('NOS');
   const [itemUnitPrice, setItemUnitPrice] = useState<number>(0);
   const [itemTaxRate, setItemTaxRate] = useState<number>(12);
 
@@ -200,6 +209,8 @@ export const PurchaseOrderEntry: React.FC = () => {
 
     const prod = products.find(p => p.id === prodId);
     if (prod) {
+      const baseU = getProductBaseUnit(prod);
+      setItemUnit(baseU);
       setItemUnitPrice(prod.unitPrice);
       const prodGst =
         prod.gstRate !== undefined && prod.gstRate !== null && Number.isFinite(Number(prod.gstRate))
@@ -212,6 +223,30 @@ export const PurchaseOrderEntry: React.FC = () => {
     }
   };
 
+  const selectedLineProduct = useMemo(
+    () => products.find(p => p.id === selectedProductId),
+    [products, selectedProductId]
+  );
+
+  const selectedLineUnitOptions = useMemo(
+    () => getAvailableUnitsForProduct(selectedLineProduct),
+    [selectedLineProduct]
+  );
+
+  const handleLineUnitChange = (nextUnit: string) => {
+    setItemUnit(nextUnit);
+    if (selectedLineProduct) {
+      const baseU = getProductBaseUnit(selectedLineProduct);
+      const nextPrice = computePriceForUnit(
+        selectedLineProduct.unitPrice,
+        baseU,
+        nextUnit,
+        selectedLineProduct.unitConversions
+      );
+      setItemUnitPrice(nextPrice);
+    }
+  };
+
   const handleAddLineItem = () => {
     setLineItemError('');
     if (!selectedProductId) {
@@ -219,7 +254,7 @@ export const PurchaseOrderEntry: React.FC = () => {
       showToast('Please select a product from catalog', 'warning');
       return;
     }
-    if (itemQty <= 0 || itemUnitPrice <= 0) {
+    if (!Number.isFinite(itemQty) || itemQty <= 0 || !Number.isFinite(itemUnitPrice) || itemUnitPrice <= 0) {
       setLineItemError('Quantity and Unit Price must be greater than 0.');
       showToast('Quantity and Unit Price must be greater than 0', 'warning');
       return;
@@ -248,9 +283,12 @@ export const PurchaseOrderEntry: React.FC = () => {
       return;
     }
 
-    const baseAmount = itemQty * itemUnitPrice;
-    const taxAmt = Number(((baseAmount * itemTaxRate) / 100).toFixed(2));
-    const totalAmt = Number((baseAmount + taxAmt).toFixed(2));
+    const chosenUnit = (itemUnit || getProductBaseUnit(prod)).trim().toUpperCase();
+    const conv = convertToBaseQuantity(itemQty, chosenUnit, prod);
+    const cleanQty = roundStockInternal(itemQty);
+    const baseAmount = round2(cleanQty * itemUnitPrice);
+    const taxAmt = round2((baseAmount * itemTaxRate) / 100);
+    const totalAmt = round2(baseAmount + taxAmt);
 
     const newItem: PurchaseLineItem = {
       id: `poi-${Date.now()}-${lineItems.length}`,
@@ -258,16 +296,19 @@ export const PurchaseOrderEntry: React.FC = () => {
       productName: prod.name,
       sku: prod.sku,
       category: prod.category,
-      orderedQuantity: itemQty,
+      orderedQuantity: cleanQty,
       receivedQuantity: 0,
-      pendingQuantity: itemQty,
+      pendingQuantity: cleanQty,
       rejectedQuantity: 0,
-      unit: prod.unit,
+      unit: chosenUnit,
+      baseQuantity: conv.baseQty,
+      baseUnit: conv.baseUnit,
+      conversionFactor: conv.conversionFactor,
       unitPrice: itemUnitPrice,
       taxPercent: itemTaxRate,
       taxAmount: taxAmt,
       totalAmount: totalAmt,
-      quantity: itemQty,
+      quantity: cleanQty,
       taxRatePercent: itemTaxRate,
       totalPrice: totalAmt
     };
@@ -275,6 +316,7 @@ export const PurchaseOrderEntry: React.FC = () => {
     setLineItems(prev => [...prev, newItem]);
     setSelectedProductId('');
     setItemQty(10);
+    setItemUnit('NOS');
     setItemUnitPrice(0);
     setItemTaxRate(12);
     setLineItemError('');
@@ -287,14 +329,14 @@ export const PurchaseOrderEntry: React.FC = () => {
   };
 
   const formSubtotal = useMemo(() => {
-    return lineItems.reduce((acc, it) => acc + it.orderedQuantity * it.unitPrice, 0);
+    return round2(lineItems.reduce((acc, it) => acc + it.orderedQuantity * it.unitPrice, 0));
   }, [lineItems]);
 
   const formTaxTotal = useMemo(() => {
-    return lineItems.reduce((acc, it) => acc + it.taxAmount, 0);
+    return round2(lineItems.reduce((acc, it) => acc + it.taxAmount, 0));
   }, [lineItems]);
 
-  const formGrandTotal = formSubtotal + formTaxTotal;
+  const formGrandTotal = round2(formSubtotal + formTaxTotal);
 
   const handleSavePO = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -746,7 +788,7 @@ export const PurchaseOrderEntry: React.FC = () => {
                     <td className="p-3.5 whitespace-nowrap min-w-[140px]">
                       <div className="flex items-center justify-between text-[11px] mb-1">
                         <span className="font-bold text-slate-800 font-mono">
-                          {totalReceived} / {totalOrdered} Units
+                          {formatStockQty(totalReceived, 4)} / {formatStockQty(totalOrdered, 4)} Units
                         </span>
                         <span className="font-semibold text-slate-500 font-mono text-[10px]">
                           {percent}%
@@ -829,7 +871,7 @@ export const PurchaseOrderEntry: React.FC = () => {
                           title="Record arrival of next delivery batch"
                         >
                           <Truck className="w-3 h-3 text-amber-600" />
-                          Receive Balance ({totalPending} left)
+                          Receive Balance ({formatStockQty(totalPending, 4)} left)
                         </button>
                       ) : (
                         <button
@@ -1062,7 +1104,7 @@ export const PurchaseOrderEntry: React.FC = () => {
                           >
                             {isAlreadyAdded
                               ? `[Already in PO] ${p.sku} - ${p.name}`
-                              : `${p.sku} - ${p.name} (Stock: ${p.currentStock})`}
+                              : `${p.sku} - ${p.name} (Stock: ${formatStockQty(p.currentStock, p.quantityPrecision)} ${getProductBaseUnit(p)})`}
                           </option>
                         );
                       })}
@@ -1075,11 +1117,34 @@ export const PurchaseOrderEntry: React.FC = () => {
                     </label>
                     <input
                       type="number"
-                      min="1"
+                      min="0.0001"
+                      step="any"
                       value={itemQty}
                       onChange={e => setItemQty(Number(e.target.value))}
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg font-mono"
                     />
+                  </div>
+
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Purchase Unit
+                    </label>
+                    <select
+                      value={itemUnit}
+                      disabled={!selectedLineProduct}
+                      onChange={e => handleLineUnitChange(e.target.value)}
+                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-lg disabled:bg-slate-100"
+                    >
+                      {!selectedLineProduct ? (
+                        <option value="NOS">NOS</option>
+                      ) : (
+                        selectedLineUnitOptions.map(u => (
+                          <option key={u.unit} value={u.unit}>
+                            {u.label}
+                          </option>
+                        ))
+                      )}
+                    </select>
                   </div>
 
                   <div className="sm:col-span-2">
@@ -1089,9 +1154,10 @@ export const PurchaseOrderEntry: React.FC = () => {
                     <input
                       type="number"
                       min="0"
+                      step="any"
                       value={itemUnitPrice}
                       onChange={e => setItemUnitPrice(Number(e.target.value))}
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg font-mono"
                     />
                   </div>
 
@@ -1114,17 +1180,30 @@ export const PurchaseOrderEntry: React.FC = () => {
                         ))}
                     </select>
                   </div>
+                </div>
 
-                  <div className="sm:col-span-2">
-                    <button
-                      type="button"
-                      onClick={handleAddLineItem}
-                      className="w-full py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-xs font-bold transition-colors flex items-center justify-center gap-1"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      Add Item
-                    </button>
-                  </div>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  {selectedLineProduct ? (() => {
+                    const conv = convertToBaseQuantity(itemQty, itemUnit, selectedLineProduct);
+                    return (
+                      <span className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg">
+                        On GRN Receipt: Adds{' '}
+                        <strong className="font-mono">
+                          +{formatStockQty(conv.baseQty, 4)} {conv.baseUnit}
+                        </strong>{' '}
+                        to inventory (factor {conv.conversionFactor})
+                      </span>
+                    );
+                  })() : <span />}
+
+                  <button
+                    type="button"
+                    onClick={handleAddLineItem}
+                    className="px-4 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-xs font-bold transition-colors flex items-center justify-center gap-1 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add Item
+                  </button>
                 </div>
 
                 {/* Line Item Validation Error Banner */}
@@ -1156,7 +1235,12 @@ export const PurchaseOrderEntry: React.FC = () => {
                             <span className="text-[10px] text-slate-400 font-mono">{it.sku}</span>
                           </td>
                           <td className="p-2.5 text-center font-bold text-slate-700">
-                            {it.orderedQuantity} {it.unit}
+                            <div>{formatStockQty(it.orderedQuantity, 4)} {it.unit}</div>
+                            {it.baseUnit && it.baseUnit !== it.unit && it.baseQuantity != null && (
+                              <span className="text-[10px] font-normal text-amber-700 font-mono">
+                                ({formatStockQty(it.baseQuantity, 4)} {it.baseUnit})
+                              </span>
+                            )}
                           </td>
                           <td className="p-2.5 text-right font-mono text-slate-600">
                             ₹{it.unitPrice.toLocaleString('en-IN')}

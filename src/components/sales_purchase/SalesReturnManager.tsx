@@ -1,15 +1,19 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useApp } from '../../context/AppContext';
+import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
 import {
   SalesReturn,
+  SalesReturnMode,
   SalesReturnTargetType,
   SalesReturnSettlementMode,
   SalesInvoice,
   VendorSalesInvoice,
   Warehouse,
-  BankAccount
+  BankAccount,
+  ProductPackageItem
 } from '../../types/solar';
+import { formatStockQty, roundStockInternal } from '../../utils/units';
 import {
   RotateCcw,
   Plus,
@@ -23,17 +27,34 @@ import {
   Boxes,
   FileText,
   Printer,
-  Loader2
+  Loader2,
+  ShieldAlert,
+  Package,
+  Calculator
 } from 'lucide-react';
 
 const round2 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
-const round3 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 1000) / 1000;
 const formatINR = (n: number) =>
   `₹${round2(n).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+const RETURN_REASON_CATEGORIES = [
+  'Damaged / Defective Material',
+  'Price Revision / Discount',
+  'GST Rate / Tax Correction',
+  'Billing Overcharge Adjustment',
+  'Cash / Volume Rebate',
+  'Shortage / Specification Mismatch',
+  'Other'
+];
 
 interface DraftReturnLine {
   key: string;
   productId?: string;
+  packageId?: string;
+  isPackage?: boolean;
+  packageComponents?: ProductPackageItem[];
+  baseUnit?: string;
+  conversionFactor?: number;
   description: string;
   hsnCode: string;
   unit: string;
@@ -47,7 +68,11 @@ interface DraftReturnLine {
 
 export const SalesReturnManager: React.FC = () => {
   const { refreshTrigger, triggerRefresh, showToast } = useApp();
+  const { currentUser } = useAuth();
   const [syncTick, setSyncTick] = useState(0);
+
+  const roleNorm = String(currentUser?.role || '').trim().toUpperCase();
+  const canFinancialAdjust = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'ACCOUNTS MANAGER'].includes(roleNorm);
 
   const [returnsList, setReturnsList] = useState<SalesReturn[]>(() => storageService.getSalesReturns());
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
@@ -67,11 +92,15 @@ export const SalesReturnManager: React.FC = () => {
   // Form state
   const today = new Date().toISOString().slice(0, 10);
   const [targetType, setTargetType] = useState<SalesReturnTargetType>('CUSTOMER_INVOICE');
+  const [returnMode, setReturnMode] = useState<SalesReturnMode>('PRODUCT_ONLY');
   const [selectedInvoiceId, setSelectedInvoiceId] = useState('');
   const [returnDate, setReturnDate] = useState(today);
+  const [reasonCategory, setReasonCategory] = useState('Damaged / Defective Material');
   const [reason, setReason] = useState('Damaged / Defective Material');
   const [warehouseId, setWarehouseId] = useState('');
   const [restockInventory, setRestockInventory] = useState(true);
+  const [adjustmentSubtotal, setAdjustmentSubtotal] = useState<number>(0);
+  const [adjustmentGstRate, setAdjustmentGstRate] = useState<number>(0);
   const [settlementMode, setSettlementMode] = useState<SalesReturnSettlementMode>('CREDIT_NOTE');
   const [refundAmount, setRefundAmount] = useState<number>(0);
   const [bankAccountId, setBankAccountId] = useState('');
@@ -192,10 +221,12 @@ export const SalesReturnManager: React.FC = () => {
         .filter(r => r.targetType === type && r.invoiceId === invId && String(r.status || 'POSTED').toUpperCase() !== 'REVERSED')
         .forEach(r => {
           (r.items || []).forEach(li => {
-            const key = li.productId
-              ? `pid:${li.productId}`
-              : `desc:${String(li.description || '').trim().toLowerCase()}`;
-            prevByKey.set(key, round3((prevByKey.get(key) || 0) + Number(li.quantity || 0)));
+            const key = li.packageId
+              ? `pkg:${li.packageId}`
+              : li.productId
+                ? `pid:${li.productId}`
+                : `desc:${String(li.description || '').trim().toLowerCase()}`;
+            prevByKey.set(key, roundStockInternal((prevByKey.get(key) || 0) + Number(li.quantity || 0)));
           });
         });
 
@@ -204,19 +235,27 @@ export const SalesReturnManager: React.FC = () => {
       const fallbackGst = invSub > 0 ? round2((invTax / invSub) * 100) : 18;
 
       const lines: DraftReturnLine[] = (inv.items || []).map((it: any, idx: number) => {
-        const origQty = Number(it.quantity || 0);
-        const key = it.productId
-          ? `pid:${it.productId}`
-          : `desc:${String(it.description || '').trim().toLowerCase()}`;
+        const origQty = roundStockInternal(Number(it.quantity || 0));
+        const key = it.packageId
+          ? `pkg:${it.packageId}`
+          : it.productId
+            ? `pid:${it.productId}`
+            : `desc:${String(it.description || '').trim().toLowerCase()}`;
         const prevQty = prevByKey.get(key) || 0;
-        const maxReturnable = round3(Math.max(0, origQty - prevQty));
+        const maxReturnable = roundStockInternal(Math.max(0, origQty - prevQty));
         const origRate = Number(it.rate ?? it.unitPrice ?? 0);
         const origTaxable = Number(it.taxableAmount ?? origQty * origRate);
         const effectiveRate = origQty > 0 ? round2(origTaxable / origQty) : round2(origRate);
         const gstRate = Number(it.gstRate ?? it.taxRatePercent ?? fallbackGst);
+        const isPkg = Boolean(it.isPackage || it.packageId);
         return {
           key: `${key}-${idx}`,
           productId: it.productId || undefined,
+          packageId: it.packageId || undefined,
+          isPackage: isPkg,
+          packageComponents: Array.isArray(it.packageComponents) ? it.packageComponents : undefined,
+          baseUnit: String(it.baseUnit || it.unit || 'NOS'),
+          conversionFactor: isPkg ? 1 : (Number(it.conversionFactor || 1) || 1),
           description: String(it.description || 'Item'),
           hsnCode: String(it.hsnCode || ''),
           unit: String(it.unit || 'Nos'),
@@ -236,8 +275,12 @@ export const SalesReturnManager: React.FC = () => {
   const handleOpenCreate = () => {
     setFormError('');
     setReturnDate(today);
+    setReturnMode('PRODUCT_ONLY');
+    setReasonCategory('Damaged / Defective Material');
     setReason('Damaged / Defective Material');
     setRestockInventory(true);
+    setAdjustmentSubtotal(0);
+    setAdjustmentGstRate(0);
     setSettlementMode('CREDIT_NOTE');
     setRefundAmount(0);
     setNotes('');
@@ -256,6 +299,8 @@ export const SalesReturnManager: React.FC = () => {
     setFormError('');
     setSettlementMode('CREDIT_NOTE');
     setRefundAmount(0);
+    setAdjustmentSubtotal(0);
+    setAdjustmentGstRate(0);
     buildDraftLinesForInvoice(targetType, invId);
   };
 
@@ -265,33 +310,94 @@ export const SalesReturnManager: React.FC = () => {
     setDraftLines([]);
     setSettlementMode('CREDIT_NOTE');
     setRefundAmount(0);
+    setAdjustmentSubtotal(0);
+    setAdjustmentGstRate(0);
     setFormError('');
+  };
+
+  const handleReturnModeChange = (nextMode: SalesReturnMode) => {
+    if (nextMode !== 'PRODUCT_ONLY' && !canFinancialAdjust) return;
+    setFormError('');
+    setReturnMode(nextMode);
+    if (nextMode === 'FINANCIAL_ONLY') {
+      setRestockInventory(false);
+    } else if (returnMode === 'FINANCIAL_ONLY') {
+      setRestockInventory(true);
+    }
+    if (nextMode === 'PRODUCT_ONLY') {
+      setAdjustmentSubtotal(0);
+      setAdjustmentGstRate(0);
+    } else if (reasonCategory === 'Damaged / Defective Material' && nextMode === 'FINANCIAL_ONLY') {
+      setReasonCategory('Price Revision / Discount');
+      setReason('Price Revision / Discount');
+    }
   };
 
   // Live GST & Total calculations mirroring backend
   const computedSummary = useMemo(() => {
-    let subtotal = 0;
-    let cgstAmount = 0;
-    let sgstAmount = 0;
-    let igstAmount = 0;
+    let productSubtotal = 0;
+    let productCgst = 0;
+    let productSgst = 0;
+    let productIgst = 0;
     const itemBreakdowns = draftLines.map(line => {
-      const qty = Math.max(0, Math.min(line.maxReturnable, Number(line.quantity || 0)));
+      const qty =
+        returnMode === 'FINANCIAL_ONLY'
+          ? 0
+          : roundStockInternal(Math.max(0, Math.min(line.maxReturnable, Number(line.quantity || 0))));
       const taxable = round2(qty * line.rate);
       const tax = round2((taxable * line.gstRate) / 100);
       const igst = invoiceMeta.isInterState ? tax : 0;
       const cgst = invoiceMeta.isInterState ? 0 : round2(tax / 2);
       const sgst = invoiceMeta.isInterState ? 0 : round2(tax - cgst);
       const total = round2(taxable + tax);
-      subtotal = round2(subtotal + taxable);
-      cgstAmount = round2(cgstAmount + cgst);
-      sgstAmount = round2(sgstAmount + sgst);
-      igstAmount = round2(igstAmount + igst);
+      productSubtotal = round2(productSubtotal + taxable);
+      productCgst = round2(productCgst + cgst);
+      productSgst = round2(productSgst + sgst);
+      productIgst = round2(productIgst + igst);
       return { taxable, cgst, sgst, igst, tax, total, qty };
     });
+    const productTaxAmount = round2(productCgst + productSgst + productIgst);
+    const productTotalAmount = round2(productSubtotal + productTaxAmount);
+
+    const isFin = returnMode === 'FINANCIAL_ONLY' || returnMode === 'COMBINED';
+    const adjSubtotal = isFin ? round2(Math.max(0, Number(adjustmentSubtotal || 0))) : 0;
+    const effGstRate = isFin ? Math.max(0, Number(adjustmentGstRate || 0)) : 0;
+    const adjTaxRaw = round2((adjSubtotal * effGstRate) / 100);
+    const adjIgst = invoiceMeta.isInterState ? adjTaxRaw : 0;
+    const adjCgst = invoiceMeta.isInterState ? 0 : round2(adjTaxRaw / 2);
+    const adjSgst = invoiceMeta.isInterState ? 0 : round2(adjTaxRaw - adjCgst);
+    const adjTaxAmount = round2(adjCgst + adjSgst + adjIgst);
+    const adjTotalAmount = round2(adjSubtotal + adjTaxAmount);
+
+    const subtotal = round2(productSubtotal + adjSubtotal);
+    const cgstAmount = round2(productCgst + adjCgst);
+    const sgstAmount = round2(productSgst + adjSgst);
+    const igstAmount = round2(productIgst + adjIgst);
     const taxAmount = round2(cgstAmount + sgstAmount + igstAmount);
     const totalAmount = round2(subtotal + taxAmount);
-    return { subtotal, cgstAmount, sgstAmount, igstAmount, taxAmount, totalAmount, itemBreakdowns };
-  }, [draftLines, invoiceMeta.isInterState]);
+
+    return {
+      productSubtotal,
+      productCgst,
+      productSgst,
+      productIgst,
+      productTaxAmount,
+      productTotalAmount,
+      adjSubtotal,
+      adjCgst,
+      adjSgst,
+      adjIgst,
+      adjTaxAmount,
+      adjTotalAmount,
+      subtotal,
+      cgstAmount,
+      sgstAmount,
+      igstAmount,
+      taxAmount,
+      totalAmount,
+      itemBreakdowns
+    };
+  }, [draftLines, invoiceMeta.isInterState, returnMode, adjustmentSubtotal, adjustmentGstRate]);
 
   const maxRefundAllowed = useMemo(() => {
     return round2(Math.min(computedSummary.totalAmount, invoiceMeta.netPaid));
@@ -314,24 +420,47 @@ export const SalesReturnManager: React.FC = () => {
       setFormError('Please select a source invoice.');
       return;
     }
-    const itemsToSubmit = draftLines
-      .filter(l => Number(l.quantity || 0) > 0)
-      .map(l => ({
-        productId: l.productId || undefined,
-        description: l.description,
-        quantity: round3(Number(l.quantity))
-      }));
+    if (returnMode !== 'PRODUCT_ONLY' && !canFinancialAdjust) {
+      setFormError('Only Admin or Accountant roles can issue Financial / GST Adjustment credit notes.');
+      return;
+    }
 
-    if (itemsToSubmit.length === 0) {
+    const itemsToSubmit =
+      returnMode === 'FINANCIAL_ONLY'
+        ? []
+        : draftLines
+            .filter(l => Number(l.quantity || 0) > 0)
+            .map(l => ({
+              productId: l.productId || undefined,
+              packageId: l.packageId || undefined,
+              isPackage: Boolean(l.isPackage),
+              packageComponents: l.packageComponents,
+              description: l.description,
+              quantity: roundStockInternal(Number(l.quantity)),
+              conversionFactor: l.conversionFactor,
+              baseUnit: l.baseUnit
+            }));
+
+    if (returnMode === 'PRODUCT_ONLY' && itemsToSubmit.length === 0) {
       setFormError('Enter return quantity greater than 0 for at least one line item.');
       return;
     }
+    if (returnMode === 'FINANCIAL_ONLY' && computedSummary.adjTotalAmount <= 0) {
+      setFormError('Enter a Financial / GST Adjustment amount greater than zero.');
+      return;
+    }
+    if (returnMode === 'COMBINED' && itemsToSubmit.length === 0 && computedSummary.adjTotalAmount <= 0) {
+      setFormError('Specify returned products or a financial/GST adjustment greater than zero.');
+      return;
+    }
     if (computedSummary.totalAmount <= 0) {
-      setFormError('Return total must be greater than zero.');
+      setFormError('Return / Credit Note total must be greater than zero.');
       return;
     }
     if (computedSummary.totalAmount > invoiceMeta.remainingValue + 0.05) {
-      setFormError(`Return value (${formatINR(computedSummary.totalAmount)}) exceeds remaining invoice value (${formatINR(invoiceMeta.remainingValue)}).`);
+      setFormError(
+        `Credit Note total (${formatINR(computedSummary.totalAmount)}) exceeds remaining invoice value (${formatINR(invoiceMeta.remainingValue)}).`
+      );
       return;
     }
     if (settlementMode === 'BANK_REFUND') {
@@ -354,12 +483,20 @@ export const SalesReturnManager: React.FC = () => {
     try {
       const res = await storageService.createSalesReturnAsync({
         targetType,
+        returnMode,
+        reasonCategory,
         invoiceId: selectedInvoice.id,
         returnDate,
-        reason: reason.trim() || 'Sales Return',
+        reason: reason.trim() || reasonCategory || 'Sales Return',
         warehouseId: wh?.id || '',
         warehouseName: wh?.name || '',
-        restockInventory,
+        restockInventory: returnMode === 'FINANCIAL_ONLY' ? false : restockInventory,
+        adjustmentSubtotal: computedSummary.adjSubtotal,
+        adjustmentGstRate: returnMode === 'PRODUCT_ONLY' ? 0 : Math.max(0, Number(adjustmentGstRate || 0)),
+        adjustmentCgstAmount: computedSummary.adjCgst,
+        adjustmentSgstAmount: computedSummary.adjSgst,
+        adjustmentIgstAmount: computedSummary.adjIgst,
+        adjustmentTaxAmount: computedSummary.adjTaxAmount,
         settlementMode,
         refundAmount: settlementMode === 'BANK_REFUND' ? round2(refundAmount) : 0,
         bankAccountId: settlementMode === 'BANK_REFUND' ? bankAccountId : undefined,
@@ -535,12 +672,31 @@ export const SalesReturnManager: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filteredReturns.map(sr => (
+              {filteredReturns.map(sr => {
+                const srMode = String(sr.returnMode || 'PRODUCT_ONLY').toUpperCase();
+                return (
                 <tr key={sr.id} className="hover:bg-slate-50/70 transition-colors">
                   <td className="p-3.5 font-mono font-bold text-amber-700 whitespace-nowrap">
                     <button onClick={() => setViewingReturn(sr)} className="hover:underline text-left">
                       {sr.returnNumber}
                     </button>
+                    <div className="mt-1">
+                      <span
+                        className={`text-[10px] font-sans font-bold px-1.5 py-0.5 rounded border ${
+                          srMode === 'FINANCIAL_ONLY'
+                            ? 'bg-purple-50 text-purple-700 border-purple-200'
+                            : srMode === 'COMBINED'
+                              ? 'bg-indigo-50 text-indigo-700 border-indigo-200'
+                              : 'bg-slate-100 text-slate-600 border-slate-200'
+                        }`}
+                      >
+                        {srMode === 'FINANCIAL_ONLY'
+                          ? 'Financial / GST'
+                          : srMode === 'COMBINED'
+                            ? 'Combined'
+                            : 'Product Return'}
+                      </span>
+                    </div>
                   </td>
                   <td className="p-3.5 text-slate-600 whitespace-nowrap">{sr.returnDate}</td>
                   <td className="p-3.5 whitespace-nowrap">
@@ -551,20 +707,34 @@ export const SalesReturnManager: React.FC = () => {
                   </td>
                   <td className="p-3.5">
                     <div className="font-bold text-slate-800">{sr.partyName}</div>
-                    {sr.reason && <div className="text-[10px] text-slate-400 truncate max-w-[200px]">{sr.reason}</div>}
+                    {sr.reasonCategory && (
+                      <div className="text-[10px] font-semibold text-slate-500 truncate max-w-[200px]">{sr.reasonCategory}</div>
+                    )}
+                    {sr.reason && sr.reason !== sr.reasonCategory && (
+                      <div className="text-[10px] text-slate-400 truncate max-w-[200px]">{sr.reason}</div>
+                    )}
                   </td>
                   <td className="p-3.5 text-center">
-                    <div className="font-mono font-semibold text-slate-700">{(sr.items || []).length} line(s)</div>
-                    <span
-                      className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
-                        sr.restockInventory
-                          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                          : 'bg-slate-100 text-slate-600 border-slate-200'
-                      }`}
-                    >
-                      <Boxes className="w-2.5 h-2.5" />
-                      {sr.restockInventory ? 'Restocked' : 'No Restock'}
-                    </span>
+                    {srMode === 'FINANCIAL_ONLY' ? (
+                      <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full border bg-purple-50 text-purple-700 border-purple-200">
+                        <Calculator className="w-2.5 h-2.5" />
+                        No Stock Impact
+                      </span>
+                    ) : (
+                      <>
+                        <div className="font-mono font-semibold text-slate-700">{(sr.items || []).length} line(s)</div>
+                        <span
+                          className={`inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
+                            sr.restockInventory
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-slate-100 text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          <Boxes className="w-2.5 h-2.5" />
+                          {sr.restockInventory ? 'Restocked' : 'No Restock'}
+                        </span>
+                      </>
+                    )}
                   </td>
                   <td className="p-3.5 text-right font-mono text-slate-600 whitespace-nowrap">
                     <div>{formatINR(sr.subtotal)}</div>
@@ -612,7 +782,8 @@ export const SalesReturnManager: React.FC = () => {
                     </div>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
               {filteredReturns.length === 0 && (
                 <tr>
                   <td colSpan={9} className="p-8 text-center text-slate-400 italic">
@@ -653,6 +824,58 @@ export const SalesReturnManager: React.FC = () => {
                   <span>{formError}</span>
                 </div>
               )}
+
+              {/* Return Mode Selector */}
+              <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-xs font-bold text-slate-700 uppercase tracking-wider">Return / Credit Note Mode *</label>
+                  {!canFinancialAdjust && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 border border-amber-200">
+                      <ShieldAlert className="w-3 h-3" />
+                      Financial / GST Adjustment requires Admin or Accountant role
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {([
+                    {
+                      id: 'PRODUCT_ONLY' as SalesReturnMode,
+                      title: 'Product Return',
+                      desc: 'Return invoiced items / packages & restock inventory',
+                      restricted: false
+                    },
+                    {
+                      id: 'FINANCIAL_ONLY' as SalesReturnMode,
+                      title: 'Financial / GST Adjustment',
+                      desc: 'Credit note for rate, discount, or GST difference (no stock change)',
+                      restricted: !canFinancialAdjust
+                    },
+                    {
+                      id: 'COMBINED' as SalesReturnMode,
+                      title: 'Combined (Product + Adjustment)',
+                      desc: 'Return items with additional financial/GST credit adjustment',
+                      restricted: !canFinancialAdjust
+                    }
+                  ]).map(m => (
+                    <button
+                      key={m.id}
+                      type="button"
+                      disabled={m.restricted}
+                      onClick={() => handleReturnModeChange(m.id)}
+                      className={`text-left p-2.5 rounded-xl border transition-colors ${
+                        returnMode === m.id
+                          ? 'bg-amber-50 border-amber-400 text-slate-900 shadow-2xs'
+                          : m.restricted
+                            ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed opacity-60'
+                            : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="text-xs font-bold">{m.title}</div>
+                      <div className="text-[10px] text-slate-500 mt-0.5 leading-snug">{m.desc}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
 
               {/* Source Type & Invoice Picker */}
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -698,7 +921,7 @@ export const SalesReturnManager: React.FC = () => {
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Return Date *</label>
                   <input
@@ -710,13 +933,31 @@ export const SalesReturnManager: React.FC = () => {
                   />
                 </div>
                 <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Reason Category *</label>
+                  <select
+                    value={reasonCategory}
+                    onChange={e => {
+                      const nextCat = e.target.value;
+                      setReasonCategory(nextCat);
+                      if (!reason.trim() || RETURN_REASON_CATEGORIES.includes(reason)) {
+                        setReason(nextCat);
+                      }
+                    }}
+                    className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
+                  >
+                    {RETURN_REASON_CATEGORIES.map(cat => (
+                      <option key={cat} value={cat}>{cat}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Return Reason *</label>
                   <input
                     type="text"
                     required
                     value={reason}
                     onChange={e => setReason(e.target.value)}
-                    placeholder="e.g. Damaged transit / Wrong spec"
+                    placeholder="e.g. Damaged transit / Rate correction"
                     className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
                   />
                 </div>
@@ -725,7 +966,7 @@ export const SalesReturnManager: React.FC = () => {
                   <select
                     value={warehouseId}
                     onChange={e => setWarehouseId(e.target.value)}
-                    disabled={!restockInventory}
+                    disabled={!restockInventory || returnMode === 'FINANCIAL_ONLY'}
                     className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl disabled:opacity-50"
                   >
                     <option value="">-- Default Hub --</option>
@@ -736,8 +977,17 @@ export const SalesReturnManager: React.FC = () => {
                 </div>
               </div>
 
-              {/* Line Items Table */}
-              {selectedInvoice && (
+              {/* Line Items Table or Financial-Only Banner */}
+              {selectedInvoice && returnMode === 'FINANCIAL_ONLY' && (
+                <div className="flex items-center gap-2.5 p-3.5 rounded-xl bg-purple-50 border border-purple-200 text-purple-900 text-xs">
+                  <Calculator className="w-4 h-4 text-purple-600 shrink-0" />
+                  <div>
+                    <strong>Financial / GST Adjustment only</strong> — zero inventory quantity movement. Remaining returnable invoice balance: <span className="font-mono font-bold">{formatINR(invoiceMeta.remainingValue)}</span> ({invoiceMeta.isInterState ? 'Inter-State IGST' : 'Intra-State CGST+SGST'}).
+                  </div>
+                </div>
+              )}
+
+              {selectedInvoice && returnMode !== 'FINANCIAL_ONLY' && (
                 <div className="border border-slate-200 rounded-xl overflow-hidden">
                   <div className="bg-slate-50 px-4 py-2.5 border-b border-slate-200 flex items-center justify-between">
                     <span className="text-xs font-bold text-slate-700 uppercase tracking-wider">
@@ -773,12 +1023,34 @@ export const SalesReturnManager: React.FC = () => {
                           return (
                             <tr key={line.key}>
                               <td className="p-2.5 font-medium text-slate-800">
-                                <div>{line.description}</div>
-                                {line.hsnCode && <span className="text-[10px] text-slate-400 font-mono">HSN: {line.hsnCode}</span>}
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span>{line.description}</span>
+                                  {line.isPackage && (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
+                                      <Package className="w-2.5 h-2.5" />
+                                      Package Bundle
+                                    </span>
+                                  )}
+                                </div>
+                                {line.hsnCode && <span className="text-[10px] text-slate-400 font-mono block">HSN: {line.hsnCode}</span>}
+                                {line.conversionFactor && line.conversionFactor !== 1 && line.baseUnit && Number(line.quantity || 0) > 0 && (
+                                  <span className="text-[10px] text-emerald-700 font-mono block">
+                                    Base stock restock: {formatStockQty(Number(line.quantity) * line.conversionFactor, 4)} {line.baseUnit}
+                                  </span>
+                                )}
+                                {line.isPackage && Array.isArray(line.packageComponents) && line.packageComponents.length > 0 && Number(line.quantity || 0) > 0 && (
+                                  <div className="text-[10px] text-indigo-700 mt-0.5 space-y-0.5">
+                                    {line.packageComponents.map((comp, cIdx) => (
+                                      <div key={cIdx}>
+                                        ↳ Restock {formatStockQty(Number(line.quantity) * Number(comp.quantity || 0), 4)} {comp.unit} × {comp.productName}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
                               </td>
-                              <td className="p-2.5 text-center font-mono">{line.originalQuantity} {line.unit}</td>
-                              <td className="p-2.5 text-center font-mono text-slate-500">{line.previouslyReturned}</td>
-                              <td className="p-2.5 text-center font-mono font-bold text-amber-700">{line.maxReturnable}</td>
+                              <td className="p-2.5 text-center font-mono">{formatStockQty(line.originalQuantity, 4)} {line.unit}</td>
+                              <td className="p-2.5 text-center font-mono text-slate-500">{formatStockQty(line.previouslyReturned, 4)}</td>
+                              <td className="p-2.5 text-center font-mono font-bold text-amber-700">{formatStockQty(line.maxReturnable, 4)}</td>
                               <td className="p-2.5">
                                 <input
                                   type="number"
@@ -789,7 +1061,7 @@ export const SalesReturnManager: React.FC = () => {
                                   value={line.quantity}
                                   onChange={e => {
                                     const raw = Number(e.target.value);
-                                    const clamped = Number.isFinite(raw) ? Math.max(0, Math.min(line.maxReturnable, raw)) : 0;
+                                    const clamped = Number.isFinite(raw) ? roundStockInternal(Math.max(0, Math.min(line.maxReturnable, raw))) : 0;
                                     setDraftLines(prev => prev.map((it, i) => (i === idx ? { ...it, quantity: clamped } : it)));
                                   }}
                                   className="w-full px-2 py-1 text-center font-mono font-bold border border-slate-300 rounded-lg"
@@ -809,17 +1081,99 @@ export const SalesReturnManager: React.FC = () => {
                 </div>
               )}
 
+              {/* Financial & GST Adjustment Panel */}
+              {selectedInvoice && (returnMode === 'FINANCIAL_ONLY' || returnMode === 'COMBINED') && (
+                <div className="bg-purple-50/70 border border-purple-200 rounded-xl p-4 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-purple-900 uppercase tracking-wider">
+                      <Calculator className="w-4 h-4 text-purple-600" />
+                      Financial & GST Amount Adjustment
+                    </div>
+                    <span className="text-[11px] font-semibold text-purple-700">
+                      {invoiceMeta.isInterState ? 'Inter-State Supply (IGST)' : 'Intra-State Supply (CGST + SGST)'}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">Taxable Adjustment Amount (₹) *</label>
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={adjustmentSubtotal}
+                        onChange={e => {
+                          const v = Number(e.target.value);
+                          setAdjustmentSubtotal(Number.isFinite(v) ? Math.max(0, v) : 0);
+                        }}
+                        className="w-full px-3 py-2 text-xs font-mono font-bold bg-white border border-purple-300 rounded-lg"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-bold text-slate-700 mb-1">GST Rate (%) *</label>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="number"
+                          min={0}
+                          max={100}
+                          step="0.01"
+                          value={adjustmentGstRate}
+                          onChange={e => {
+                            const v = Number(e.target.value);
+                            setAdjustmentGstRate(Number.isFinite(v) ? Math.max(0, Math.min(100, v)) : 0);
+                          }}
+                          className="w-24 px-2.5 py-2 text-xs font-mono font-bold bg-white border border-purple-300 rounded-lg"
+                        />
+                        <div className="flex flex-wrap gap-1">
+                          {[0, 5, 12, 18, 28].map(r => (
+                            <button
+                              key={r}
+                              type="button"
+                              onClick={() => setAdjustmentGstRate(r)}
+                              className={`px-2 py-1 text-[10px] font-bold rounded-md border ${
+                                adjustmentGstRate === r
+                                  ? 'bg-purple-700 text-white border-purple-700'
+                                  : 'bg-white text-purple-700 border-purple-200 hover:bg-purple-100'
+                              }`}
+                            >
+                              {r}%
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                    <div className="bg-white rounded-lg border border-purple-200 px-3 py-2 text-xs space-y-1">
+                      <div className="flex justify-between text-slate-600">
+                        <span>{invoiceMeta.isInterState ? 'Adj. IGST:' : 'Adj. CGST + SGST:'}</span>
+                        <span className="font-mono font-semibold text-purple-700">
+                          {invoiceMeta.isInterState
+                            ? formatINR(computedSummary.adjIgst)
+                            : `${formatINR(computedSummary.adjCgst)} + ${formatINR(computedSummary.adjSgst)}`}
+                        </span>
+                      </div>
+                      <div className="flex justify-between font-bold text-slate-900 border-t border-slate-100 pt-1">
+                        <span>Adjustment Total:</span>
+                        <span className="font-mono text-purple-800">{formatINR(computedSummary.adjTotalAmount)}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Inventory Restock & Settlement */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 bg-slate-50 p-4 rounded-xl border border-slate-200">
                 <div className="space-y-3">
-                  <label className="flex items-center gap-2.5 cursor-pointer">
+                  <label className={`flex items-center gap-2.5 ${returnMode === 'FINANCIAL_ONLY' ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer'}`}>
                     <input
                       type="checkbox"
-                      checked={restockInventory}
+                      disabled={returnMode === 'FINANCIAL_ONLY'}
+                      checked={returnMode === 'FINANCIAL_ONLY' ? false : restockInventory}
                       onChange={e => setRestockInventory(e.target.checked)}
                       className="rounded border-slate-300 text-amber-500 focus:ring-amber-500"
                     />
-                    <span className="text-xs font-bold text-slate-800">Restock returned goods back into Inventory</span>
+                    <span className="text-xs font-bold text-slate-800">
+                      Restock returned goods back into Inventory
+                      {returnMode === 'FINANCIAL_ONLY' && ' (Disabled in Financial-Only mode)'}
+                    </span>
                   </label>
 
                   <div>
@@ -902,6 +1256,18 @@ export const SalesReturnManager: React.FC = () => {
                   <div className="font-bold text-slate-800 uppercase tracking-wider text-[11px] border-b border-slate-100 pb-2">
                     Credit Note GST & Total Preview
                   </div>
+                  {returnMode === 'COMBINED' && (
+                    <>
+                      <div className="flex justify-between text-slate-600">
+                        <span>Product Return (incl. GST):</span>
+                        <span className="font-mono font-semibold">{formatINR(computedSummary.productTotalAmount)}</span>
+                      </div>
+                      <div className="flex justify-between text-purple-700">
+                        <span>Financial / GST Adjustment:</span>
+                        <span className="font-mono font-semibold">{formatINR(computedSummary.adjTotalAmount)}</span>
+                      </div>
+                    </>
+                  )}
                   <div className="flex justify-between text-slate-600">
                     <span>Taxable Subtotal:</span>
                     <span className="font-mono font-semibold">{formatINR(computedSummary.subtotal)}</span>
@@ -1014,9 +1380,23 @@ export const SalesReturnManager: React.FC = () => {
                   </span>
                 </div>
                 <div>
+                  <span className="text-slate-400 block">Return Mode</span>
+                  <span className="font-bold text-slate-800">
+                    {viewingReturn.returnMode === 'FINANCIAL_ONLY'
+                      ? 'Financial / GST Adjustment'
+                      : viewingReturn.returnMode === 'COMBINED'
+                        ? 'Combined (Product + Adjustment)'
+                        : 'Product Return'}
+                  </span>
+                </div>
+                <div>
                   <span className="text-slate-400 block">Inventory</span>
                   <span className="font-bold text-slate-800">
-                    {viewingReturn.restockInventory ? `Restocked (${viewingReturn.warehouseName || 'Default Hub'})` : 'Not Restocked'}
+                    {viewingReturn.returnMode === 'FINANCIAL_ONLY'
+                      ? 'Zero Stock Movement'
+                      : viewingReturn.restockInventory
+                        ? `Restocked (${viewingReturn.warehouseName || 'Default Hub'})`
+                        : 'Not Restocked'}
                   </span>
                 </div>
                 {viewingReturn.bankAccountName && (
@@ -1027,39 +1407,84 @@ export const SalesReturnManager: React.FC = () => {
                 )}
                 <div>
                   <span className="text-slate-400 block">Reason</span>
-                  <span className="font-semibold text-slate-800">{viewingReturn.reason || '-'}</span>
+                  <span className="font-semibold text-slate-800">
+                    {viewingReturn.reasonCategory && viewingReturn.reasonCategory !== viewingReturn.reason
+                      ? `${viewingReturn.reasonCategory} — ${viewingReturn.reason || ''}`
+                      : viewingReturn.reason || viewingReturn.reasonCategory || '-'}
+                  </span>
                 </div>
               </div>
 
-              <div className="border border-slate-200 rounded-xl overflow-hidden">
-                <table className="w-full text-left">
-                  <thead className="bg-slate-100 text-slate-600 font-semibold border-b border-slate-200">
-                    <tr>
-                      <th className="p-2.5">Description</th>
-                      <th className="p-2.5 text-center">Qty Returned</th>
-                      <th className="p-2.5 text-right">Rate</th>
-                      <th className="p-2.5 text-right">Taxable</th>
-                      <th className="p-2.5 text-right">GST</th>
-                      <th className="p-2.5 text-right">Total</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {(viewingReturn.items || []).map((it, idx) => (
-                      <tr key={it.id || idx}>
-                        <td className="p-2.5 font-medium text-slate-800">{it.description}</td>
-                        <td className="p-2.5 text-center font-mono">{it.quantity} {it.unit || 'Nos'}</td>
-                        <td className="p-2.5 text-right font-mono">{formatINR(it.rate)}</td>
-                        <td className="p-2.5 text-right font-mono">{formatINR(it.taxableAmount)}</td>
-                        <td className="p-2.5 text-right font-mono text-purple-700">{formatINR(it.taxAmount)}</td>
-                        <td className="p-2.5 text-right font-mono font-bold">{formatINR(it.totalAmount)}</td>
+              {(viewingReturn.items || []).length > 0 && (
+                <div className="border border-slate-200 rounded-xl overflow-hidden">
+                  <table className="w-full text-left">
+                    <thead className="bg-slate-100 text-slate-600 font-semibold border-b border-slate-200">
+                      <tr>
+                        <th className="p-2.5">Description</th>
+                        <th className="p-2.5 text-center">Qty Returned</th>
+                        <th className="p-2.5 text-right">Rate</th>
+                        <th className="p-2.5 text-right">Taxable</th>
+                        <th className="p-2.5 text-right">GST</th>
+                        <th className="p-2.5 text-right">Total</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {(viewingReturn.items || []).map((it, idx) => (
+                        <tr key={it.id || idx}>
+                          <td className="p-2.5 font-medium text-slate-800">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span>{it.description}</span>
+                              {it.isPackage && (
+                                <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-bold">
+                                  Package Bundle
+                                </span>
+                              )}
+                            </div>
+                            {it.conversionFactor && it.conversionFactor !== 1 && it.baseUnit && (
+                              <div className="text-[10px] text-emerald-700 font-mono">
+                                Base qty: {formatStockQty(it.baseQuantity ?? Number(it.quantity) * it.conversionFactor, 4)} {it.baseUnit}
+                              </div>
+                            )}
+                            {it.isPackage && Array.isArray(it.packageComponents) && it.packageComponents.length > 0 && (
+                              <div className="text-[10px] text-indigo-700 mt-0.5 space-y-0.5">
+                                {it.packageComponents.map((comp, cIdx) => (
+                                  <div key={cIdx}>
+                                    ↳ {formatStockQty(Number(it.quantity) * Number(comp.quantity || 0), 4)} {comp.unit} × {comp.productName}
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                          <td className="p-2.5 text-center font-mono">{formatStockQty(it.quantity, 4)} {it.unit || 'Nos'}</td>
+                          <td className="p-2.5 text-right font-mono">{formatINR(it.rate)}</td>
+                          <td className="p-2.5 text-right font-mono">{formatINR(it.taxableAmount)}</td>
+                          <td className="p-2.5 text-right font-mono text-purple-700">{formatINR(it.taxAmount)}</td>
+                          <td className="p-2.5 text-right font-mono font-bold">{formatINR(it.totalAmount)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
 
               <div className="flex justify-end">
-                <div className="w-full sm:w-72 bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-1.5">
+                <div className="w-full sm:w-80 bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-1.5">
+                  {(Number(viewingReturn.adjustmentTotalAmount || 0) > 0 || viewingReturn.returnMode !== 'PRODUCT_ONLY') && (
+                    <div className="pb-2 mb-1.5 border-b border-slate-200 space-y-1">
+                      <div className="flex justify-between text-slate-600">
+                        <span>Product Return Value:</span>
+                        <span className="font-mono font-semibold">{formatINR(viewingReturn.productTotalAmount || 0)}</span>
+                      </div>
+                      <div className="flex justify-between text-purple-700">
+                        <span>Financial Adjustment (Taxable):</span>
+                        <span className="font-mono font-semibold">{formatINR(viewingReturn.adjustmentSubtotal || 0)}</span>
+                      </div>
+                      <div className="flex justify-between text-purple-700">
+                        <span>Financial Adjustment (GST):</span>
+                        <span className="font-mono font-semibold">{formatINR(viewingReturn.adjustmentTaxAmount || 0)}</span>
+                      </div>
+                    </div>
+                  )}
                   <div className="flex justify-between">
                     <span className="text-slate-500">Taxable Subtotal:</span>
                     <span className="font-mono font-semibold">{formatINR(viewingReturn.subtotal)}</span>

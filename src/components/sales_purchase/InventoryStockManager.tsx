@@ -3,6 +3,7 @@ import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
 import { ProductItem, StockMovement, Warehouse } from '../../types/solar';
+import { formatStockQty, getProductBaseUnit, roundStockInternal } from '../../utils/units';
 import {
   Boxes,
   Search,
@@ -203,8 +204,8 @@ export const InventoryStockManager: React.FC = () => {
     if (!fromWh || !toWh) return;
 
     const availableStock = getProductStockInWarehouse(prod, transferFromWhId);
-    if (availableStock < transferQty) {
-      setTransferError(`Insufficient stock in ${fromWh.name}. Available: ${availableStock} ${prod.unit}`);
+    if (availableStock + 1e-9 < transferQty) {
+      setTransferError(`Insufficient stock in ${fromWh.name}. Available: ${formatStockQty(availableStock, prod.quantityPrecision)} ${getProductBaseUnit(prod)}`);
       return;
     }
 
@@ -214,12 +215,12 @@ export const InventoryStockManager: React.FC = () => {
         prod.id,
         fromWh.id,
         toWh.id,
-        transferQty,
+        roundStockInternal(transferQty),
         transferNotes,
         currentUser?.name || 'Logistics Coordinator'
       );
       triggerRefresh();
-      showToast(`Transferred ${transferQty} ${prod.unit} from ${fromWh.name} to ${toWh.name}`, 'success');
+      showToast(`Transferred ${formatStockQty(transferQty, prod.quantityPrecision)} ${getProductBaseUnit(prod)} from ${fromWh.name} to ${toWh.name}`, 'success');
       setIsTransferModalOpen(false);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Stock transfer failed';
@@ -261,7 +262,7 @@ export const InventoryStockManager: React.FC = () => {
             </div>
           </div>
           <div className="text-xl font-bold text-blue-700 mt-2 font-mono">
-            {inventoryMetrics.totalUnits.toLocaleString('en-IN')} Units
+            {formatStockQty(inventoryMetrics.totalUnits, 3)} Units
           </div>
           <span className="text-[11px] text-blue-600 font-semibold mt-1 block">
             Modules, inverters, cables & hardware
@@ -436,9 +437,9 @@ export const InventoryStockManager: React.FC = () => {
                                   <span
                                     key={w.id}
                                     className="px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded text-[10px] font-mono"
-                                    title={`${w.name}: ${stockInWh} ${p.unit}`}
+                                    title={`${w.name}: ${formatStockQty(stockInWh, p.quantityPrecision)} ${getProductBaseUnit(p)}`}
                                   >
-                                    {w.code}: {stockInWh}
+                                    {w.code}: {formatStockQty(stockInWh, p.quantityPrecision)}
                                   </span>
                                 );
                               })}
@@ -452,7 +453,7 @@ export const InventoryStockManager: React.FC = () => {
                             isLow ? 'text-rose-600' : 'text-slate-900'
                           }`}
                         >
-                          {currentStockInTarget} {p.unit}
+                          {formatStockQty(currentStockInTarget, p.quantityPrecision)} {getProductBaseUnit(p)}
                         </span>
                         {/* Mini visual gauge */}
                         <div className="w-16 bg-slate-100 h-1.5 rounded-full mx-auto mt-1 overflow-hidden">
@@ -465,7 +466,7 @@ export const InventoryStockManager: React.FC = () => {
                         </div>
                       </td>
                       <td className="p-3.5 text-center font-mono text-slate-500">
-                        {p.minStockThreshold} {p.unit}
+                        {formatStockQty(p.minStockThreshold, p.quantityPrecision)} {getProductBaseUnit(p)}
                       </td>
                       <td className="p-3.5 text-right font-mono text-slate-700">
                         ₹{itemValuation.toLocaleString('en-IN')}
@@ -608,14 +609,26 @@ export const InventoryStockManager: React.FC = () => {
                         </td>
                         <td className="p-3.5 text-center font-mono font-bold">
                           <span className={isPositive ? 'text-emerald-700' : 'text-rose-700'}>
-                            {isPositive ? `+${m.quantity}` : m.quantity}
+                            {isPositive ? `+${formatStockQty(m.quantity, 4)}` : formatStockQty(m.quantity, 4)} {m.unit || ''}
                           </span>
+                          {m.enteredUnit &&
+                            m.enteredQuantity != null &&
+                            m.enteredUnit.trim().toUpperCase() !== String(m.unit || '').trim().toUpperCase() && (
+                              <span className="block text-[10px] font-normal text-amber-700">
+                                ({formatStockQty(m.enteredQuantity, 4)} {m.enteredUnit} × {m.conversionFactor || 1})
+                              </span>
+                            )}
                         </td>
                         <td className="p-3.5 text-center font-mono font-semibold text-slate-800">
-                          {m.balanceAfter}
+                          {formatStockQty(m.balanceAfter, 4)} {m.unit || ''}
                         </td>
                         <td className="p-3.5 font-mono text-amber-700 font-bold whitespace-nowrap">
-                          {m.referenceNumber || 'MANUAL-ADJ'}
+                          <div>{m.referenceNumber || 'MANUAL-ADJ'}</div>
+                          {m.packageName && (
+                            <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-[10px] font-sans font-semibold text-amber-800">
+                              Pkg: {m.packageName}
+                            </span>
+                          )}
                         </td>
                         <td className="p-3.5 text-slate-600">
                           <div>{m.notes}</div>
@@ -689,17 +702,18 @@ export const InventoryStockManager: React.FC = () => {
                   ))}
                 </select>
                 <span className="text-[11px] text-slate-500 block mt-1">
-                  Current Stock at this facility: <strong>{getProductStockInWarehouse(adjustingProduct, adjustWarehouseId)} {adjustingProduct.unit}</strong>
+                  Current Stock at this facility: <strong>{formatStockQty(getProductStockInWarehouse(adjustingProduct, adjustWarehouseId), adjustingProduct.quantityPrecision)} {getProductBaseUnit(adjustingProduct)}</strong>
                 </span>
               </div>
 
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  New Physical On-Hand Count ({adjustingProduct.unit}) *
+                  New Physical On-Hand Count ({getProductBaseUnit(adjustingProduct)}) *
                 </label>
                 <input
                   type="number"
                   min="0"
+                  step="any"
                   required
                   value={newCount}
                   onChange={e => setNewCount(Number(e.target.value))}
@@ -794,7 +808,7 @@ export const InventoryStockManager: React.FC = () => {
                   <option value="">-- Choose Equipment SKU --</option>
                   {products.map(p => (
                     <option key={p.id} value={p.id}>
-                      {p.sku} - {p.name} (Total: {p.currentStock} {p.unit})
+                      {p.sku} - {p.name} (Total: {formatStockQty(p.currentStock, p.quantityPrecision)} {getProductBaseUnit(p)})
                     </option>
                   ))}
                 </select>
@@ -818,11 +832,15 @@ export const InventoryStockManager: React.FC = () => {
                       </option>
                     ))}
                   </select>
-                  {transferProductId && (
-                    <span className="text-[11px] text-slate-500 block mt-1">
-                      Available: <strong>{getProductStockInWarehouse(products.find(p => p.id === transferProductId)!, transferFromWhId)} units</strong>
-                    </span>
-                  )}
+                  {transferProductId && (() => {
+                    const tp = products.find(p => p.id === transferProductId);
+                    if (!tp) return null;
+                    return (
+                      <span className="text-[11px] text-slate-500 block mt-1">
+                        Available: <strong>{formatStockQty(getProductStockInWarehouse(tp, transferFromWhId), tp.quantityPrecision)} {getProductBaseUnit(tp)}</strong>
+                      </span>
+                    );
+                  })()}
                 </div>
 
                 <div>
@@ -847,14 +865,15 @@ export const InventoryStockManager: React.FC = () => {
               {/* Quantity */}
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
-                  Transfer Quantity *
+                  Transfer Quantity ({getProductBaseUnit(products.find(p => p.id === transferProductId))}) *
                 </label>
                 <input
                   type="number"
-                  min="1"
+                  min="0.0001"
+                  step="any"
                   required
                   value={transferQty}
-                  onChange={e => setTransferQty(Math.max(1, Number(e.target.value)))}
+                  onChange={e => setTransferQty(Math.max(0, Number(e.target.value)))}
                   className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl font-mono"
                 />
               </div>

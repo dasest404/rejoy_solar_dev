@@ -1,4 +1,5 @@
 import type {
+  ProductPackageItem,
   VendorSalesDiscountType,
   VendorSalesLineItem,
   VendorSalesSupplyType
@@ -140,10 +141,16 @@ export function determineVendorSupplyType(params: {
 export interface LineItemDraftInput {
   id?: string;
   productId?: string;
+  packageId?: string;
+  isPackage?: boolean;
+  packageComponents?: ProductPackageItem[];
   description: string;
   hsnCode?: string;
   quantity: number;
   unit?: string;
+  baseQuantity?: number;
+  baseUnit?: string;
+  conversionFactor?: number;
   rate: number;
   discountType?: VendorSalesDiscountType;
   discountValue?: number;
@@ -192,10 +199,16 @@ export function computeVendorSalesLineItem(
   return {
     id: input.id || `vsli-${Date.now()}-${Math.floor(Math.random() * 10000)}`,
     productId: input.productId || undefined,
+    packageId: input.packageId || undefined,
+    isPackage: Boolean(input.isPackage) || Boolean(input.packageId),
+    packageComponents: Array.isArray(input.packageComponents) ? input.packageComponents : undefined,
     description: String(input.description || '').trim(),
     hsnCode: String(input.hsnCode || '').trim(),
     quantity,
     unit: String(input.unit || 'NOS').trim() || 'NOS',
+    baseQuantity: input.baseQuantity,
+    baseUnit: input.baseUnit,
+    conversionFactor: input.conversionFactor,
     rate,
     discountType,
     discountValue,

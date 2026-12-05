@@ -906,7 +906,27 @@ export type ProductCategory =
   | 'General'
   | 'Other';
 
-export type ProductUnit = 'NOS' | 'SETS' | 'METERS' | 'KG' | 'ROLLS' | 'PACKS';
+export type ProductUnit =
+  | 'NOS'
+  | 'PIECE'
+  | 'SETS'
+  | 'SET'
+  | 'METERS'
+  | 'METER'
+  | 'CENTIMETER'
+  | 'KG'
+  | 'GRAM'
+  | 'LITRE'
+  | 'MILLILITRE'
+  | 'BOX'
+  | 'ROLLS'
+  | 'PACKS'
+  | (string & {});
+
+export interface ProductUnitConversionItem {
+  unit: string;
+  factorToBase: number;
+}
 
 export interface ProductItem {
   id: string;
@@ -918,6 +938,11 @@ export interface ProductItem {
   specification: string;
   specifications?: string;
   unit: ProductUnit;
+  baseUnit?: string;
+  allowedSellingUnits?: string[];
+  unitConversions?: ProductUnitConversionItem[];
+  quantityPrecision?: number;
+  allowFractionalSale?: boolean;
   hsnCode: string;
   gstRate?: number;
   unitPrice: number; // Standard purchase cost (₹)
@@ -934,6 +959,43 @@ export interface ProductItem {
   status?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ProductPackageItem {
+  id?: string;
+  packageId?: string;
+  lineOrder?: number;
+  productId: string;
+  productName: string;
+  sku: string;
+  quantity: number;
+  unit: string;
+  baseQuantity: number;
+  baseUnit?: string;
+  conversionFactor?: number;
+  unitCost: number;
+  lineCost: number;
+  availableStock?: number;
+}
+
+export interface ProductPackage {
+  id: string;
+  sku: string;
+  name: string;
+  description?: string;
+  category?: string;
+  packageUnit: string;
+  sellingPrice: number;
+  gstRate: number;
+  hsnCode?: string;
+  computedCost: number;
+  isActive: boolean;
+  notes?: string;
+  items: ProductPackageItem[];
+  maxBuildableQty?: number;
+  createdBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export type VendorCategory =
@@ -997,6 +1059,9 @@ export interface PurchaseLineItem {
   taxPercent: number;
   taxAmount: number;
   totalAmount: number;
+  baseQuantity?: number;
+  baseUnit?: string;
+  conversionFactor?: number;
 
   notes?: string;
 
@@ -1134,11 +1199,17 @@ export type InvoiceStatus = 'DRAFT' | 'ISSUED' | 'PARTIAL' | 'PAID' | 'CANCELLED
 export interface InvoiceLineItem {
   id: string;
   productId?: string;
+  packageId?: string;
+  isPackage?: boolean;
+  packageComponents?: ProductPackageItem[];
   sku?: string;
   description: string;
   hsnCode: string;
   quantity: number;
   unit: string;
+  baseQuantity?: number;
+  baseUnit?: string;
+  conversionFactor?: number;
   unitPrice: number;
   taxRatePercent: number;
   taxAmount: number;
@@ -1188,6 +1259,7 @@ export interface SalesInvoice {
   einvoiceStatus?: 'NOT_GENERATED' | 'GENERATED' | 'CANCELLED' | string;
   ewayBillNumber?: string;
   ewayBillDetails?: any;
+  warehouseId?: string;
   deductStock: boolean;
   stockDeducted: boolean;
   createdAt: string;
@@ -1201,10 +1273,16 @@ export type VendorSalesDiscountType = 'PERCENT' | 'FLAT';
 export interface VendorSalesLineItem {
   id: string;
   productId?: string;
+  packageId?: string;
+  isPackage?: boolean;
+  packageComponents?: ProductPackageItem[];
   description: string;
   hsnCode: string;
   quantity: number;
   unit: string;
+  baseQuantity?: number;
+  baseUnit?: string;
+  conversionFactor?: number;
   rate: number;
   discountType: VendorSalesDiscountType;
   discountValue: number;
@@ -1271,6 +1349,7 @@ export interface VendorSalesInvoice {
   balanceAmount: number;
   bankAccountId?: string;
   bankAccountName?: string;
+  warehouseId?: string;
   status: VendorSalesInvoiceStatus;
   payments: VendorSalesPaymentEntry[];
   createdBy?: string;
@@ -1281,15 +1360,22 @@ export interface VendorSalesInvoice {
 
 export type SalesReturnTargetType = 'CUSTOMER_INVOICE' | 'VENDOR_INVOICE';
 export type SalesReturnSettlementMode = 'CREDIT_NOTE' | 'BANK_REFUND';
+export type SalesReturnMode = 'PRODUCT_ONLY' | 'FINANCIAL_ONLY' | 'COMBINED';
 
 export interface SalesReturnLineItem {
   id?: string;
   productId?: string | null;
+  packageId?: string | null;
+  isPackage?: boolean;
+  packageComponents?: ProductPackageItem[];
   description: string;
   hsnCode?: string;
   originalQuantity?: number;
   quantity: number;
   unit?: string;
+  baseQuantity?: number;
+  baseUnit?: string;
+  conversionFactor?: number;
   rate: number;
   gstRate?: number;
   taxRatePercent?: number;
@@ -1304,6 +1390,8 @@ export interface SalesReturnLineItem {
 export interface SalesReturn {
   id: string;
   returnNumber: string;
+  returnMode?: SalesReturnMode;
+  reasonCategory?: string;
   targetType: SalesReturnTargetType;
   invoiceId: string;
   invoiceNumber: string;
@@ -1321,6 +1409,15 @@ export interface SalesReturn {
   refundAmount: number;
   bankAccountId?: string;
   bankAccountName?: string;
+  productSubtotal?: number;
+  productTaxAmount?: number;
+  productTotalAmount?: number;
+  adjustmentSubtotal?: number;
+  adjustmentCgstAmount?: number;
+  adjustmentSgstAmount?: number;
+  adjustmentIgstAmount?: number;
+  adjustmentTaxAmount?: number;
+  adjustmentTotalAmount?: number;
   subtotal: number;
   cgstAmount: number;
   sgstAmount: number;
@@ -1403,6 +1500,7 @@ export type StockMovementType =
   | 'BOM_ALLOCATION'
   | 'BOM_DISPATCH'
   | 'INVOICE_SALE'
+  | 'PACKAGE_SALE'
   | 'SALES_RETURN'
   | 'ADJUSTMENT'
   | 'WAREHOUSE_TRANSFER'
@@ -1415,8 +1513,14 @@ export interface StockMovement {
   productName: string;
   sku: string;
   movementType: StockMovementType;
-  quantity: number; // positive (inflow) or negative (outflow)
+  quantity: number; // positive (inflow) or negative (outflow) in baseUnit
   balanceAfter: number;
+  unit?: string;
+  enteredQuantity?: number;
+  enteredUnit?: string;
+  conversionFactor?: number;
+  packageId?: string;
+  packageName?: string;
   warehouseId?: string;
   warehouseName?: string;
   targetWarehouseId?: string;
