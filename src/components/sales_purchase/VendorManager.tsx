@@ -157,14 +157,17 @@ export const VendorManager: React.FC = () => {
         ? editingVendor.vendorCode
         : `VND-${String(vendors.length + 1).padStart(3, '0')}`,
       name: formName.trim(),
+      companyName: editingVendor?.companyName || formName.trim(),
       contactPerson: formContactPerson.trim(),
       email: formEmail.trim(),
       phone: formPhone.trim(),
       category: resolvedCategory as Vendor['category'],
+      vendorType: editingVendor?.vendorType,
       gstNumber: formGst.trim(),
       address: formAddress.trim(),
       city: formCity.trim(),
       state: formState.trim(),
+      stateCode: editingVendor?.stateCode,
       bankDetails: formBankName.trim()
         ? {
             bankName: formBankName.trim(),

@@ -262,6 +262,9 @@ function ensureRequiredTables($pdo) {
             'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'
         ],
         'solar_vendors' => [
+            'company_name' => "VARCHAR(255) DEFAULT ''",
+            'state_code' => "VARCHAR(16) DEFAULT ''",
+            'vendor_type' => "VARCHAR(64) DEFAULT ''",
             'bank_details_json' => 'LONGTEXT DEFAULT NULL',
             'updated_at' => 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP'
         ],
@@ -3500,94 +3503,192 @@ function resolveAndApplyInvoiceStockTxPhp($pdo, $opts) {
 }
 
 // Helper: Vendors
+function mapVendorRowPhp($r) {
+    $cats = json_decode($r['categories_json'] ?? '[]', true) ?: [];
+    $bank = !empty($r['bank_details_json']) ? json_decode($r['bank_details_json'], true) : null;
+    $cat = $cats[0] ?? 'Solar Modules';
+    return [
+        'id' => $r['id'],
+        'name' => $r['name'],
+        'companyName' => (!empty($r['company_name']) ? $r['company_name'] : $r['name']),
+        'vendorCode' => $r['vendor_code'],
+        'contactPerson' => $r['contact_person'] ?? '',
+        'phone' => $r['phone'] ?? '',
+        'email' => $r['email'] ?? '',
+        'address' => $r['address'] ?? '',
+        'city' => $r['city'] ?? '',
+        'state' => $r['state'] ?? '',
+        'stateCode' => $r['state_code'] ?? '',
+        'vendorType' => $r['vendor_type'] ?? '',
+        'gstNumber' => $r['gst_number'] ?? '',
+        'panNumber' => $r['pan_number'] ?? '',
+        'paymentTerms' => $r['payment_terms'] ?? '30 Days',
+        'rating' => floatval($r['rating'] ?? 4.5),
+        'category' => $cat,
+        'categories' => !empty($cats) ? $cats : [$cat],
+        'bankDetails' => $bank,
+        'status' => $r['status'] ?? 'ACTIVE',
+        'createdAt' => $r['created_at'],
+        'updatedAt' => $r['updated_at'] ?? $r['created_at']
+    ];
+}
+
 function saveVendorToDb($pdo, $item) {
-    $id = !empty($item['id']) ? $item['id'] : ('ven-' . round(microtime(true) * 1000));
-    $ex = fetchExistingRowPhp($pdo, 'solar_vendors', $id);
-    $name = $item['name'] ?? ($ex['name'] ?? 'Vendor');
-    $code = $item['vendorCode'] ?? $item['vendor_code'] ?? ($ex['vendor_code'] ?? $id);
-    $contact = $item['contactPerson'] ?? $item['contact_person'] ?? ($ex['contact_person'] ?? '');
-    $phone = $item['phone'] ?? ($ex['phone'] ?? '');
-    $email = $item['email'] ?? ($ex['email'] ?? '');
-    $address = $item['address'] ?? ($ex['address'] ?? '');
-    $city = $item['city'] ?? ($ex['city'] ?? '');
-    $state = $item['state'] ?? ($ex['state'] ?? '');
-    $gst = $item['gstNumber'] ?? $item['gst_number'] ?? ($ex['gst_number'] ?? '');
-    $pan = $item['panNumber'] ?? $item['pan_number'] ?? ($ex['pan_number'] ?? '');
-    $terms = $item['paymentTerms'] ?? $item['payment_terms'] ?? ($ex['payment_terms'] ?? '30 Days');
-    $rating = isset($item['rating']) ? floatval($item['rating']) : floatval($ex['rating'] ?? 4.5);
-
-    $exCats = !empty($ex['categories_json']) ? (json_decode($ex['categories_json'], true) ?: []) : [];
-    if (!empty($item['categories']) && is_array($item['categories'])) {
-        $cats = array_values(array_filter(array_map(function($c) { return trim((string)$c); }, $item['categories'])));
-    } elseif (!empty($item['category'])) {
-        $cats = [trim((string)$item['category'])];
-    } elseif (!empty($item['categoriesJson']) && is_string($item['categoriesJson'])) {
-        $cats = json_decode($item['categoriesJson'], true) ?: [];
-    } else {
-        $cats = $exCats;
+    $id = !empty($item['id']) ? trim((string)$item['id']) : ('vnd-' . round(microtime(true) * 1000));
+    $startedTx = !$pdo->inTransaction();
+    if ($startedTx) {
+        $pdo->beginTransaction();
     }
-    if (empty($cats)) $cats = ['Solar Modules'];
-    if (!empty($item['category']) && !in_array(trim((string)$item['category']), $cats, true)) {
-        array_unshift($cats, trim((string)$item['category']));
+    try {
+        $exStmt = $pdo->prepare('SELECT * FROM `solar_vendors` WHERE `id` = ? LIMIT 1 FOR UPDATE');
+        $exStmt->execute([$id]);
+        $ex = $exStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+
+        $name = trim((string)($item['name'] ?? ($ex['name'] ?? '')));
+        if ($name === '') {
+            throw new Exception('Vendor / Company Name is required.', 400);
+        }
+
+        $companyName = trim((string)($item['companyName'] ?? $item['company_name'] ?? ($ex['company_name'] ?? $name)));
+        $rawCode = trim((string)($item['vendorCode'] ?? $item['vendor_code'] ?? ($ex['vendor_code'] ?? '')));
+        $code = $rawCode !== '' ? $rawCode : ('VND-' . substr((string)round(microtime(true) * 1000), -6));
+        $contact = trim((string)($item['contactPerson'] ?? $item['contact_person'] ?? ($ex['contact_person'] ?? '')));
+        $phone = trim((string)($item['phone'] ?? ($ex['phone'] ?? '')));
+        $email = trim((string)($item['email'] ?? ($ex['email'] ?? '')));
+        $address = trim((string)($item['address'] ?? ($ex['address'] ?? '')));
+        $city = trim((string)($item['city'] ?? ($ex['city'] ?? '')));
+        $state = trim((string)($item['state'] ?? ($ex['state'] ?? '')));
+        $gst = strtoupper(trim((string)($item['gstNumber'] ?? $item['gst_number'] ?? ($ex['gst_number'] ?? ''))));
+        $stateCode = trim((string)($item['stateCode'] ?? $item['state_code'] ?? ($ex['state_code'] ?? '')));
+        if ($stateCode === '' && preg_match('/^(\d{2})[A-Z0-9]{13}$/', $gst, $m)) {
+            $stateCode = $m[1];
+        }
+        $vendorType = trim((string)($item['vendorType'] ?? $item['vendor_type'] ?? ($ex['vendor_type'] ?? '')));
+        $pan = strtoupper(trim((string)($item['panNumber'] ?? $item['pan_number'] ?? ($ex['pan_number'] ?? ''))));
+        $terms = trim((string)($item['paymentTerms'] ?? $item['payment_terms'] ?? ($ex['payment_terms'] ?? '30 Days Credit')));
+        $rating = isset($item['rating']) ? floatval($item['rating']) : floatval($ex['rating'] ?? 4.5);
+
+        // Duplicate validation inside transaction
+        $normCode = strtolower($code);
+        $normName = preg_replace('/\s+/', ' ', strtolower($name));
+        $normGst = str_replace([' ', '-'], '', $gst);
+        $normDigits = preg_replace('/\D/', '', $phone);
+        $normEmail = strtolower($email);
+
+        $dupStmt = $pdo->prepare('SELECT `id`, `vendor_code`, `name`, `phone`, `email`, `gst_number` FROM `solar_vendors` WHERE `id` <> ? FOR UPDATE');
+        $dupStmt->execute([$id]);
+        $others = $dupStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        foreach ($others as $row) {
+            $rCode = strtolower(trim((string)($row['vendor_code'] ?? '')));
+            if ($normCode !== '' && $rCode === $normCode) {
+                throw new Exception("Vendor with code \"$code\" already exists (" . ($row['name'] ?? '') . ").", 409);
+            }
+            $rName = preg_replace('/\s+/', ' ', strtolower(trim((string)($row['name'] ?? ''))));
+            if ($normName !== '' && $rName === $normName) {
+                throw new Exception("Vendor with name \"$name\" already exists (Code: " . ($row['vendor_code'] ?? $row['id']) . ").", 409);
+            }
+            $rGst = str_replace([' ', '-'], '', strtoupper(trim((string)($row['gst_number'] ?? ''))));
+            if ($normGst !== '' && $rGst !== '' && $normGst === $rGst) {
+                throw new Exception("Vendor with GSTIN \"$gst\" already exists (" . ($row['name'] ?? '') . ").", 409);
+            }
+            $rDigits = preg_replace('/\D/', '', (string)($row['phone'] ?? ''));
+            if (strlen($normDigits) >= 7 && strlen($rDigits) >= 7 && ($normDigits === $rDigits || substr($normDigits, -10) === substr($rDigits, -10))) {
+                throw new Exception("Vendor with mobile number \"$phone\" already exists (" . ($row['name'] ?? '') . ").", 409);
+            }
+            $rEmail = strtolower(trim((string)($row['email'] ?? '')));
+            if ($normEmail !== '' && $rEmail !== '' && $normEmail === $rEmail) {
+                throw new Exception("Vendor with email \"$email\" already exists (" . ($row['name'] ?? '') . ").", 409);
+            }
+        }
+
+        $exCats = !empty($ex['categories_json']) ? (json_decode($ex['categories_json'], true) ?: []) : [];
+        if (!empty($item['categories']) && is_array($item['categories'])) {
+            $cats = array_values(array_filter(array_map(function($c) { return trim((string)$c); }, $item['categories'])));
+        } elseif (!empty($item['category'])) {
+            $cats = [trim((string)$item['category'])];
+        } elseif (!empty($item['categoriesJson']) && is_string($item['categoriesJson'])) {
+            $cats = json_decode($item['categoriesJson'], true) ?: [];
+        } else {
+            $cats = $exCats;
+        }
+        if (empty($cats)) $cats = ['Solar Modules'];
+        if (!empty($item['category']) && !in_array(trim((string)$item['category']), $cats, true)) {
+            array_unshift($cats, trim((string)$item['category']));
+        }
+        $category = $item['category'] ?? ($cats[0] ?? 'Solar Modules');
+        $catsJson = json_encode($cats);
+
+        $exBank = !empty($ex['bank_details_json']) ? json_decode($ex['bank_details_json'], true) : null;
+        $bankDetails = array_key_exists('bankDetails', $item) ? $item['bankDetails'] : $exBank;
+        $bankJson = $bankDetails ? (is_string($bankDetails) ? $bankDetails : json_encode($bankDetails)) : null;
+        $status = $item['status'] ?? ($ex['status'] ?? 'ACTIVE');
+
+        $stmt = $pdo->prepare("
+            INSERT INTO `solar_vendors` (
+                `id`, `name`, `company_name`, `vendor_code`, `contact_person`, `phone`, `email`,
+                `address`, `city`, `state`, `state_code`, `vendor_type`, `gst_number`, `pan_number`,
+                `payment_terms`, `rating`, `categories_json`, `bank_details_json`, `status`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+                `name` = VALUES(`name`),
+                `company_name` = VALUES(`company_name`),
+                `vendor_code` = VALUES(`vendor_code`),
+                `contact_person` = VALUES(`contact_person`),
+                `phone` = VALUES(`phone`),
+                `email` = VALUES(`email`),
+                `address` = VALUES(`address`),
+                `city` = VALUES(`city`),
+                `state` = VALUES(`state`),
+                `state_code` = VALUES(`state_code`),
+                `vendor_type` = VALUES(`vendor_type`),
+                `gst_number` = VALUES(`gst_number`),
+                `pan_number` = VALUES(`pan_number`),
+                `payment_terms` = VALUES(`payment_terms`),
+                `rating` = VALUES(`rating`),
+                `categories_json` = VALUES(`categories_json`),
+                `bank_details_json` = VALUES(`bank_details_json`),
+                `status` = VALUES(`status`)
+        ");
+        $stmt->execute([
+            $id, $name, $companyName, $code, $contact, $phone, $email,
+            $address, $city, $state, $stateCode, $vendorType, $gst, $pan,
+            $terms, $rating, $catsJson, $bankJson, $status
+        ]);
+
+        if ($startedTx) {
+            $pdo->commit();
+        }
+
+        return array_merge($item, [
+            'id' => $id,
+            'name' => $name,
+            'companyName' => $companyName,
+            'vendorCode' => $code,
+            'contactPerson' => $contact,
+            'phone' => $phone,
+            'email' => $email,
+            'address' => $address,
+            'city' => $city,
+            'state' => $state,
+            'stateCode' => $stateCode,
+            'vendorType' => $vendorType,
+            'gstNumber' => $gst,
+            'panNumber' => $pan,
+            'paymentTerms' => $terms,
+            'rating' => $rating,
+            'category' => $category,
+            'categories' => $cats,
+            'bankDetails' => $bankDetails,
+            'status' => $status,
+            'createdAt' => $item['createdAt'] ?? ($ex['created_at'] ?? date('c')),
+            'updatedAt' => date('c')
+        ]);
+    } catch (Exception $e) {
+        if ($startedTx && $pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
     }
-    $category = $item['category'] ?? ($cats[0] ?? 'Solar Modules');
-    $catsJson = json_encode($cats);
-
-    $exBank = !empty($ex['bank_details_json']) ? json_decode($ex['bank_details_json'], true) : null;
-    $bankDetails = array_key_exists('bankDetails', $item) ? $item['bankDetails'] : $exBank;
-    $bankJson = $bankDetails ? (is_string($bankDetails) ? $bankDetails : json_encode($bankDetails)) : null;
-    $status = $item['status'] ?? ($ex['status'] ?? 'ACTIVE');
-
-    $stmt = $pdo->prepare("
-        INSERT INTO `solar_vendors` (
-            `id`, `name`, `vendor_code`, `contact_person`, `phone`, `email`,
-            `address`, `city`, `state`, `gst_number`, `pan_number`,
-            `payment_terms`, `rating`, `categories_json`, `bank_details_json`, `status`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE
-            `name` = VALUES(`name`),
-            `vendor_code` = VALUES(`vendor_code`),
-            `contact_person` = VALUES(`contact_person`),
-            `phone` = VALUES(`phone`),
-            `email` = VALUES(`email`),
-            `address` = VALUES(`address`),
-            `city` = VALUES(`city`),
-            `state` = VALUES(`state`),
-            `gst_number` = VALUES(`gst_number`),
-            `pan_number` = VALUES(`pan_number`),
-            `payment_terms` = VALUES(`payment_terms`),
-            `rating` = VALUES(`rating`),
-            `categories_json` = VALUES(`categories_json`),
-            `bank_details_json` = VALUES(`bank_details_json`),
-            `status` = VALUES(`status`)
-    ");
-    $stmt->execute([
-        $id, $name, $code, $contact, $phone, $email,
-        $address, $city, $state, $gst, $pan,
-        $terms, $rating, $catsJson, $bankJson, $status
-    ]);
-
-    return array_merge($item, [
-        'id' => $id,
-        'name' => $name,
-        'vendorCode' => $code,
-        'contactPerson' => $contact,
-        'phone' => $phone,
-        'email' => $email,
-        'address' => $address,
-        'city' => $city,
-        'state' => $state,
-        'gstNumber' => $gst,
-        'panNumber' => $pan,
-        'paymentTerms' => $terms,
-        'rating' => $rating,
-        'category' => $category,
-        'categories' => $cats,
-        'bankDetails' => $bankDetails,
-        'status' => $status,
-        'createdAt' => $item['createdAt'] ?? ($ex['created_at'] ?? date('c')),
-        'updatedAt' => date('c')
-    ]);
 }
 
 // Helper: Purchase Orders
@@ -10870,32 +10971,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_vendors` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
-        $data['vendors'] = array_map(function ($r) {
-            $cats = json_decode($r['categories_json'] ?? '[]', true) ?: [];
-            $bank = !empty($r['bank_details_json']) ? json_decode($r['bank_details_json'], true) : null;
-            $cat = $cats[0] ?? 'Solar Modules';
-            return [
-                'id' => $r['id'],
-                'name' => $r['name'],
-                'vendorCode' => $r['vendor_code'],
-                'contactPerson' => $r['contact_person'] ?? '',
-                'phone' => $r['phone'] ?? '',
-                'email' => $r['email'] ?? '',
-                'address' => $r['address'] ?? '',
-                'city' => $r['city'] ?? '',
-                'state' => $r['state'] ?? '',
-                'gstNumber' => $r['gst_number'] ?? '',
-                'panNumber' => $r['pan_number'] ?? '',
-                'paymentTerms' => $r['payment_terms'] ?? '30 Days',
-                'rating' => floatval($r['rating'] ?? 4.5),
-                'category' => $cat,
-                'categories' => !empty($cats) ? $cats : [$cat],
-                'bankDetails' => $bank,
-                'status' => $r['status'] ?? 'ACTIVE',
-                'createdAt' => $r['created_at'],
-                'updatedAt' => $r['updated_at'] ?? $r['created_at']
-            ];
-        }, $rows ?: []);
+        $data['vendors'] = array_map('mapVendorRowPhp', $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'vendors: ' . $e->getMessage(); }
 
     // 10. Purchase Orders
@@ -13852,6 +13928,72 @@ if (in_array($cleanPath, ['/stock-movements', '/stock-movements/'], true)) {
     }
 }
 
+// GET /api/vendors/search
+if (in_array($cleanPath, ['/vendors/search', '/vendors/search/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+
+    if ($method === 'GET') {
+        $q = trim((string)($_GET['q'] ?? ''));
+        $page = max(1, intval($_GET['page'] ?? 1));
+        $limit = min(50, max(1, intval($_GET['limit'] ?? 20)));
+        $offset = ($page - 1) * $limit;
+
+        $whereSql = '';
+        $params = [];
+        if ($q !== '') {
+            $lowerQ = '%' . strtolower($q) . '%';
+            $digitsOnly = preg_replace('/\D/', '', $q);
+            $clauses = [
+                "LOWER(COALESCE(`name`, '')) LIKE ?",
+                "LOWER(COALESCE(`company_name`, '')) LIKE ?",
+                "LOWER(COALESCE(`vendor_code`, '')) LIKE ?",
+                "LOWER(COALESCE(`id`, '')) LIKE ?",
+                "LOWER(COALESCE(`email`, '')) LIKE ?",
+                "LOWER(COALESCE(`phone`, '')) LIKE ?",
+                "LOWER(COALESCE(`gst_number`, '')) LIKE ?",
+                "LOWER(COALESCE(`contact_person`, '')) LIKE ?",
+                "LOWER(COALESCE(`city`, '')) LIKE ?",
+                "LOWER(COALESCE(`state`, '')) LIKE ?"
+            ];
+            $params = [
+                $lowerQ, $lowerQ, $lowerQ, $lowerQ, $lowerQ,
+                $lowerQ, $lowerQ, $lowerQ, $lowerQ, $lowerQ
+            ];
+            if (strlen($digitsOnly) >= 3) {
+                $clauses[] = "REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '+', ''), '(', '') LIKE ?";
+                $params[] = '%' . $digitsOnly . '%';
+            }
+            $whereSql = 'WHERE (' . implode(' OR ', $clauses) . ')';
+        }
+
+        $cntStmt = $pdo->prepare("SELECT COUNT(*) FROM `solar_vendors` $whereSql");
+        $cntStmt->execute($params);
+        $total = intval($cntStmt->fetchColumn() ?: 0);
+        $totalPages = max(1, (int)ceil($total / $limit));
+
+        $stmt = $pdo->prepare("SELECT * FROM `solar_vendors` $whereSql ORDER BY `created_at` DESC LIMIT $limit OFFSET $offset");
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $vendors = array_map('mapVendorRowPhp', $rows);
+
+        http_response_code(200);
+        echo json_encode([
+            'success' => true,
+            'count' => count($vendors),
+            'data' => $vendors,
+            'pagination' => [
+                'page' => $page,
+                'limit' => $limit,
+                'total' => $total,
+                'totalPages' => $totalPages,
+                'hasMore' => ($offset + count($vendors)) < $total
+            ]
+        ]);
+        exit;
+    }
+}
+
 // GET|POST /api/vendors
 if (in_array($cleanPath, ['/vendors', '/vendors/'], true)) {
     $pdo = getDbConnection($dbConfig);
@@ -13860,32 +14002,7 @@ if (in_array($cleanPath, ['/vendors', '/vendors/'], true)) {
     if ($method === 'GET') {
         $stmt = $pdo->query('SELECT * FROM `solar_vendors` ORDER BY `created_at` DESC');
         $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
-        $items = array_map(function ($r) {
-            $cats = json_decode($r['categories_json'] ?? '[]', true) ?: [];
-            $bank = !empty($r['bank_details_json']) ? json_decode($r['bank_details_json'], true) : null;
-            $cat = $cats[0] ?? 'Solar Modules';
-            return [
-                'id' => $r['id'],
-                'name' => $r['name'],
-                'vendorCode' => $r['vendor_code'],
-                'contactPerson' => $r['contact_person'] ?? '',
-                'phone' => $r['phone'] ?? '',
-                'email' => $r['email'] ?? '',
-                'address' => $r['address'] ?? '',
-                'city' => $r['city'] ?? '',
-                'state' => $r['state'] ?? '',
-                'gstNumber' => $r['gst_number'] ?? '',
-                'panNumber' => $r['pan_number'] ?? '',
-                'paymentTerms' => $r['payment_terms'] ?? '30 Days',
-                'rating' => floatval($r['rating'] ?? 4.5),
-                'category' => $cat,
-                'categories' => !empty($cats) ? $cats : [$cat],
-                'bankDetails' => $bank,
-                'status' => $r['status'] ?? 'ACTIVE',
-                'createdAt' => $r['created_at'],
-                'updatedAt' => $r['updated_at'] ?? $r['created_at']
-            ];
-        }, $rows);
+        $items = array_map('mapVendorRowPhp', $rows);
         http_response_code(200);
         echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
         exit;
@@ -13893,27 +14010,57 @@ if (in_array($cleanPath, ['/vendors', '/vendors/'], true)) {
 
     if ($method === 'POST') {
         $actor = requireAuthUserPhp($pdo);
-        $saved = saveVendorToDb($pdo, $body);
-        http_response_code(201);
-        echo json_encode(['success' => true, 'data' => $saved]);
-        exit;
+        $actorRole = strtolower(trim((string)($actor['role'] ?? '')));
+        $acctType = strtoupper(trim((string)($actor['accountType'] ?? '')));
+        if ($acctType === 'CUSTOMER' || in_array($actorRole, ['customer', 'client'], true)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Forbidden: Insufficient permissions to create vendors.']);
+            exit;
+        }
+        try {
+            $saved = saveVendorToDb($pdo, $body);
+            http_response_code(201);
+            echo json_encode(['success' => true, 'data' => $saved]);
+            exit;
+        } catch (Exception $e) {
+            $exCode = intval($e->getCode());
+            $httpCode = ($exCode >= 400 && $exCode < 600) ? $exCode : 500;
+            http_response_code($httpCode);
+            echo json_encode(['success' => false, 'error' => $e->getMessage(), 'message' => $e->getMessage()]);
+            exit;
+        }
     }
 }
 
 // PUT|DELETE /api/vendors/{id}
 if (preg_match('#^/vendors/([^/]+)/?$#', $cleanPath, $matches)) {
     $venId = urldecode($matches[1]);
-    if ($venId !== 'import') {
+    if ($venId !== 'import' && $venId !== 'search') {
         $pdo = getDbConnection($dbConfig);
         ensureRequiredTables($pdo);
         $actor = requireAuthUserPhp($pdo);
+        $actorRole = strtolower(trim((string)($actor['role'] ?? '')));
+        $acctType = strtoupper(trim((string)($actor['accountType'] ?? '')));
+        if ($acctType === 'CUSTOMER' || in_array($actorRole, ['customer', 'client'], true)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Forbidden: Insufficient permissions to modify vendors.']);
+            exit;
+        }
 
         if ($method === 'PUT' || $method === 'POST') {
-            $body['id'] = $venId;
-            $saved = saveVendorToDb($pdo, $body);
-            http_response_code(200);
-            echo json_encode(['success' => true, 'data' => $saved]);
-            exit;
+            try {
+                $body['id'] = $venId;
+                $saved = saveVendorToDb($pdo, $body);
+                http_response_code(200);
+                echo json_encode(['success' => true, 'data' => $saved]);
+                exit;
+            } catch (Exception $e) {
+                $exCode = intval($e->getCode());
+                $httpCode = ($exCode >= 400 && $exCode < 600) ? $exCode : 500;
+                http_response_code($httpCode);
+                echo json_encode(['success' => false, 'error' => $e->getMessage(), 'message' => $e->getMessage()]);
+                exit;
+            }
         }
         if ($method === 'DELETE') {
             deleteItemFromDb($pdo, 'vendors', $venId, $actor);

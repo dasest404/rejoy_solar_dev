@@ -2246,9 +2246,36 @@ apiRouter.get('/vendors', async (_req: Request, res: Response) => {
   }
 });
 
+apiRouter.get(['/vendors/search', '/vendors/search/'], async (req: Request, res: Response) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 20);
+    const result = await dbManager.searchVendors({ q, page, limit });
+    res.json({
+      success: true,
+      count: result.data.length,
+      data: result.data,
+      pagination: result.pagination
+    });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to search vendors');
+  }
+});
+
 apiRouter.post('/vendors', async (req: Request, res: Response) => {
   try {
-    const v = { ...req.body, id: req.body.id || `ven-${Date.now()}` };
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Insufficient permissions to create vendors.' });
+    }
+    if (!req.body || !String(req.body.name || '').trim()) {
+      return res.status(400).json({ success: false, message: 'Vendor / Company Name is required.' });
+    }
+    const v = { ...req.body, id: req.body.id || `vnd-${Date.now()}` };
     const saved = await dbManager.saveVendor(v);
     res.status(201).json({ success: true, data: saved });
   } catch (err: any) {
@@ -2280,6 +2307,13 @@ apiRouter.post(['/vendors/import', '/vendors/import/'], async (req: Request, res
 
 apiRouter.put('/vendors/:id', async (req: Request, res: Response) => {
   try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Insufficient permissions to update vendors.' });
+    }
     const { id } = req.params;
     const saved = await dbManager.saveVendor({ ...req.body, id });
     res.json({ success: true, data: saved });
@@ -2290,6 +2324,13 @@ apiRouter.put('/vendors/:id', async (req: Request, res: Response) => {
 
 apiRouter.delete('/vendors/:id', async (req: Request, res: Response) => {
   try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Insufficient permissions to delete vendors.' });
+    }
     await dbManager.deleteVendor(req.params.id);
     res.json({ success: true, message: 'Vendor deleted from MySQL.' });
   } catch (err: any) {

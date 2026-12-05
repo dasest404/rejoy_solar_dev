@@ -1014,14 +1014,17 @@ export interface Vendor {
   id: string;
   vendorCode: string;
   name: string;
+  companyName?: string;
   contactPerson: string;
   email: string;
   phone: string;
   category: VendorCategory;
+  vendorType?: string;
   gstNumber: string;
   address: string;
   city: string;
   state: string;
+  stateCode?: string;
   bankDetails?: {
     bankName: string;
     accountNo: string;

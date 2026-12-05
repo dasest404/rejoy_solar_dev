@@ -278,6 +278,9 @@ class MySqlDatabaseManager {
           updated_at: "TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"
         },
         solar_vendors: {
+          company_name: "VARCHAR(255) DEFAULT ''",
+          state_code: "VARCHAR(16) DEFAULT ''",
+          vendor_type: "VARCHAR(64) DEFAULT ''",
           bank_details_json: "LONGTEXT DEFAULT NULL",
           updated_at: "TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"
         },
@@ -5841,134 +5844,289 @@ class MySqlDatabaseManager {
   // ==========================================================
   // CRUD: VENDORS
   // ==========================================================
+  private mapVendorRow(r: any): any {
+    let cats: string[] = [];
+    try { if (r.categories_json) cats = JSON.parse(r.categories_json) || []; } catch {}
+    let bankDetails: any = undefined;
+    try { if (r.bank_details_json) bankDetails = JSON.parse(r.bank_details_json); } catch {}
+    const category = cats[0] || 'Solar Modules';
+    return {
+      id: r.id,
+      name: r.name,
+      companyName: r.company_name || r.name || '',
+      vendorCode: r.vendor_code,
+      contactPerson: r.contact_person || '',
+      phone: r.phone || '',
+      email: r.email || '',
+      address: r.address || '',
+      city: r.city || '',
+      state: r.state || '',
+      stateCode: r.state_code || '',
+      vendorType: r.vendor_type || '',
+      gstNumber: r.gst_number || '',
+      panNumber: r.pan_number || '',
+      paymentTerms: r.payment_terms || '30 Days',
+      rating: r.rating != null ? Number(r.rating) : 4.5,
+      category,
+      categories: cats.length > 0 ? cats : [category],
+      bankDetails,
+      status: r.status || 'ACTIVE',
+      createdAt: r.created_at,
+      updatedAt: r.updated_at || r.created_at
+    };
+  }
+
   public async getVendors(): Promise<any[]> {
     if (!this.isConnected) return this.getFallbackItems('vendors');
     this.assertDbConnected();
     const [rows] = await this.pool!.query('SELECT * FROM `solar_vendors` ORDER BY `created_at` DESC');
-    const mapped = (rows as any[]).map(r => {
-      let cats: string[] = [];
-      try { if (r.categories_json) cats = JSON.parse(r.categories_json) || []; } catch {}
-      let bankDetails: any = undefined;
-      try { if (r.bank_details_json) bankDetails = JSON.parse(r.bank_details_json); } catch {}
-      const category = cats[0] || 'Solar Modules';
-      return {
-        id: r.id,
-        name: r.name,
-        vendorCode: r.vendor_code,
-        contactPerson: r.contact_person || '',
-        phone: r.phone || '',
-        email: r.email || '',
-        address: r.address || '',
-        city: r.city || '',
-        state: r.state || '',
-        gstNumber: r.gst_number || '',
-        panNumber: r.pan_number || '',
-        paymentTerms: r.payment_terms || '30 Days',
-        rating: r.rating != null ? Number(r.rating) : 4.5,
-        category,
-        categories: cats.length > 0 ? cats : [category],
-        bankDetails,
-        status: r.status || 'ACTIVE',
-        createdAt: r.created_at,
-        updatedAt: r.updated_at || r.created_at
-      };
-    });
+    const mapped = (rows as any[]).map(r => this.mapVendorRow(r));
     this.setFallbackItems('vendors', mapped);
     return mapped;
   }
 
+  public async searchVendors(params: { q?: string; page?: number; limit?: number }): Promise<{
+    data: any[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    this.assertDbConnected();
+    const page = Math.max(1, Number(params?.page) || 1);
+    const limit = Math.min(50, Math.max(1, Number(params?.limit) || 20));
+    const offset = (page - 1) * limit;
+    const rawQ = String(params?.q || '').trim();
+    const cleanLower = rawQ.toLowerCase();
+    const digitsOnly = rawQ.replace(/\D/g, '');
+
+    let whereSql = '';
+    const queryParams: any[] = [];
+    if (cleanLower) {
+      const likeTerm = `%${cleanLower}%`;
+      const clauses = [
+        "LOWER(COALESCE(`name`, '')) LIKE ?",
+        "LOWER(COALESCE(`company_name`, '')) LIKE ?",
+        "LOWER(COALESCE(`vendor_code`, '')) LIKE ?",
+        "LOWER(COALESCE(`id`, '')) LIKE ?",
+        "LOWER(COALESCE(`email`, '')) LIKE ?",
+        "LOWER(COALESCE(`phone`, '')) LIKE ?",
+        "LOWER(COALESCE(`gst_number`, '')) LIKE ?",
+        "LOWER(COALESCE(`contact_person`, '')) LIKE ?",
+        "LOWER(COALESCE(`city`, '')) LIKE ?",
+        "LOWER(COALESCE(`state`, '')) LIKE ?"
+      ];
+      queryParams.push(
+        likeTerm, likeTerm, likeTerm, likeTerm, likeTerm,
+        likeTerm, likeTerm, likeTerm, likeTerm, likeTerm
+      );
+      if (digitsOnly.length >= 3) {
+        clauses.push("REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '+', ''), '(', '') LIKE ?");
+        queryParams.push(`%${digitsOnly}%`);
+      }
+      whereSql = `WHERE (${clauses.join(' OR ')})`;
+    }
+
+    const [countRows]: any = await this.pool!.query(
+      `SELECT COUNT(*) AS total FROM \`solar_vendors\` ${whereSql}`,
+      queryParams
+    );
+    const total = Number(countRows?.[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    const [rows]: any = await this.pool!.query(
+      `SELECT * FROM \`solar_vendors\` ${whereSql} ORDER BY \`created_at\` DESC LIMIT ? OFFSET ?`,
+      [...queryParams, limit, offset]
+    );
+
+    const data = (rows as any[]).map(r => this.mapVendorRow(r));
+    return {
+      data,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasMore: offset + data.length < total
+      }
+    };
+  }
+
   public async saveVendor(item: any): Promise<any> {
     this.assertDbConnected();
-    const id = item.id || `ven-${Date.now()}`;
-    const existing = await this.getExistingRow('solar_vendors', id);
-    const name = item.name ?? existing?.name ?? 'Solar Vendor';
-    const vendorCode = item.vendorCode ?? item.vendor_code ?? existing?.vendor_code ?? id;
-    const contactPerson = item.contactPerson ?? item.contact_person ?? existing?.contact_person ?? '';
-    const phone = item.phone ?? existing?.phone ?? '';
-    const email = item.email ?? existing?.email ?? '';
-    const address = item.address ?? existing?.address ?? '';
-    const city = item.city ?? existing?.city ?? '';
-    const state = item.state ?? existing?.state ?? '';
-    const gstNumber = item.gstNumber ?? item.gst_number ?? existing?.gst_number ?? '';
-    const panNumber = item.panNumber ?? item.pan_number ?? existing?.pan_number ?? '';
-    const paymentTerms = item.paymentTerms ?? item.payment_terms ?? existing?.payment_terms ?? '30 Days';
-    const rating = item.rating != null ? Number(item.rating) : (existing?.rating != null ? Number(existing.rating) : 4.5);
+    const id = String(item.id || `vnd-${Date.now()}`).trim();
+    const conn = await this.pool!.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [exRows]: any = await conn.query(
+        'SELECT * FROM `solar_vendors` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+        [id]
+      );
+      const existing = exRows?.[0] || null;
 
-    let existingCats: string[] = [];
-    try { if (existing?.categories_json) existingCats = JSON.parse(existing.categories_json) || []; } catch {}
-    let categories: string[] = [];
-    if (Array.isArray(item.categories) && item.categories.length > 0) {
-      categories = item.categories.map((c: any) => String(c).trim()).filter(Boolean);
-    } else if (item.category) {
-      categories = [String(item.category).trim()];
-    } else if (typeof item.categoriesJson === 'string') {
-      try { categories = JSON.parse(item.categoriesJson) || []; } catch {}
-    } else {
-      categories = existingCats;
+      const name = String(item.name ?? existing?.name ?? '').trim();
+      if (!name) {
+        const err: any = new Error('Vendor / Company Name is required.');
+        err.statusCode = 400;
+        err.code = 'VALIDATION_ERROR';
+        throw err;
+      }
+
+      const companyName = String(item.companyName ?? item.company_name ?? existing?.company_name ?? name).trim();
+      const rawCode = String(item.vendorCode ?? item.vendor_code ?? existing?.vendor_code ?? '').trim();
+      const vendorCode = rawCode || `VND-${Date.now().toString().slice(-6)}`;
+      const contactPerson = String(item.contactPerson ?? item.contact_person ?? existing?.contact_person ?? '').trim();
+      const phone = String(item.phone ?? existing?.phone ?? '').trim();
+      const email = String(item.email ?? existing?.email ?? '').trim();
+      const address = String(item.address ?? existing?.address ?? '').trim();
+      const city = String(item.city ?? existing?.city ?? '').trim();
+      const state = String(item.state ?? existing?.state ?? '').trim();
+      const gstNumber = String(item.gstNumber ?? item.gst_number ?? existing?.gst_number ?? '').trim().toUpperCase();
+      let stateCode = String(item.stateCode ?? item.state_code ?? existing?.state_code ?? '').trim();
+      if (!stateCode && /^\d{2}[A-Z0-9]{13}$/.test(gstNumber)) {
+        stateCode = gstNumber.slice(0, 2);
+      }
+      const vendorType = String(item.vendorType ?? item.vendor_type ?? existing?.vendor_type ?? '').trim();
+      const panNumber = String(item.panNumber ?? item.pan_number ?? existing?.pan_number ?? '').trim().toUpperCase();
+      const paymentTerms = String(item.paymentTerms ?? item.payment_terms ?? existing?.payment_terms ?? '30 Days Credit').trim();
+      const rating = item.rating != null ? Number(item.rating) : (existing?.rating != null ? Number(existing.rating) : 4.5);
+
+      // Duplicate validation inside transaction
+      const normCode = vendorCode.toLowerCase();
+      const normName = name.toLowerCase().replace(/\s+/g, ' ');
+      const normGst = gstNumber.replace(/[\s-]/g, '');
+      const normDigits = phone.replace(/\D/g, '');
+      const normEmail = email.toLowerCase();
+
+      const [otherRows]: any = await conn.query(
+        'SELECT `id`, `vendor_code`, `name`, `phone`, `email`, `gst_number` FROM `solar_vendors` WHERE `id` <> ? FOR UPDATE',
+        [id]
+      );
+      for (const row of (otherRows as any[]) || []) {
+        if (normCode && String(row.vendor_code || '').trim().toLowerCase() === normCode) {
+          const err: any = new Error(`Vendor with code "${vendorCode}" already exists (${row.name}).`);
+          err.statusCode = 409;
+          err.code = 'DUPLICATE_VENDOR_CODE';
+          throw err;
+        }
+        if (normName && String(row.name || '').trim().toLowerCase().replace(/\s+/g, ' ') === normName) {
+          const err: any = new Error(`Vendor with name "${name}" already exists (Code: ${row.vendor_code || row.id}).`);
+          err.statusCode = 409;
+          err.code = 'DUPLICATE_VENDOR_NAME';
+          throw err;
+        }
+        const rowGst = String(row.gst_number || '').trim().toUpperCase().replace(/[\s-]/g, '');
+        if (normGst && rowGst && normGst === rowGst) {
+          const err: any = new Error(`Vendor with GSTIN "${gstNumber}" already exists (${row.name}).`);
+          err.statusCode = 409;
+          err.code = 'DUPLICATE_VENDOR_GST';
+          throw err;
+        }
+        const rowDigits = String(row.phone || '').replace(/\D/g, '');
+        if (
+          normDigits.length >= 7 &&
+          rowDigits.length >= 7 &&
+          (normDigits === rowDigits || normDigits.slice(-10) === rowDigits.slice(-10))
+        ) {
+          const err: any = new Error(`Vendor with mobile number "${phone}" already exists (${row.name}).`);
+          err.statusCode = 409;
+          err.code = 'DUPLICATE_VENDOR_PHONE';
+          throw err;
+        }
+        const rowEmail = String(row.email || '').trim().toLowerCase();
+        if (normEmail && rowEmail && normEmail === rowEmail) {
+          const err: any = new Error(`Vendor with email "${email}" already exists (${row.name}).`);
+          err.statusCode = 409;
+          err.code = 'DUPLICATE_VENDOR_EMAIL';
+          throw err;
+        }
+      }
+
+      let existingCats: string[] = [];
+      try { if (existing?.categories_json) existingCats = JSON.parse(existing.categories_json) || []; } catch {}
+      let categories: string[] = [];
+      if (Array.isArray(item.categories) && item.categories.length > 0) {
+        categories = item.categories.map((c: any) => String(c).trim()).filter(Boolean);
+      } else if (item.category) {
+        categories = [String(item.category).trim()];
+      } else if (typeof item.categoriesJson === 'string') {
+        try { categories = JSON.parse(item.categoriesJson) || []; } catch {}
+      } else {
+        categories = existingCats;
+      }
+      if (categories.length === 0) categories = ['Solar Modules'];
+      if (item.category && !categories.includes(String(item.category).trim())) {
+        categories = [String(item.category).trim(), ...categories];
+      }
+      const categoriesJson = JSON.stringify(categories);
+      const category = item.category || categories[0] || 'Solar Modules';
+
+      let existingBank: any = undefined;
+      try { if (existing?.bank_details_json) existingBank = JSON.parse(existing.bank_details_json); } catch {}
+      const bankDetails = item.bankDetails !== undefined ? item.bankDetails : existingBank;
+      const bankDetailsJson = bankDetails ? JSON.stringify(bankDetails) : null;
+      const status = item.status ?? existing?.status ?? 'ACTIVE';
+
+      const sql = `
+        INSERT INTO \`solar_vendors\` (
+          \`id\`, \`name\`, \`company_name\`, \`vendor_code\`, \`contact_person\`, \`phone\`, \`email\`,
+          \`address\`, \`city\`, \`state\`, \`state_code\`, \`vendor_type\`, \`gst_number\`, \`pan_number\`,
+          \`payment_terms\`, \`rating\`, \`categories_json\`, \`bank_details_json\`, \`status\`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          \`name\` = VALUES(\`name\`), \`company_name\` = VALUES(\`company_name\`),
+          \`vendor_code\` = VALUES(\`vendor_code\`),
+          \`contact_person\` = VALUES(\`contact_person\`), \`phone\` = VALUES(\`phone\`),
+          \`email\` = VALUES(\`email\`), \`address\` = VALUES(\`address\`),
+          \`city\` = VALUES(\`city\`), \`state\` = VALUES(\`state\`),
+          \`state_code\` = VALUES(\`state_code\`), \`vendor_type\` = VALUES(\`vendor_type\`),
+          \`gst_number\` = VALUES(\`gst_number\`), \`pan_number\` = VALUES(\`pan_number\`),
+          \`payment_terms\` = VALUES(\`payment_terms\`), \`rating\` = VALUES(\`rating\`),
+          \`categories_json\` = VALUES(\`categories_json\`), \`bank_details_json\` = VALUES(\`bank_details_json\`),
+          \`status\` = VALUES(\`status\`)
+      `;
+      await conn.query(sql, [
+        id, name, companyName, vendorCode, contactPerson, phone, email,
+        address, city, state, stateCode, vendorType, gstNumber, panNumber,
+        paymentTerms, rating, categoriesJson, bankDetailsJson, status
+      ]);
+
+      await conn.commit();
+
+      const saved = {
+        ...item,
+        id,
+        name,
+        companyName,
+        vendorCode,
+        contactPerson,
+        phone,
+        email,
+        address,
+        city,
+        state,
+        stateCode,
+        vendorType,
+        gstNumber,
+        panNumber,
+        paymentTerms,
+        rating,
+        category,
+        categories,
+        bankDetails,
+        status,
+        createdAt: item.createdAt || existing?.created_at || new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+      const items = this.getFallbackItems('vendors');
+      const idx = items.findIndex(v => v.id === id);
+      if (idx >= 0) items[idx] = saved;
+      else items.unshift(saved);
+      this.setFallbackItems('vendors', items);
+      return saved;
+    } catch (err) {
+      await conn.rollback().catch(() => undefined);
+      throw err;
+    } finally {
+      conn.release();
     }
-    if (categories.length === 0) categories = ['Solar Modules'];
-    if (item.category && !categories.includes(String(item.category).trim())) {
-      categories = [String(item.category).trim(), ...categories];
-    }
-    const categoriesJson = JSON.stringify(categories);
-    const category = item.category || categories[0] || 'Solar Modules';
-
-    let existingBank: any = undefined;
-    try { if (existing?.bank_details_json) existingBank = JSON.parse(existing.bank_details_json); } catch {}
-    const bankDetails = item.bankDetails !== undefined ? item.bankDetails : existingBank;
-    const bankDetailsJson = bankDetails ? JSON.stringify(bankDetails) : null;
-    const status = item.status ?? existing?.status ?? 'ACTIVE';
-
-    const sql = `
-      INSERT INTO \`solar_vendors\` (
-        \`id\`, \`name\`, \`vendor_code\`, \`contact_person\`, \`phone\`, \`email\`,
-        \`address\`, \`city\`, \`state\`, \`gst_number\`, \`pan_number\`,
-        \`payment_terms\`, \`rating\`, \`categories_json\`, \`bank_details_json\`, \`status\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON DUPLICATE KEY UPDATE
-        \`name\` = VALUES(\`name\`), \`vendor_code\` = VALUES(\`vendor_code\`),
-        \`contact_person\` = VALUES(\`contact_person\`), \`phone\` = VALUES(\`phone\`),
-        \`email\` = VALUES(\`email\`), \`address\` = VALUES(\`address\`),
-        \`city\` = VALUES(\`city\`), \`state\` = VALUES(\`state\`),
-        \`gst_number\` = VALUES(\`gst_number\`), \`pan_number\` = VALUES(\`pan_number\`),
-        \`payment_terms\` = VALUES(\`payment_terms\`), \`rating\` = VALUES(\`rating\`),
-        \`categories_json\` = VALUES(\`categories_json\`), \`bank_details_json\` = VALUES(\`bank_details_json\`),
-        \`status\` = VALUES(\`status\`)
-    `;
-    await this.pool!.query(sql, [
-      id, name, vendorCode, contactPerson, phone, email,
-      address, city, state, gstNumber, panNumber,
-      paymentTerms, rating, categoriesJson, bankDetailsJson, status
-    ]);
-
-    const saved = {
-      ...item,
-      id,
-      name,
-      vendorCode,
-      contactPerson,
-      phone,
-      email,
-      address,
-      city,
-      state,
-      gstNumber,
-      panNumber,
-      paymentTerms,
-      rating,
-      category,
-      categories,
-      bankDetails,
-      status,
-      createdAt: item.createdAt || existing?.created_at || new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-    const items = this.getFallbackItems('vendors');
-    const idx = items.findIndex(v => v.id === id);
-    if (idx >= 0) items[idx] = saved;
-    else items.unshift(saved);
-    this.setFallbackItems('vendors', items);
-    return saved;
   }
 
   public async deleteVendor(id: string): Promise<boolean> {

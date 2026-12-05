@@ -563,6 +563,7 @@ CREATE TABLE IF NOT EXISTS `solar_product_package_items` (
 CREATE TABLE IF NOT EXISTS `solar_vendors` (
   `id` VARCHAR(64) PRIMARY KEY,
   `name` VARCHAR(255) NOT NULL,
+  `company_name` VARCHAR(255) DEFAULT '',
   `vendor_code` VARCHAR(32) NOT NULL UNIQUE,
   `contact_person` VARCHAR(128) DEFAULT '',
   `phone` VARCHAR(32) DEFAULT '',
@@ -570,6 +571,8 @@ CREATE TABLE IF NOT EXISTS `solar_vendors` (
   `address` TEXT,
   `city` VARCHAR(128) DEFAULT '',
   `state` VARCHAR(128) DEFAULT '',
+  `state_code` VARCHAR(16) DEFAULT '',
+  `vendor_type` VARCHAR(64) DEFAULT '',
   `gst_number` VARCHAR(32) DEFAULT '',
   `pan_number` VARCHAR(32) DEFAULT '',
   `payment_terms` VARCHAR(128) DEFAULT '30 Days',
@@ -579,7 +582,8 @@ CREATE TABLE IF NOT EXISTS `solar_vendors` (
   `status` VARCHAR(32) DEFAULT 'ACTIVE',
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  INDEX `idx_vendors_code` (`vendor_code`)
+  INDEX `idx_vendors_code` (`vendor_code`),
+  INDEX `idx_vendors_name` (`name`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------

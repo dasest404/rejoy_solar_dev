@@ -12,6 +12,8 @@ import {
   roundStockInternal
 } from '../../../utils/units';
 import { VendorBillAttachmentsSection } from './VendorBillAttachmentsSection';
+import { SearchableVendorSelect } from '../../common/SearchableVendorSelect';
+import { QuickVendorModal } from '../../common/QuickVendorModal';
 import {
   Edit3,
   X,
@@ -24,7 +26,8 @@ import {
   Calendar,
   Layers,
   FileText,
-  Loader2
+  Loader2,
+  UserPlus
 } from 'lucide-react';
 
 interface EditPurchaseOrderModalProps {
@@ -59,6 +62,22 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
   const [orderStatus, setOrderStatus] = useState(order.status);
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
   const [bankAccountId, setBankAccountId] = useState(order.bankAccountId || '');
+  const [extraVendors, setExtraVendors] = useState<Vendor[]>([]);
+  const [isQuickVendorOpen, setIsQuickVendorOpen] = useState(false);
+  const [quickVendorPrefill, setQuickVendorPrefill] = useState('');
+
+  const availableVendors = useMemo(() => {
+    const byId = new Map<string, Vendor>();
+    for (const v of extraVendors) {
+      byId.set(v.id, v);
+    }
+    for (const v of vendors) {
+      if (!byId.has(v.id)) {
+        byId.set(v.id, v);
+      }
+    }
+    return Array.from(byId.values());
+  }, [extraVendors, vendors]);
 
   useEffect(() => {
     storageService
@@ -315,7 +334,7 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
       return;
     }
 
-    const vendor = vendors.find(v => v.id === vendorId);
+    const vendor = availableVendors.find(v => v.id === vendorId);
     const project = projects.find(p => p.id === projectId);
     const selectedWh = warehouses.find(w => w.id === warehouseId) || storageService.getDefaultWarehouse();
 
@@ -409,19 +428,42 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
           {/* Section 1: Order Header & Vendor */}
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4 bg-slate-50/70 p-4 rounded-xl border border-slate-200/80">
             <div>
-              <label className="block text-xs font-bold text-slate-700 mb-1">Vendor *</label>
-              <select
-                required
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label htmlFor="edit-po-vendor-select" className="block text-xs font-bold text-slate-700">
+                  Vendor *
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickVendorPrefill('');
+                    setIsQuickVendorOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-700 hover:text-amber-800 cursor-pointer"
+                >
+                  <UserPlus className="w-3 h-3" />
+                  <span>+ Add New</span>
+                </button>
+              </div>
+              <SearchableVendorSelect
+                id="edit-po-vendor-select"
                 value={vendorId}
-                onChange={e => setVendorId(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-amber-500/20"
-              >
-                {vendors.map(v => (
-                  <option key={v.id} value={v.id}>
-                    {v.name} ({v.category})
-                  </option>
-                ))}
-              </select>
+                vendors={availableVendors}
+                required
+                showClear={false}
+                onChange={selected => {
+                  if (selected) {
+                    setVendorId(selected.id);
+                    setExtraVendors(prev =>
+                      prev.some(v => v.id === selected.id) ? prev : [selected, ...prev]
+                    );
+                  }
+                  setFormError('');
+                }}
+                onOpenAddModal={prefill => {
+                  setQuickVendorPrefill(prefill || '');
+                  setIsQuickVendorOpen(true);
+                }}
+              />
             </div>
 
             <div>
@@ -896,6 +938,19 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
           </div>
         </form>
       </div>
+
+      <QuickVendorModal
+        isOpen={isQuickVendorOpen}
+        onClose={() => setIsQuickVendorOpen(false)}
+        initialQuery={quickVendorPrefill}
+        onCreated={createdVendor => {
+          setExtraVendors(prev => [createdVendor, ...prev.filter(v => v.id !== createdVendor.id)]);
+          setVendorId(createdVendor.id);
+          setFormError('');
+          triggerRefresh();
+          showToast(`Vendor "${createdVendor.name}" saved & selected`, 'success');
+        }}
+      />
     </div>
   );
 };

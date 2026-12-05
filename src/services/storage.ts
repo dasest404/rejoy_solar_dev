@@ -3129,6 +3129,17 @@ class StorageService {
     return this.get<Vendor[]>(STORAGE_KEYS.VENDORS, initialVendors);
   }
 
+  async searchVendorsAsync(params: { q?: string; page?: number; limit?: number } = {}): Promise<{
+    data: Vendor[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    const res = await apiClient.searchVendors(params);
+    return {
+      data: (res.data || []) as Vendor[],
+      pagination: res.pagination
+    };
+  }
+
   async saveVendorAsync(vendor: Vendor): Promise<Vendor> {
     const vendors = this.getVendors();
     const validation = validateVendor(vendor, vendors, vendor.id);
@@ -3139,6 +3150,12 @@ class StorageService {
     const candidate: Vendor = {
       ...vendor,
       id: vendor.id || `vnd-${Date.now()}`,
+      name: vendor.name.trim(),
+      companyName: (vendor.companyName ?? existing?.companyName ?? vendor.name).trim(),
+      vendorCode: (vendor.vendorCode || existing?.vendorCode || `VND-${String(vendors.length + 1).padStart(3, '0')}`).trim(),
+      gstNumber: (vendor.gstNumber ?? existing?.gstNumber ?? '').trim().toUpperCase(),
+      stateCode: (vendor.stateCode ?? existing?.stateCode ?? '').trim(),
+      vendorType: (vendor.vendorType ?? existing?.vendorType ?? '').trim(),
       createdAt: vendor.createdAt || existing?.createdAt || now,
       updatedAt: now
     };
