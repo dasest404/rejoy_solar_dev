@@ -204,6 +204,7 @@ function sendApiError(res: Response, err: any, fallbackMessage: string, extra?: 
   res.status(statusCode).json({
     success: false,
     code: err?.code || (isUnavailable ? 'DB_UNAVAILABLE' : 'SERVER_ERROR'),
+    ...(err?.field ? { field: err.field } : {}),
     error: err?.message || fallbackMessage,
     message: err?.message || fallbackMessage,
     ...(extra || {})
@@ -484,6 +485,7 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
     res.status(statusCode).json({
       success: false,
       code: err?.code || (statusCode === 400 ? 'VALIDATION_ERROR' : isUnavailable ? 'DB_UNAVAILABLE' : 'SERVER_ERROR'),
+      ...(err?.field ? { field: err.field } : {}),
       error: err?.message || 'Sync error',
       message: err?.message || 'Sync error',
       diagnostics: safeDiagnostics
@@ -2107,8 +2109,38 @@ apiRouter.get('/products', async (_req: Request, res: Response) => {
   }
 });
 
+apiRouter.get(['/products/search', '/products/search/'], async (req: Request, res: Response) => {
+  try {
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 20);
+    const result = await dbManager.searchProducts({ q, page, limit });
+    res.json({
+      success: true,
+      count: result.data.length,
+      data: result.data,
+      pagination: result.pagination
+    });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to search products');
+  }
+});
+
 apiRouter.post('/products', async (req: Request, res: Response) => {
   try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Insufficient permissions to create products.' });
+    }
+    if (!req.body || !String(req.body.name || '').trim()) {
+      return res.status(400).json({ success: false, field: 'name', message: 'Product name is required.' });
+    }
+    if (!String(req.body.sku || req.body.itemCode || '').trim()) {
+      return res.status(400).json({ success: false, field: 'sku', message: 'Product SKU / code is required.' });
+    }
     const prod = { ...req.body, id: req.body.id || `prod-${Date.now()}` };
     const saved = await dbManager.saveProduct(prod);
     res.status(201).json({ success: true, data: saved });
@@ -2120,6 +2152,13 @@ apiRouter.post('/products', async (req: Request, res: Response) => {
 // Batch Product Import (Excel / CSV Hub)
 apiRouter.post(['/products/import', '/products/import/'], async (req: Request, res: Response) => {
   try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Insufficient permissions to import products.' });
+    }
     const { products, rows } = req.body || {};
     const list = Array.isArray(products) ? products : (Array.isArray(rows) ? rows : (Array.isArray(req.body) ? req.body : []));
     if (!list || list.length === 0) {
@@ -2141,6 +2180,13 @@ apiRouter.post(['/products/import', '/products/import/'], async (req: Request, r
 
 apiRouter.put('/products/:id', async (req: Request, res: Response) => {
   try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Insufficient permissions to update products.' });
+    }
     const { id } = req.params;
     const saved = await dbManager.saveProduct({ ...req.body, id });
     res.json({ success: true, data: saved });
@@ -2151,6 +2197,13 @@ apiRouter.put('/products/:id', async (req: Request, res: Response) => {
 
 apiRouter.delete('/products/:id', async (req: Request, res: Response) => {
   try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Insufficient permissions to delete products.' });
+    }
     await dbManager.deleteProduct(req.params.id);
     res.json({ success: true, message: 'Product deleted from MySQL.' });
   } catch (err: any) {

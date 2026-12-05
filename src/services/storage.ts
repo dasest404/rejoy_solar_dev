@@ -2840,6 +2840,17 @@ class StorageService {
     return this.get<ProductItem[]>(STORAGE_KEYS.PRODUCTS, initialProducts);
   }
 
+  async searchProductsAsync(params: { q?: string; page?: number; limit?: number } = {}): Promise<{
+    data: ProductItem[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    const res = await apiClient.searchProducts(params);
+    return {
+      data: (res.data || []) as ProductItem[],
+      pagination: res.pagination
+    };
+  }
+
   async saveProductAsync(product: ProductItem): Promise<ProductItem> {
     const products = this.getProducts();
     const validation = validateProduct(product, products, product.id);
@@ -2869,9 +2880,16 @@ class StorageService {
           .map(c => ({ unit: String(c.unit).trim().toUpperCase(), factorToBase: Number(c.factorToBase) }))
       : existingProd?.unitConversions;
 
+    const cleanSku = String(product.sku || existingProd?.sku || '').trim().toUpperCase();
+    const cleanName = String(product.name || existingProd?.name || '').trim();
+    const cleanCategory = String(product.category || existingProd?.category || 'Solar Panels').trim();
+
     const candidate: ProductItem = {
       ...product,
       id: product.id || `prod-${Date.now()}`,
+      sku: cleanSku,
+      name: cleanName,
+      category: cleanCategory as ProductItem['category'],
       unit: baseUnit as ProductItem['unit'],
       baseUnit,
       allowedSellingUnits,
@@ -2886,7 +2904,19 @@ class StorageService {
       updatedAt: now
     };
 
-    const committed = await this.confirmSyncPush('products', candidate);
+    let committed: ProductItem;
+    try {
+      committed = await this.confirmSyncPush('products', candidate);
+    } catch (err: any) {
+      if (err?.status === 409 || err?.code === 'DUPLICATE_PRODUCT_SKU' || err?.code === 'DUPLICATE_PRODUCT_NAME') {
+        const inferredField =
+          err?.field ||
+          (err?.code === 'DUPLICATE_PRODUCT_NAME' || String(err?.message || '').toLowerCase().includes('with name') ? 'name' : 'sku');
+        throw new DuplicateRecordError(err?.message || 'Duplicate product detected', inferredField);
+      }
+      throw err;
+    }
+
     const nextList = [...products];
     const idx = nextList.findIndex(p => p.id === committed.id);
     if (idx >= 0) {

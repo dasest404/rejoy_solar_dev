@@ -840,21 +840,72 @@ class ApiClient {
 
   // --- Products ---
   async getProducts(): Promise<any[]> {
-    const res = await this.request(`${this.baseUrl}/products`);
+    const res = await this.request(`${this.baseUrl}/products`, {
+      headers: this.getAuthHeaders()
+    });
     return (await this.handleResponse(res)) || [];
+  }
+
+  async searchProducts(params: {
+    q?: string;
+    page?: number;
+    limit?: number;
+  } = {}): Promise<{
+    data: any[];
+    pagination: {
+      page: number;
+      limit: number;
+      total: number;
+      totalPages: number;
+      hasMore: boolean;
+    };
+  }> {
+    const qs = new URLSearchParams();
+    if (params.q !== undefined && params.q !== '') qs.set('q', params.q);
+    if (params.page !== undefined) qs.set('page', String(params.page));
+    if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    const queryStr = qs.toString();
+    const url = `${this.baseUrl}/products/search${queryStr ? `?${queryStr}` : ''}`;
+    const res = await this.request(url, {
+      headers: this.getAuthHeaders()
+    });
+    const text = await res.text().catch(() => '');
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    if (!res.ok || json?.success === false) {
+      const err = new Error(json?.error || json?.message || `Product search failed (HTTP ${res.status})`);
+      (err as any).status = res.status;
+      throw err;
+    }
+    const rows = Array.isArray(json?.data) ? json.data : [];
+    const pg = json?.pagination || {
+      page: Number(params.page || 1),
+      limit: Number(params.limit || 20),
+      total: rows.length,
+      totalPages: 1,
+      hasMore: false
+    };
+    return { data: rows, pagination: pg };
   }
 
   async saveProduct(item: any): Promise<any> {
     const res = await this.request(`${this.baseUrl}/products`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(item)
     });
     return await this.handleResponse(res);
   }
 
   async deleteProduct(id: string): Promise<boolean> {
-    const res = await this.request(`${this.baseUrl}/products/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const res = await this.request(`${this.baseUrl}/products/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: this.getAuthHeaders()
+    });
     await this.handleResponse(res);
     return true;
   }

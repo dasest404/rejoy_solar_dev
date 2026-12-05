@@ -44,6 +44,8 @@ import { PurchaseOrderSummaryModal } from './purchase_order/PurchaseOrderSummary
 import { VendorBillAttachmentsSection } from './purchase_order/VendorBillAttachmentsSection';
 import { SearchableVendorSelect } from '../common/SearchableVendorSelect';
 import { QuickVendorModal } from '../common/QuickVendorModal';
+import { SearchableProductSelect } from '../common/SearchableProductSelect';
+import { QuickProductModal } from '../common/QuickProductModal';
 
 export const PurchaseOrderEntry: React.FC = () => {
   const { refreshTrigger, triggerRefresh, showToast } = useApp();
@@ -67,6 +69,9 @@ export const PurchaseOrderEntry: React.FC = () => {
   const [isQuickVendorOpen, setIsQuickVendorOpen] = useState(false);
   const [quickVendorPrefill, setQuickVendorPrefill] = useState('');
   const [extraVendors, setExtraVendors] = useState<Vendor[]>([]);
+  const [isQuickProductOpen, setIsQuickProductOpen] = useState(false);
+  const [quickProductPrefill, setQuickProductPrefill] = useState('');
+  const [extraProducts, setExtraProducts] = useState<ProductItem[]>([]);
 
   // Payment modal form state
   const [poPayDate, setPoPayDate] = useState(new Date().toISOString().slice(0, 10));
@@ -145,6 +150,18 @@ export const PurchaseOrderEntry: React.FC = () => {
     return Array.from(byId.values());
   }, [extraVendors, vendors]);
   const products = useMemo(() => storageService.getProducts(), [refreshTrigger, syncTick]);
+  const availableProducts = useMemo(() => {
+    const byId = new Map<string, ProductItem>();
+    for (const p of extraProducts) {
+      byId.set(p.id, p);
+    }
+    for (const p of products) {
+      if (!byId.has(p.id)) {
+        byId.set(p.id, p);
+      }
+    }
+    return Array.from(byId.values());
+  }, [extraProducts, products]);
   const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, syncTick]);
   const warehouses = useMemo(() => storageService.getWarehouses(), [refreshTrigger, syncTick]);
 
@@ -210,22 +227,27 @@ export const PurchaseOrderEntry: React.FC = () => {
   }, [orders, searchQuery, statusFilter]);
 
   // When a product is chosen in line items builder
-  const handleProductSelect = (prodId: string) => {
+  const handleProductSelect = (prodId: string, overrideProduct?: ProductItem | null) => {
     setSelectedProductId(prodId);
     setLineItemError('');
-    if (!prodId) return;
+    if (!prodId) {
+      setItemUnit('NOS');
+      setItemUnitPrice(0);
+      setItemTaxRate(12);
+      return;
+    }
+
+    const prod = overrideProduct || availableProducts.find(p => p.id === prodId);
 
     // Check if product is already in line items
     const existing = lineItems.find(it => it.productId === prodId);
     if (existing) {
-      const prod = products.find(p => p.id === prodId);
       const msg = `Product "${prod?.name || prodId}" is already added to this Purchase Order (Ordered: ${existing.orderedQuantity} ${existing.unit}). Please adjust the existing item quantity instead of adding it again.`;
       setLineItemError(msg);
       showToast(msg, 'warning');
       return;
     }
 
-    const prod = products.find(p => p.id === prodId);
     if (prod) {
       const baseU = getProductBaseUnit(prod);
       setItemUnit(baseU);
@@ -242,8 +264,8 @@ export const PurchaseOrderEntry: React.FC = () => {
   };
 
   const selectedLineProduct = useMemo(
-    () => products.find(p => p.id === selectedProductId),
-    [products, selectedProductId]
+    () => availableProducts.find(p => p.id === selectedProductId),
+    [availableProducts, selectedProductId]
   );
 
   const selectedLineUnitOptions = useMemo(
@@ -278,7 +300,7 @@ export const PurchaseOrderEntry: React.FC = () => {
       return;
     }
 
-    const prod = products.find(p => p.id === selectedProductId);
+    const prod = availableProducts.find(p => p.id === selectedProductId);
     if (!prod) return;
 
     // Strict duplicate check before adding
@@ -1122,33 +1144,44 @@ export const PurchaseOrderEntry: React.FC = () => {
 
                 <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
                   <div className="sm:col-span-4">
-                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                      Product Catalog Item *
-                    </label>
-                    <select
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label htmlFor="po-product-select" className="block text-[11px] font-semibold text-slate-600">
+                        Product Catalog Item *
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuickProductPrefill('');
+                          setIsQuickProductOpen(true);
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-700 hover:text-amber-800 cursor-pointer"
+                      >
+                        <PackagePlus className="w-3 h-3" />
+                        <span>+ Add New Product</span>
+                      </button>
+                    </div>
+                    <SearchableProductSelect
+                      id="po-product-select"
                       value={selectedProductId}
-                      onChange={e => handleProductSelect(e.target.value)}
-                      className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
-                    >
-                      <option value="">-- Select Product to Order --</option>
-                      {products.map(p => {
-                        const isAlreadyAdded = lineItems.some(
-                          it => it.productId === p.id || (p.sku && it.sku === p.sku)
-                        );
-                        return (
-                          <option
-                            key={p.id}
-                            value={p.id}
-                            disabled={isAlreadyAdded}
-                            className={isAlreadyAdded ? 'text-slate-400 bg-slate-50' : ''}
-                          >
-                            {isAlreadyAdded
-                              ? `[Already in PO] ${p.sku} - ${p.name}`
-                              : `${p.sku} - ${p.name} (Stock: ${formatStockQty(p.currentStock, p.quantityPrecision)} ${getProductBaseUnit(p)})`}
-                          </option>
-                        );
-                      })}
-                    </select>
+                      products={availableProducts}
+                      disabledProductIds={lineItems.map(it => it.productId)}
+                      disabledSkus={lineItems.map(it => it.sku || '').filter(Boolean)}
+                      onChange={selected => {
+                        if (selected) {
+                          setExtraProducts(prev =>
+                            prev.some(p => p.id === selected.id) ? prev : [selected, ...prev]
+                          );
+                          handleProductSelect(selected.id, selected);
+                        } else {
+                          handleProductSelect('');
+                        }
+                      }}
+                      onOpenAddModal={prefill => {
+                        setQuickProductPrefill(prefill || '');
+                        setIsQuickProductOpen(true);
+                      }}
+                      placeholder="Search product name, SKU, or category..."
+                    />
                   </div>
 
                   <div className="sm:col-span-2">
@@ -1538,7 +1571,7 @@ export const PurchaseOrderEntry: React.FC = () => {
         <EditPurchaseOrderModal
           order={editingPO}
           vendors={availableVendors}
-          products={products}
+          products={availableProducts}
           projects={projects}
           onClose={() => setEditingPOId(null)}
           onOrderSaved={handleOrderSavedFromModal}
@@ -1801,6 +1834,21 @@ export const PurchaseOrderEntry: React.FC = () => {
           setFormError('');
           triggerRefresh();
           showToast(`Vendor "${createdVendor.name}" saved & selected`, 'success');
+        }}
+      />
+
+      <QuickProductModal
+        isOpen={isQuickProductOpen}
+        onClose={() => setIsQuickProductOpen(false)}
+        initialQuery={quickProductPrefill}
+        defaultVendorId={formVendorId}
+        vendors={availableVendors}
+        warehouses={warehouses}
+        onCreated={createdProduct => {
+          setExtraProducts(prev => [createdProduct, ...prev.filter(p => p.id !== createdProduct.id)]);
+          handleProductSelect(createdProduct.id, createdProduct);
+          triggerRefresh();
+          showToast(`Product "${createdProduct.name}" (${createdProduct.sku}) saved & selected`, 'success');
         }}
       />
     </div>

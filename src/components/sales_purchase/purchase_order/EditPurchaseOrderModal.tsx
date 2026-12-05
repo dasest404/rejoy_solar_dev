@@ -14,6 +14,8 @@ import {
 import { VendorBillAttachmentsSection } from './VendorBillAttachmentsSection';
 import { SearchableVendorSelect } from '../../common/SearchableVendorSelect';
 import { QuickVendorModal } from '../../common/QuickVendorModal';
+import { SearchableProductSelect } from '../../common/SearchableProductSelect';
+import { QuickProductModal } from '../../common/QuickProductModal';
 import {
   Edit3,
   X,
@@ -78,6 +80,22 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
     }
     return Array.from(byId.values());
   }, [extraVendors, vendors]);
+  const [extraProducts, setExtraProducts] = useState<ProductItem[]>([]);
+  const [isQuickProductOpen, setIsQuickProductOpen] = useState(false);
+  const [quickProductPrefill, setQuickProductPrefill] = useState('');
+
+  const availableProducts = useMemo(() => {
+    const byId = new Map<string, ProductItem>();
+    for (const p of extraProducts) {
+      byId.set(p.id, p);
+    }
+    for (const p of products) {
+      if (!byId.has(p.id)) {
+        byId.set(p.id, p);
+      }
+    }
+    return Array.from(byId.values());
+  }, [extraProducts, products]);
 
   useEffect(() => {
     storageService
@@ -125,22 +143,27 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
   const [formError, setFormError] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
 
-  const handleProductSelect = (prodId: string) => {
+  const handleProductSelect = (prodId: string, overrideProduct?: ProductItem | null) => {
     setSelectedProductId(prodId);
     setLineItemError('');
-    if (!prodId) return;
+    if (!prodId) {
+      setNewItemUnit('NOS');
+      setNewItemUnitPrice(0);
+      setNewItemTaxPercent(12);
+      return;
+    }
+
+    const prod = overrideProduct || availableProducts.find(p => p.id === prodId);
 
     // Check if product is already in line items
     const existing = items.find(it => it.productId === prodId);
     if (existing) {
-      const prod = products.find(p => p.id === prodId);
       const msg = `Product "${prod?.name || prodId}" is already included in this Purchase Order (Ordered: ${existing.orderedQuantity} ${existing.unit}). Please adjust its quantity above instead of adding it again.`;
       setLineItemError(msg);
       showToast(msg, 'warning');
       return;
     }
 
-    const prod = products.find(p => p.id === prodId);
     if (prod) {
       setNewItemUnit(getProductBaseUnit(prod));
       setNewItemUnitPrice(prod.unitPrice);
@@ -153,8 +176,8 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
   };
 
   const selectedNewProduct = useMemo(
-    () => products.find(p => p.id === selectedProductId),
-    [products, selectedProductId]
+    () => availableProducts.find(p => p.id === selectedProductId),
+    [availableProducts, selectedProductId]
   );
 
   const newProductUnitOptions = useMemo(
@@ -175,7 +198,7 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
       return;
     }
 
-    const prod = products.find(p => p.id === selectedProductId);
+    const prod = availableProducts.find(p => p.id === selectedProductId);
     if (!prod) return;
 
     // Strict duplicate check before adding
@@ -758,33 +781,46 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
 
             {/* Add another product row */}
             <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200/80 space-y-2">
-              <span className="text-[11px] font-bold text-slate-700 uppercase tracking-wider block">
-                Add Product to Purchase Order
-              </span>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-slate-700 uppercase tracking-wider">
+                  Add Product to Purchase Order
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickProductPrefill('');
+                    setIsQuickProductOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-amber-700 hover:text-amber-800 cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>+ Add New Product</span>
+                </button>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-end">
                 <div className="sm:col-span-4">
-                  <select
+                  <SearchableProductSelect
+                    id="edit-po-product-select"
                     value={selectedProductId}
-                    onChange={e => handleProductSelect(e.target.value)}
-                    className="w-full px-3 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
-                  >
-                    <option value="">-- Choose Product to Append --</option>
-                    {products.map(p => {
-                      const isAlreadyInPO = items.some(
-                        it => it.productId === p.id || (p.sku && it.sku === p.sku)
-                      );
-                      return (
-                        <option
-                          key={p.id}
-                          value={p.id}
-                          disabled={isAlreadyInPO}
-                          className={isAlreadyInPO ? 'text-slate-400 bg-slate-50' : ''}
-                        >
-                          {isAlreadyInPO ? `[Already in PO] ${p.sku} - ${p.name}` : `${p.sku} - ${p.name}`}
-                        </option>
-                      );
-                    })}
-                  </select>
+                    products={availableProducts}
+                    disabledProductIds={items.map(it => it.productId)}
+                    disabledSkus={items.map(it => it.sku || '').filter(Boolean)}
+                    onChange={selected => {
+                      if (selected) {
+                        setExtraProducts(prev =>
+                          prev.some(p => p.id === selected.id) ? prev : [selected, ...prev]
+                        );
+                        handleProductSelect(selected.id, selected);
+                      } else {
+                        handleProductSelect('');
+                      }
+                    }}
+                    onOpenAddModal={prefill => {
+                      setQuickProductPrefill(prefill || '');
+                      setIsQuickProductOpen(true);
+                    }}
+                    placeholder="Search product name, SKU, or category..."
+                  />
                 </div>
 
                 <div className="sm:col-span-2">
@@ -949,6 +985,21 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
           setFormError('');
           triggerRefresh();
           showToast(`Vendor "${createdVendor.name}" saved & selected`, 'success');
+        }}
+      />
+
+      <QuickProductModal
+        isOpen={isQuickProductOpen}
+        onClose={() => setIsQuickProductOpen(false)}
+        initialQuery={quickProductPrefill}
+        defaultVendorId={vendorId}
+        vendors={availableVendors}
+        warehouses={warehouses}
+        onCreated={createdProduct => {
+          setExtraProducts(prev => [createdProduct, ...prev.filter(p => p.id !== createdProduct.id)]);
+          handleProductSelect(createdProduct.id, createdProduct);
+          triggerRefresh();
+          showToast(`Product "${createdProduct.name}" (${createdProduct.sku}) saved & selected`, 'success');
         }}
       />
     </div>

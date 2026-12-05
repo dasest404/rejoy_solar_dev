@@ -2823,147 +2823,242 @@ function spConvertToBaseQuantityPhp($quantity, $fromUnit, $prodRow) {
 }
 
 // Helper: Products
-function saveProductToDb($pdo, $item) {
-    $id = !empty($item['id']) ? $item['id'] : ('prod-' . round(microtime(true) * 1000));
-    $ex = fetchExistingRowPhp($pdo, 'solar_products', $id);
-    $name = $item['name'] ?? ($ex['name'] ?? 'Solar Product');
-    $sku = $item['sku'] ?? $item['itemCode'] ?? ($ex['sku'] ?? $id);
-    $category = $item['category'] ?? ($ex['category'] ?? 'Solar Panels');
-    $brand = $item['brand'] ?? ($ex['brand'] ?? '');
-    $model = $item['model'] ?? ($ex['model'] ?? '');
-    $specs = $item['specification'] ?? $item['specifications'] ?? ($ex['specifications'] ?? '');
-    $unit = trim((string)($item['unit'] ?? $item['baseUnit'] ?? $item['base_unit'] ?? ($ex['unit'] ?? 'Nos'))) ?: 'Nos';
-    $baseUnit = trim((string)($item['baseUnit'] ?? $item['base_unit'] ?? $item['unit'] ?? ($ex['base_unit'] ?? $unit))) ?: $unit;
-    $allowedSellingUnits = array_key_exists('allowedSellingUnits', $item)
-        ? spParseAllowedUnitsPhp($item['allowedSellingUnits'])
-        : spParseAllowedUnitsPhp($ex['allowed_selling_units_json'] ?? null);
-    $unitConversions = array_key_exists('unitConversions', $item)
-        ? spParseUnitConversionsPhp($item['unitConversions'])
-        : spParseUnitConversionsPhp($ex['unit_conversions_json'] ?? null);
-    $allowedSellingUnitsJson = json_encode($allowedSellingUnits);
-    $unitConversionsJson = json_encode($unitConversions);
-    $rawPrec = $item['quantityPrecision'] ?? $item['quantity_precision'] ?? ($ex['quantity_precision'] ?? null);
-    $quantityPrecision = $rawPrec !== null ? max(0, min(4, intval($rawPrec))) : 3;
-    $allowFractionalSale = (
-        array_key_exists('allowFractionalSale', $item)
-            ? (bool)$item['allowFractionalSale']
-            : (!isset($ex['allow_fractional_sale']) || (bool)$ex['allow_fractional_sale'])
-    ) ? 1 : 0;
-
-    $hsnCode = $item['hsnCode'] ?? $item['hsn_code'] ?? ($ex['hsn_code'] ?? '');
-    $providedGst = $item['gstRate'] ?? $item['taxRate'] ?? $item['gst_rate'] ?? $item['tax_rate'] ?? null;
-    if ($providedGst !== null && trim((string)$providedGst) !== '') {
-        if (!is_numeric($providedGst)) {
-            throw new Exception('Invalid GST rate: must be a valid percentage between 0 and 100.');
-        }
-        $parsedGst = floatval($providedGst);
-        if ($parsedGst < 0 || $parsedGst > 100) {
-            throw new Exception('Invalid GST rate: must be a non-negative percentage between 0 and 100.');
-        }
-        $gstRate = round($parsedGst, 2);
-    } else {
-        $gstRate = isset($ex['gst_rate']) && $ex['gst_rate'] !== null ? floatval($ex['gst_rate']) : 18.0;
-    }
-    $rawPrice = $item['unitPrice'] ?? $item['unit_price'] ?? ($ex['unit_price'] ?? null);
-    $unitPrice = $rawPrice !== null ? floatval($rawPrice) : 0.0;
-    $rawSelling = $item['sellingPrice'] ?? $item['selling_price'] ?? ($ex['selling_price'] ?? null);
-    $sellingPrice = $rawSelling !== null ? floatval($rawSelling) : $unitPrice;
-    $rawStock = $item['currentStock'] ?? $item['current_stock'] ?? ($ex['current_stock'] ?? null);
-    $currentStock = $rawStock !== null ? spRoundQty4Php($rawStock) : 0.0;
-    $rawReorder = $item['minStockThreshold'] ?? $item['reorderLevel'] ?? $item['minStockLevel'] ?? $item['reorder_level'] ?? ($ex['reorder_level'] ?? null);
-    $reorderLevel = $rawReorder !== null ? spRoundQty4Php($rawReorder) : 10.0;
-    $warehouseId = $item['warehouseId'] ?? $item['warehouse_id'] ?? ($ex['warehouse_id'] ?? '');
-    $warehouseName = $item['warehouseName'] ?? $item['warehouse_name'] ?? ($ex['warehouse_name'] ?? '');
-    $location = $item['location'] ?? ($ex['location'] ?? $warehouseName);
-    $prefVendorId = $item['preferredVendorId'] ?? $item['preferred_vendor_id'] ?? ($ex['preferred_vendor_id'] ?? '');
-    $prefVendorName = $item['preferredVendorName'] ?? $item['preferred_vendor_name'] ?? ($ex['preferred_vendor_name'] ?? '');
-    $exStocks = !empty($ex['warehouse_stocks_json']) ? (json_decode($ex['warehouse_stocks_json'], true) ?: []) : [];
-    $warehouseStocks = (isset($item['warehouseStocks']) && is_array($item['warehouseStocks'])) ? $item['warehouseStocks'] : $exStocks;
-    $warehouseStocksJson = json_encode(empty($warehouseStocks) ? new stdClass() : $warehouseStocks);
-    $status = $item['status'] ?? ($ex['status'] ?? 'ACTIVE');
-
-    $stmt = $pdo->prepare("
-        INSERT INTO `solar_products` (
-            `id`, `name`, `sku`, `category`, `brand`, `model`,
-            `specifications`, `unit`, `base_unit`, `allowed_selling_units_json`, `unit_conversions_json`,
-            `quantity_precision`, `allow_fractional_sale`,
-            `hsn_code`, `gst_rate`,
-            `unit_price`, `selling_price`, `current_stock`, `reorder_level`,
-            `location`, `warehouse_id`, `warehouse_name`, `warehouse_stocks_json`,
-            `preferred_vendor_id`, `preferred_vendor_name`, `status`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE
-            `name` = VALUES(`name`),
-            `sku` = VALUES(`sku`),
-            `category` = VALUES(`category`),
-            `brand` = VALUES(`brand`),
-            `model` = VALUES(`model`),
-            `specifications` = VALUES(`specifications`),
-            `unit` = VALUES(`unit`),
-            `base_unit` = VALUES(`base_unit`),
-            `allowed_selling_units_json` = VALUES(`allowed_selling_units_json`),
-            `unit_conversions_json` = VALUES(`unit_conversions_json`),
-            `quantity_precision` = VALUES(`quantity_precision`),
-            `allow_fractional_sale` = VALUES(`allow_fractional_sale`),
-            `hsn_code` = VALUES(`hsn_code`),
-            `gst_rate` = VALUES(`gst_rate`),
-            `unit_price` = VALUES(`unit_price`),
-            `selling_price` = VALUES(`selling_price`),
-            `current_stock` = VALUES(`current_stock`),
-            `reorder_level` = VALUES(`reorder_level`),
-            `location` = VALUES(`location`),
-            `warehouse_id` = VALUES(`warehouse_id`),
-            `warehouse_name` = VALUES(`warehouse_name`),
-            `warehouse_stocks_json` = VALUES(`warehouse_stocks_json`),
-            `preferred_vendor_id` = VALUES(`preferred_vendor_id`),
-            `preferred_vendor_name` = VALUES(`preferred_vendor_name`),
-            `status` = VALUES(`status`)
-    ");
-    $stmt->execute([
-        $id, $name, $sku, $category, $brand, $model,
-        $specs, $unit, $baseUnit, $allowedSellingUnitsJson, $unitConversionsJson,
-        $quantityPrecision, $allowFractionalSale,
-        $hsnCode, $gstRate,
-        $unitPrice, $sellingPrice, $currentStock, $reorderLevel,
-        $location, $warehouseId, $warehouseName, $warehouseStocksJson,
-        $prefVendorId, $prefVendorName, $status
-    ]);
-
-    return array_merge($item, [
-        'id' => $id,
-        'name' => $name,
-        'sku' => $sku,
-        'itemCode' => $sku,
-        'category' => $category,
-        'brand' => $brand,
-        'model' => $model,
-        'specifications' => $specs,
-        'specification' => $specs,
+function mapProductRowPhp($r) {
+    $whStocks = !empty($r['warehouse_stocks_json']) ? (json_decode($r['warehouse_stocks_json'], true) ?: []) : [];
+    $minStock = isset($r['reorder_level']) ? spRoundQty4Php($r['reorder_level']) : 0.0;
+    $gst = isset($r['gst_rate']) ? floatval($r['gst_rate']) : 18.0;
+    $unitPrice = floatval($r['unit_price'] ?? 0);
+    $sellingPrice = floatval($r['selling_price'] ?? 0);
+    $unit = $r['unit'] ?? 'Nos';
+    $baseUnit = !empty($r['base_unit']) ? $r['base_unit'] : $unit;
+    $allowedSellingUnits = spParseAllowedUnitsPhp($r['allowed_selling_units_json'] ?? null);
+    $unitConversions = spParseUnitConversionsPhp($r['unit_conversions_json'] ?? null);
+    $quantityPrecision = isset($r['quantity_precision']) ? max(0, min(4, intval($r['quantity_precision']))) : 3;
+    $allowFractionalSale = isset($r['allow_fractional_sale']) ? (bool)$r['allow_fractional_sale'] : true;
+    return [
+        'id' => $r['id'],
+        'name' => $r['name'],
+        'sku' => $r['sku'],
+        'itemCode' => $r['sku'],
+        'category' => $r['category'],
+        'brand' => $r['brand'] ?? '',
+        'model' => $r['model'] ?? '',
+        'specifications' => $r['specifications'] ?? '',
+        'specification' => $r['specifications'] ?? '',
         'unit' => $unit,
         'baseUnit' => $baseUnit,
         'allowedSellingUnits' => $allowedSellingUnits,
         'unitConversions' => $unitConversions,
         'quantityPrecision' => $quantityPrecision,
-        'allowFractionalSale' => (bool)$allowFractionalSale,
-        'hsnCode' => $hsnCode,
-        'gstRate' => $gstRate,
-        'taxRate' => $gstRate,
+        'allowFractionalSale' => $allowFractionalSale,
+        'hsnCode' => $r['hsn_code'] ?? '',
+        'gstRate' => $gst,
+        'taxRate' => $gst,
         'unitPrice' => $unitPrice,
         'sellingPrice' => $sellingPrice,
-        'currentStock' => $currentStock,
-        'reorderLevel' => $reorderLevel,
-        'minStockLevel' => $reorderLevel,
-        'minStockThreshold' => $reorderLevel,
-        'location' => $location,
-        'warehouseId' => $warehouseId,
-        'warehouseName' => $warehouseName,
-        'warehouseStocks' => $warehouseStocks,
-        'preferredVendorId' => $prefVendorId,
-        'preferredVendorName' => $prefVendorName,
-        'status' => $status,
-        'createdAt' => $item['createdAt'] ?? ($ex['created_at'] ?? date('c')),
-        'updatedAt' => date('c')
-    ]);
+        'currentStock' => spRoundQty4Php($r['current_stock'] ?? 0),
+        'reorderLevel' => $minStock,
+        'minStockLevel' => $minStock,
+        'minStockThreshold' => $minStock,
+        'location' => $r['location'] ?? ($r['warehouse_name'] ?? ''),
+        'warehouseId' => $r['warehouse_id'] ?? '',
+        'warehouseName' => $r['warehouse_name'] ?? '',
+        'warehouseStocks' => $whStocks,
+        'preferredVendorId' => $r['preferred_vendor_id'] ?? '',
+        'preferredVendorName' => $r['preferred_vendor_name'] ?? '',
+        'status' => $r['status'] ?? 'ACTIVE',
+        'createdAt' => $r['created_at'],
+        'updatedAt' => $r['updated_at'] ?? $r['created_at']
+    ];
+}
+
+function saveProductToDb($pdo, $item) {
+    $id = trim((string)(!empty($item['id']) ? $item['id'] : ('prod-' . round(microtime(true) * 1000))));
+    $startedTx = false;
+    if (!$pdo->inTransaction()) {
+        $pdo->beginTransaction();
+        $startedTx = true;
+    }
+
+    try {
+        $exStmt = $pdo->prepare('SELECT * FROM `solar_products` WHERE `id` = ? LIMIT 1 FOR UPDATE');
+        $exStmt->execute([$id]);
+        $ex = $exStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+
+        $name = trim((string)($item['name'] ?? ($ex['name'] ?? '')));
+        if ($name === '') {
+            throw new Exception('Product name is required.', 400);
+        }
+
+        $sku = strtoupper(trim((string)($item['sku'] ?? $item['itemCode'] ?? ($ex['sku'] ?? ''))));
+        if ($sku === '') {
+            throw new Exception('Product SKU / code is required.', 400);
+        }
+
+        $category = trim((string)($item['category'] ?? ($ex['category'] ?? 'Solar Panels'))) ?: 'Solar Panels';
+        $brand = trim((string)($item['brand'] ?? ($ex['brand'] ?? '')));
+        $model = trim((string)($item['model'] ?? ($ex['model'] ?? '')));
+        $specs = trim((string)($item['specification'] ?? $item['specifications'] ?? ($ex['specifications'] ?? '')));
+        $unit = strtoupper(trim((string)($item['unit'] ?? $item['baseUnit'] ?? $item['base_unit'] ?? ($ex['unit'] ?? 'NOS')))) ?: 'NOS';
+        $baseUnit = strtoupper(trim((string)($item['baseUnit'] ?? $item['base_unit'] ?? $item['unit'] ?? ($ex['base_unit'] ?? $unit)))) ?: $unit;
+        $allowedSellingUnits = array_key_exists('allowedSellingUnits', $item)
+            ? spParseAllowedUnitsPhp($item['allowedSellingUnits'])
+            : spParseAllowedUnitsPhp($ex['allowed_selling_units_json'] ?? null);
+        $unitConversions = array_key_exists('unitConversions', $item)
+            ? spParseUnitConversionsPhp($item['unitConversions'])
+            : spParseUnitConversionsPhp($ex['unit_conversions_json'] ?? null);
+        $allowedSellingUnitsJson = json_encode($allowedSellingUnits);
+        $unitConversionsJson = json_encode($unitConversions);
+        $rawPrec = $item['quantityPrecision'] ?? $item['quantity_precision'] ?? ($ex['quantity_precision'] ?? null);
+        $quantityPrecision = $rawPrec !== null ? max(0, min(4, intval($rawPrec))) : 3;
+        $allowFractionalSale = (
+            array_key_exists('allowFractionalSale', $item)
+                ? (bool)$item['allowFractionalSale']
+                : (!isset($ex['allow_fractional_sale']) || (bool)$ex['allow_fractional_sale'])
+        ) ? 1 : 0;
+
+        $hsnCode = trim((string)($item['hsnCode'] ?? $item['hsn_code'] ?? ($ex['hsn_code'] ?? '')));
+        $providedGst = $item['gstRate'] ?? $item['taxRate'] ?? $item['gst_rate'] ?? $item['tax_rate'] ?? null;
+        if ($providedGst !== null && trim((string)$providedGst) !== '') {
+            if (!is_numeric($providedGst)) {
+                throw new Exception('Invalid GST rate: must be a valid percentage between 0 and 100.', 400);
+            }
+            $parsedGst = floatval($providedGst);
+            if ($parsedGst < 0 || $parsedGst > 100) {
+                throw new Exception('Invalid GST rate: must be a non-negative percentage between 0 and 100.', 400);
+            }
+            $gstRate = round($parsedGst, 2);
+        } else {
+            $gstRate = isset($ex['gst_rate']) && $ex['gst_rate'] !== null ? floatval($ex['gst_rate']) : 18.0;
+        }
+        $rawPrice = $item['unitPrice'] ?? $item['unit_price'] ?? ($ex['unit_price'] ?? null);
+        $unitPrice = $rawPrice !== null ? max(0.0, floatval($rawPrice)) : 0.0;
+        $rawSelling = $item['sellingPrice'] ?? $item['selling_price'] ?? ($ex['selling_price'] ?? null);
+        $sellingPrice = $rawSelling !== null ? max(0.0, floatval($rawSelling)) : $unitPrice;
+        $rawStock = $item['currentStock'] ?? $item['current_stock'] ?? ($ex['current_stock'] ?? null);
+        $currentStock = $rawStock !== null ? max(0.0, spRoundQty4Php($rawStock)) : 0.0;
+        $rawReorder = $item['minStockThreshold'] ?? $item['reorderLevel'] ?? $item['minStockLevel'] ?? $item['reorder_level'] ?? ($ex['reorder_level'] ?? null);
+        $reorderLevel = $rawReorder !== null ? max(0.0, spRoundQty4Php($rawReorder)) : 10.0;
+        $warehouseId = trim((string)($item['warehouseId'] ?? $item['warehouse_id'] ?? ($ex['warehouse_id'] ?? '')));
+        $warehouseName = trim((string)($item['warehouseName'] ?? $item['warehouse_name'] ?? ($ex['warehouse_name'] ?? '')));
+        $location = trim((string)($item['location'] ?? ($ex['location'] ?? $warehouseName)));
+        $prefVendorId = trim((string)($item['preferredVendorId'] ?? $item['preferred_vendor_id'] ?? ($ex['preferred_vendor_id'] ?? '')));
+        $prefVendorName = trim((string)($item['preferredVendorName'] ?? $item['preferred_vendor_name'] ?? ($ex['preferred_vendor_name'] ?? '')));
+        $exStocks = !empty($ex['warehouse_stocks_json']) ? (json_decode($ex['warehouse_stocks_json'], true) ?: []) : [];
+        $warehouseStocks = (isset($item['warehouseStocks']) && is_array($item['warehouseStocks'])) ? $item['warehouseStocks'] : $exStocks;
+        $warehouseStocksJson = json_encode(empty($warehouseStocks) ? new stdClass() : $warehouseStocks);
+        $status = $item['status'] ?? ($ex['status'] ?? 'ACTIVE');
+
+        // Duplicate validation inside transaction
+        $normSku = preg_replace('/\s+/', '', $sku);
+        $normName = preg_replace('/\s+/', ' ', strtolower($name));
+        $dupStmt = $pdo->prepare('SELECT `id`, `sku`, `name` FROM `solar_products` WHERE `id` <> ? FOR UPDATE');
+        $dupStmt->execute([$id]);
+        $otherRows = $dupStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        foreach ($otherRows as $row) {
+            $rowSku = preg_replace('/\s+/', '', strtoupper(trim((string)($row['sku'] ?? ''))));
+            if ($normSku !== '' && $rowSku !== '' && $normSku === $rowSku) {
+                throw new Exception("Product with SKU \"{$sku}\" already exists ({$row['name']}).", 409);
+            }
+            $rowName = preg_replace('/\s+/', ' ', strtolower(trim((string)($row['name'] ?? ''))));
+            if ($normName !== '' && $rowName !== '' && $normName === $rowName) {
+                $rowSkuDisp = $row['sku'] ?? $row['id'];
+                throw new Exception("Product with name \"{$name}\" already exists (SKU: {$rowSkuDisp}).", 409);
+            }
+        }
+
+        $stmt = $pdo->prepare("
+            INSERT INTO `solar_products` (
+                `id`, `name`, `sku`, `category`, `brand`, `model`,
+                `specifications`, `unit`, `base_unit`, `allowed_selling_units_json`, `unit_conversions_json`,
+                `quantity_precision`, `allow_fractional_sale`,
+                `hsn_code`, `gst_rate`,
+                `unit_price`, `selling_price`, `current_stock`, `reorder_level`,
+                `location`, `warehouse_id`, `warehouse_name`, `warehouse_stocks_json`,
+                `preferred_vendor_id`, `preferred_vendor_name`, `status`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+                `name` = VALUES(`name`),
+                `sku` = VALUES(`sku`),
+                `category` = VALUES(`category`),
+                `brand` = VALUES(`brand`),
+                `model` = VALUES(`model`),
+                `specifications` = VALUES(`specifications`),
+                `unit` = VALUES(`unit`),
+                `base_unit` = VALUES(`base_unit`),
+                `allowed_selling_units_json` = VALUES(`allowed_selling_units_json`),
+                `unit_conversions_json` = VALUES(`unit_conversions_json`),
+                `quantity_precision` = VALUES(`quantity_precision`),
+                `allow_fractional_sale` = VALUES(`allow_fractional_sale`),
+                `hsn_code` = VALUES(`hsn_code`),
+                `gst_rate` = VALUES(`gst_rate`),
+                `unit_price` = VALUES(`unit_price`),
+                `selling_price` = VALUES(`selling_price`),
+                `current_stock` = VALUES(`current_stock`),
+                `reorder_level` = VALUES(`reorder_level`),
+                `location` = VALUES(`location`),
+                `warehouse_id` = VALUES(`warehouse_id`),
+                `warehouse_name` = VALUES(`warehouse_name`),
+                `warehouse_stocks_json` = VALUES(`warehouse_stocks_json`),
+                `preferred_vendor_id` = VALUES(`preferred_vendor_id`),
+                `preferred_vendor_name` = VALUES(`preferred_vendor_name`),
+                `status` = VALUES(`status`)
+        ");
+        $stmt->execute([
+            $id, $name, $sku, $category, $brand, $model,
+            $specs, $unit, $baseUnit, $allowedSellingUnitsJson, $unitConversionsJson,
+            $quantityPrecision, $allowFractionalSale,
+            $hsnCode, $gstRate,
+            $unitPrice, $sellingPrice, $currentStock, $reorderLevel,
+            $location, $warehouseId, $warehouseName, $warehouseStocksJson,
+            $prefVendorId, $prefVendorName, $status
+        ]);
+
+        if ($startedTx && $pdo->inTransaction()) {
+            $pdo->commit();
+        }
+
+        return array_merge($item, [
+            'id' => $id,
+            'name' => $name,
+            'sku' => $sku,
+            'itemCode' => $sku,
+            'category' => $category,
+            'brand' => $brand,
+            'model' => $model,
+            'specifications' => $specs,
+            'specification' => $specs,
+            'unit' => $unit,
+            'baseUnit' => $baseUnit,
+            'allowedSellingUnits' => $allowedSellingUnits,
+            'unitConversions' => $unitConversions,
+            'quantityPrecision' => $quantityPrecision,
+            'allowFractionalSale' => (bool)$allowFractionalSale,
+            'hsnCode' => $hsnCode,
+            'gstRate' => $gstRate,
+            'taxRate' => $gstRate,
+            'unitPrice' => $unitPrice,
+            'sellingPrice' => $sellingPrice,
+            'currentStock' => $currentStock,
+            'reorderLevel' => $reorderLevel,
+            'minStockLevel' => $reorderLevel,
+            'minStockThreshold' => $reorderLevel,
+            'location' => $location,
+            'warehouseId' => $warehouseId,
+            'warehouseName' => $warehouseName,
+            'warehouseStocks' => $warehouseStocks,
+            'preferredVendorId' => $prefVendorId,
+            'preferredVendorName' => $prefVendorName,
+            'status' => $status,
+            'createdAt' => $item['createdAt'] ?? ($ex['created_at'] ?? date('c')),
+            'updatedAt' => date('c')
+        ]);
+    } catch (Exception $e) {
+        if ($startedTx && $pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+        throw $e;
+    }
 }
 
 // ==========================================================
@@ -10917,54 +11012,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_products` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
-        $data['products'] = array_map(function ($r) {
-            $whStocks = !empty($r['warehouse_stocks_json']) ? (json_decode($r['warehouse_stocks_json'], true) ?: []) : [];
-            $minStock = isset($r['reorder_level']) ? spRoundQty4Php($r['reorder_level']) : 0.0;
-            $gst = isset($r['gst_rate']) ? floatval($r['gst_rate']) : 18.0;
-            $unitPrice = floatval($r['unit_price'] ?? 0);
-            $sellingPrice = floatval($r['selling_price'] ?? 0);
-            $unit = $r['unit'] ?? 'Nos';
-            $baseUnit = !empty($r['base_unit']) ? $r['base_unit'] : $unit;
-            $allowedSellingUnits = spParseAllowedUnitsPhp($r['allowed_selling_units_json'] ?? null);
-            $unitConversions = spParseUnitConversionsPhp($r['unit_conversions_json'] ?? null);
-            $quantityPrecision = isset($r['quantity_precision']) ? max(0, min(4, intval($r['quantity_precision']))) : 3;
-            $allowFractionalSale = isset($r['allow_fractional_sale']) ? (bool)$r['allow_fractional_sale'] : true;
-            return [
-                'id' => $r['id'],
-                'name' => $r['name'],
-                'sku' => $r['sku'],
-                'itemCode' => $r['sku'],
-                'category' => $r['category'],
-                'brand' => $r['brand'] ?? '',
-                'model' => $r['model'] ?? '',
-                'specifications' => $r['specifications'] ?? '',
-                'specification' => $r['specifications'] ?? '',
-                'unit' => $unit,
-                'baseUnit' => $baseUnit,
-                'allowedSellingUnits' => $allowedSellingUnits,
-                'unitConversions' => $unitConversions,
-                'quantityPrecision' => $quantityPrecision,
-                'allowFractionalSale' => $allowFractionalSale,
-                'hsnCode' => $r['hsn_code'] ?? '',
-                'gstRate' => $gst,
-                'taxRate' => $gst,
-                'unitPrice' => $unitPrice,
-                'sellingPrice' => $sellingPrice,
-                'currentStock' => spRoundQty4Php($r['current_stock'] ?? 0),
-                'reorderLevel' => $minStock,
-                'minStockLevel' => $minStock,
-                'minStockThreshold' => $minStock,
-                'location' => $r['location'] ?? ($r['warehouse_name'] ?? ''),
-                'warehouseId' => $r['warehouse_id'] ?? '',
-                'warehouseName' => $r['warehouse_name'] ?? '',
-                'warehouseStocks' => $whStocks,
-                'preferredVendorId' => $r['preferred_vendor_id'] ?? '',
-                'preferredVendorName' => $r['preferred_vendor_name'] ?? '',
-                'status' => $r['status'] ?? 'ACTIVE',
-                'createdAt' => $r['created_at'],
-                'updatedAt' => $r['updated_at'] ?? $r['created_at']
-            ];
-        }, $rows ?: []);
+        $data['products'] = array_map('mapProductRowPhp', $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'products: ' . $e->getMessage(); }
 
     // 9. Vendors
@@ -13695,6 +13743,60 @@ if ($method === 'POST' && in_array($cleanPath, ['/email/send', '/email/send/'], 
 // SALES & PURCHASE ERP REST ENDPOINTS (PRODUCTS, VENDORS, VENDOR SALES INVOICES)
 // ==========================================================
 
+// GET /api/products/search
+if (in_array($cleanPath, ['/products/search', '/products/search/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+
+    if ($method === 'GET') {
+        $q = trim((string)($_GET['q'] ?? ''));
+        $page = max(1, intval($_GET['page'] ?? 1));
+        $limit = min(50, max(1, intval($_GET['limit'] ?? 20)));
+        $offset = ($page - 1) * $limit;
+
+        $whereSql = '';
+        $params = [];
+        if ($q !== '') {
+            $lowerQ = '%' . strtolower($q) . '%';
+            $clauses = [
+                "LOWER(COALESCE(`name`, '')) LIKE ?",
+                "LOWER(COALESCE(`sku`, '')) LIKE ?",
+                "LOWER(COALESCE(`category`, '')) LIKE ?",
+                "LOWER(COALESCE(`brand`, '')) LIKE ?",
+                "LOWER(COALESCE(`hsn_code`, '')) LIKE ?",
+                "LOWER(COALESCE(`id`, '')) LIKE ?"
+            ];
+            $params = [$lowerQ, $lowerQ, $lowerQ, $lowerQ, $lowerQ, $lowerQ];
+            $whereSql = 'WHERE (' . implode(' OR ', $clauses) . ')';
+        }
+
+        $cntStmt = $pdo->prepare("SELECT COUNT(*) FROM `solar_products` $whereSql");
+        $cntStmt->execute($params);
+        $total = intval($cntStmt->fetchColumn() ?: 0);
+        $totalPages = max(1, (int)ceil($total / $limit));
+
+        $stmt = $pdo->prepare("SELECT * FROM `solar_products` $whereSql ORDER BY `created_at` DESC LIMIT $limit OFFSET $offset");
+        $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $products = array_map('mapProductRowPhp', $rows);
+
+        http_response_code(200);
+        echo json_encode([
+            'success' => true,
+            'count' => count($products),
+            'data' => $products,
+            'pagination' => [
+                'page' => $page,
+                'limit' => $limit,
+                'total' => $total,
+                'totalPages' => $totalPages,
+                'hasMore' => ($offset + count($products)) < $total
+            ]
+        ]);
+        exit;
+    }
+}
+
 // GET|POST /api/products
 if (in_array($cleanPath, ['/products', '/products/'], true)) {
     $pdo = getDbConnection($dbConfig);
@@ -13703,52 +13805,7 @@ if (in_array($cleanPath, ['/products', '/products/'], true)) {
     if ($method === 'GET') {
         $stmt = $pdo->query('SELECT * FROM `solar_products` ORDER BY `created_at` DESC');
         $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
-        $items = array_map(function ($r) {
-            $whStocks = !empty($r['warehouse_stocks_json']) ? (json_decode($r['warehouse_stocks_json'], true) ?: []) : [];
-            $minStock = isset($r['reorder_level']) ? spRoundQty4Php($r['reorder_level']) : 0.0;
-            $gst = isset($r['gst_rate']) ? floatval($r['gst_rate']) : 18.0;
-            $unit = $r['unit'] ?? 'Nos';
-            $baseUnit = !empty($r['base_unit']) ? $r['base_unit'] : $unit;
-            $allowedSellingUnits = spParseAllowedUnitsPhp($r['allowed_selling_units_json'] ?? null);
-            $unitConversions = spParseUnitConversionsPhp($r['unit_conversions_json'] ?? null);
-            $quantityPrecision = isset($r['quantity_precision']) ? max(0, min(4, intval($r['quantity_precision']))) : 3;
-            $allowFractionalSale = isset($r['allow_fractional_sale']) ? (bool)$r['allow_fractional_sale'] : true;
-            return [
-                'id' => $r['id'],
-                'name' => $r['name'],
-                'sku' => $r['sku'],
-                'itemCode' => $r['sku'],
-                'category' => $r['category'],
-                'brand' => $r['brand'] ?? '',
-                'model' => $r['model'] ?? '',
-                'specifications' => $r['specifications'] ?? '',
-                'specification' => $r['specifications'] ?? '',
-                'unit' => $unit,
-                'baseUnit' => $baseUnit,
-                'allowedSellingUnits' => $allowedSellingUnits,
-                'unitConversions' => $unitConversions,
-                'quantityPrecision' => $quantityPrecision,
-                'allowFractionalSale' => $allowFractionalSale,
-                'hsnCode' => $r['hsn_code'] ?? '',
-                'gstRate' => $gst,
-                'taxRate' => $gst,
-                'unitPrice' => floatval($r['unit_price'] ?? 0),
-                'sellingPrice' => floatval($r['selling_price'] ?? 0),
-                'currentStock' => spRoundQty4Php($r['current_stock'] ?? 0),
-                'reorderLevel' => $minStock,
-                'minStockLevel' => $minStock,
-                'minStockThreshold' => $minStock,
-                'location' => $r['location'] ?? ($r['warehouse_name'] ?? ''),
-                'warehouseId' => $r['warehouse_id'] ?? '',
-                'warehouseName' => $r['warehouse_name'] ?? '',
-                'warehouseStocks' => $whStocks,
-                'preferredVendorId' => $r['preferred_vendor_id'] ?? '',
-                'preferredVendorName' => $r['preferred_vendor_name'] ?? '',
-                'status' => $r['status'] ?? 'ACTIVE',
-                'createdAt' => $r['created_at'],
-                'updatedAt' => $r['updated_at'] ?? $r['created_at']
-            ];
-        }, $rows);
+        $items = array_map('mapProductRowPhp', $rows);
         http_response_code(200);
         echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
         exit;
@@ -13756,27 +13813,57 @@ if (in_array($cleanPath, ['/products', '/products/'], true)) {
 
     if ($method === 'POST') {
         $actor = requireAuthUserPhp($pdo);
-        $saved = saveProductToDb($pdo, $body);
-        http_response_code(201);
-        echo json_encode(['success' => true, 'data' => $saved]);
-        exit;
+        $actorRole = strtolower(trim((string)($actor['role'] ?? '')));
+        $acctType = strtoupper(trim((string)($actor['accountType'] ?? '')));
+        if ($acctType === 'CUSTOMER' || in_array($actorRole, ['customer', 'client'], true)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Forbidden: Insufficient permissions to create products.']);
+            exit;
+        }
+        try {
+            $saved = saveProductToDb($pdo, $body);
+            http_response_code(201);
+            echo json_encode(['success' => true, 'data' => $saved]);
+            exit;
+        } catch (Exception $e) {
+            $exCode = intval($e->getCode());
+            $httpCode = ($exCode >= 400 && $exCode < 600) ? $exCode : 500;
+            http_response_code($httpCode);
+            echo json_encode(['success' => false, 'error' => $e->getMessage(), 'message' => $e->getMessage()]);
+            exit;
+        }
     }
 }
 
 // PUT|DELETE /api/products/{id}
 if (preg_match('#^/products/([^/]+)/?$#', $cleanPath, $matches)) {
     $prodId = urldecode($matches[1]);
-    if ($prodId !== 'import') {
+    if ($prodId !== 'import' && $prodId !== 'search') {
         $pdo = getDbConnection($dbConfig);
         ensureRequiredTables($pdo);
         $actor = requireAuthUserPhp($pdo);
+        $actorRole = strtolower(trim((string)($actor['role'] ?? '')));
+        $acctType = strtoupper(trim((string)($actor['accountType'] ?? '')));
+        if ($acctType === 'CUSTOMER' || in_array($actorRole, ['customer', 'client'], true)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Forbidden: Insufficient permissions to modify products.']);
+            exit;
+        }
 
         if ($method === 'PUT' || $method === 'POST') {
-            $body['id'] = $prodId;
-            $saved = saveProductToDb($pdo, $body);
-            http_response_code(200);
-            echo json_encode(['success' => true, 'data' => $saved]);
-            exit;
+            try {
+                $body['id'] = $prodId;
+                $saved = saveProductToDb($pdo, $body);
+                http_response_code(200);
+                echo json_encode(['success' => true, 'data' => $saved]);
+                exit;
+            } catch (Exception $e) {
+                $exCode = intval($e->getCode());
+                $httpCode = ($exCode >= 400 && $exCode < 600) ? $exCode : 500;
+                http_response_code($httpCode);
+                echo json_encode(['success' => false, 'error' => $e->getMessage(), 'message' => $e->getMessage()]);
+                exit;
+            }
         }
         if ($method === 'DELETE') {
             deleteItemFromDb($pdo, 'products', $prodId, $actor);

@@ -5630,207 +5630,322 @@ class MySqlDatabaseManager {
   // ==========================================================
   // CRUD: PRODUCTS (INVENTORY)
   // ==========================================================
-  public async getProducts(): Promise<any[]> {
-    if (!this.isConnected) return this.getFallbackItems('products');
-    this.assertDbConnected();
-    const [rows] = await this.pool!.query('SELECT * FROM `solar_products` ORDER BY `created_at` DESC');
-    const mapped = (rows as any[]).map(r => {
-      let warehouseStocks: Record<string, number> = {};
-      try {
-        if (r.warehouse_stocks_json) warehouseStocks = JSON.parse(r.warehouse_stocks_json) || {};
-      } catch {}
-      const minStock = r.reorder_level != null ? Number(r.reorder_level) : 0;
-      const gst = r.gst_rate != null ? Number(r.gst_rate) : 18;
-      const unitPrice = r.unit_price != null ? Number(r.unit_price) : 0;
-      const sellingPrice = r.selling_price != null ? Number(r.selling_price) : 0;
-      const unit = r.unit || 'Nos';
-      const baseUnit = r.base_unit || unit;
-      const allowedSellingUnits = parseAllowedUnitsJson(r.allowed_selling_units_json);
-      const unitConversions = parseUnitConversionsJson(r.unit_conversions_json);
-      const quantityPrecision = Math.max(0, Math.min(4, Number(r.quantity_precision ?? 3) || 0));
-      const allowFractionalSale = r.allow_fractional_sale != null ? Boolean(r.allow_fractional_sale) : true;
-      return {
-        id: r.id,
-        name: r.name,
-        sku: r.sku,
-        itemCode: r.sku,
-        category: r.category,
-        brand: r.brand || '',
-        model: r.model || '',
-        specifications: r.specifications || '',
-        specification: r.specifications || '',
-        unit,
-        baseUnit,
-        allowedSellingUnits,
-        unitConversions,
-        quantityPrecision,
-        allowFractionalSale,
-        hsnCode: r.hsn_code || '',
-        gstRate: gst,
-        taxRate: gst,
-        unitPrice,
-        sellingPrice,
-        currentStock: roundQty4(Number(r.current_stock ?? 0)),
-        reorderLevel: minStock,
-        minStockLevel: minStock,
-        minStockThreshold: minStock,
-        location: r.location || r.warehouse_name || '',
-        warehouseId: r.warehouse_id || '',
-        warehouseName: r.warehouse_name || '',
-        warehouseStocks,
-        preferredVendorId: r.preferred_vendor_id || '',
-        preferredVendorName: r.preferred_vendor_name || '',
-        status: r.status || 'ACTIVE',
-        createdAt: r.created_at,
-        updatedAt: r.updated_at || r.created_at
-      };
-    });
-    this.setFallbackItems('products', mapped);
-    return mapped;
-  }
-
-  public async saveProduct(item: any): Promise<any> {
-    this.assertDbConnected();
-    const id = item.id || `prod-${Date.now()}`;
-    const existing = await this.getExistingRow('solar_products', id);
-    const name = item.name ?? existing?.name ?? 'Solar Product';
-    const sku = item.sku ?? item.itemCode ?? existing?.sku ?? id;
-    const category = item.category ?? existing?.category ?? 'Solar Panels';
-    const brand = item.brand ?? existing?.brand ?? '';
-    const model = item.model ?? existing?.model ?? '';
-    const specifications = item.specification ?? item.specifications ?? existing?.specifications ?? '';
-    const unit = String(item.unit ?? item.baseUnit ?? item.base_unit ?? existing?.unit ?? 'Nos').trim() || 'Nos';
-    const baseUnit = String(item.baseUnit ?? item.base_unit ?? item.unit ?? existing?.base_unit ?? unit).trim() || unit;
-    const allowedSellingUnits = item.allowedSellingUnits !== undefined
-      ? parseAllowedUnitsJson(item.allowedSellingUnits)
-      : parseAllowedUnitsJson(existing?.allowed_selling_units_json);
-    const unitConversions = item.unitConversions !== undefined
-      ? parseUnitConversionsJson(item.unitConversions)
-      : parseUnitConversionsJson(existing?.unit_conversions_json);
-    const allowedSellingUnitsJson = JSON.stringify(allowedSellingUnits);
-    const unitConversionsJson = JSON.stringify(unitConversions);
-    const rawPrecision = item.quantityPrecision ?? item.quantity_precision ?? existing?.quantity_precision;
-    const quantityPrecision = rawPrecision != null ? Math.max(0, Math.min(4, Math.floor(Number(rawPrecision) || 0))) : 3;
-    const allowFractionalSale = (
-      item.allowFractionalSale !== undefined
-        ? Boolean(item.allowFractionalSale)
-        : (existing?.allow_fractional_sale != null ? Boolean(existing.allow_fractional_sale) : true)
-    ) ? 1 : 0;
-
-    const hsnCode = item.hsnCode ?? item.hsn_code ?? existing?.hsn_code ?? '';
-    const providedGst = item.gstRate ?? item.taxRate ?? item.gst_rate ?? item.tax_rate;
-    let gstRate: number;
-    if (providedGst !== undefined && providedGst !== null && String(providedGst).trim() !== '') {
-      const parsedGst = Number(providedGst);
-      if (!Number.isFinite(parsedGst) || parsedGst < 0 || parsedGst > 100) {
-        const err: any = new Error('GST Rate (%) must be a valid non-negative percentage between 0 and 100.');
-        err.statusCode = 400;
-        throw err;
-      }
-      gstRate = Math.round(parsedGst * 100) / 100;
-    } else {
-      gstRate = existing?.gst_rate != null ? Number(existing.gst_rate) : 18;
-    }
-    const rawUnitPrice = item.unitPrice ?? item.unit_price ?? existing?.unit_price;
-    const unitPrice = rawUnitPrice != null ? Number(rawUnitPrice) : 0;
-    const rawSellingPrice = item.sellingPrice ?? item.selling_price ?? existing?.selling_price;
-    const sellingPrice = rawSellingPrice != null ? Number(rawSellingPrice) : unitPrice;
-    const rawCurrentStock = item.currentStock ?? item.current_stock ?? existing?.current_stock;
-    const currentStock = rawCurrentStock != null ? roundQty4(Number(rawCurrentStock) || 0) : 0;
-    const rawReorder = item.minStockThreshold ?? item.reorderLevel ?? item.minStockLevel ?? item.reorder_level ?? existing?.reorder_level;
-    const reorderLevel = rawReorder != null ? roundQty4(Number(rawReorder) || 0) : 10;
-    const warehouseId = item.warehouseId ?? item.warehouse_id ?? existing?.warehouse_id ?? '';
-    const warehouseName = item.warehouseName ?? item.warehouse_name ?? existing?.warehouse_name ?? '';
-    const location = item.location ?? existing?.location ?? warehouseName ?? '';
-    const preferredVendorId = item.preferredVendorId ?? item.preferred_vendor_id ?? existing?.preferred_vendor_id ?? '';
-    const preferredVendorName = item.preferredVendorName ?? item.preferred_vendor_name ?? existing?.preferred_vendor_name ?? '';
-    let existingStocks: Record<string, number> = {};
-    try { if (existing?.warehouse_stocks_json) existingStocks = JSON.parse(existing.warehouse_stocks_json) || {}; } catch {}
-    const warehouseStocks = (item.warehouseStocks && typeof item.warehouseStocks === 'object') ? item.warehouseStocks : existingStocks;
-    const warehouseStocksJson = JSON.stringify(warehouseStocks);
-    const status = item.status ?? existing?.status ?? 'ACTIVE';
-
-    const sql = `
-      INSERT INTO \`solar_products\` (
-        \`id\`, \`name\`, \`sku\`, \`category\`, \`brand\`, \`model\`,
-        \`specifications\`, \`unit\`, \`base_unit\`, \`allowed_selling_units_json\`, \`unit_conversions_json\`,
-        \`quantity_precision\`, \`allow_fractional_sale\`,
-        \`hsn_code\`, \`gst_rate\`,
-        \`unit_price\`, \`selling_price\`, \`current_stock\`, \`reorder_level\`,
-        \`location\`, \`warehouse_id\`, \`warehouse_name\`, \`warehouse_stocks_json\`,
-        \`preferred_vendor_id\`, \`preferred_vendor_name\`, \`status\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON DUPLICATE KEY UPDATE
-        \`name\` = VALUES(\`name\`), \`sku\` = VALUES(\`sku\`),
-        \`category\` = VALUES(\`category\`), \`brand\` = VALUES(\`brand\`),
-        \`model\` = VALUES(\`model\`), \`specifications\` = VALUES(\`specifications\`),
-        \`unit\` = VALUES(\`unit\`), \`base_unit\` = VALUES(\`base_unit\`),
-        \`allowed_selling_units_json\` = VALUES(\`allowed_selling_units_json\`),
-        \`unit_conversions_json\` = VALUES(\`unit_conversions_json\`),
-        \`quantity_precision\` = VALUES(\`quantity_precision\`),
-        \`allow_fractional_sale\` = VALUES(\`allow_fractional_sale\`),
-        \`hsn_code\` = VALUES(\`hsn_code\`),
-        \`gst_rate\` = VALUES(\`gst_rate\`), \`unit_price\` = VALUES(\`unit_price\`),
-        \`selling_price\` = VALUES(\`selling_price\`), \`current_stock\` = VALUES(\`current_stock\`),
-        \`reorder_level\` = VALUES(\`reorder_level\`), \`location\` = VALUES(\`location\`),
-        \`warehouse_id\` = VALUES(\`warehouse_id\`), \`warehouse_name\` = VALUES(\`warehouse_name\`),
-        \`warehouse_stocks_json\` = VALUES(\`warehouse_stocks_json\`),
-        \`preferred_vendor_id\` = VALUES(\`preferred_vendor_id\`),
-        \`preferred_vendor_name\` = VALUES(\`preferred_vendor_name\`),
-        \`status\` = VALUES(\`status\`)
-    `;
-    await this.pool!.query(sql, [
-      id, name, sku, category, brand, model,
-      specifications, unit, baseUnit, allowedSellingUnitsJson, unitConversionsJson,
-      quantityPrecision, allowFractionalSale,
-      hsnCode, gstRate,
-      unitPrice, sellingPrice, currentStock, reorderLevel,
-      location, warehouseId, warehouseName, warehouseStocksJson,
-      preferredVendorId, preferredVendorName, status
-    ]);
-
-    const saved = {
-      ...item,
-      id,
-      name,
-      sku,
-      itemCode: sku,
-      category,
-      brand,
-      model,
-      specifications,
-      specification: specifications,
+  private mapProductRow(r: any): any {
+    let warehouseStocks: Record<string, number> = {};
+    try {
+      if (r.warehouse_stocks_json) warehouseStocks = JSON.parse(r.warehouse_stocks_json) || {};
+    } catch {}
+    const minStock = r.reorder_level != null ? Number(r.reorder_level) : 0;
+    const gst = r.gst_rate != null ? Number(r.gst_rate) : 18;
+    const unitPrice = r.unit_price != null ? Number(r.unit_price) : 0;
+    const sellingPrice = r.selling_price != null ? Number(r.selling_price) : 0;
+    const unit = r.unit || 'Nos';
+    const baseUnit = r.base_unit || unit;
+    const allowedSellingUnits = parseAllowedUnitsJson(r.allowed_selling_units_json);
+    const unitConversions = parseUnitConversionsJson(r.unit_conversions_json);
+    const quantityPrecision = Math.max(0, Math.min(4, Number(r.quantity_precision ?? 3) || 0));
+    const allowFractionalSale = r.allow_fractional_sale != null ? Boolean(r.allow_fractional_sale) : true;
+    return {
+      id: r.id,
+      name: r.name,
+      sku: r.sku,
+      itemCode: r.sku,
+      category: r.category,
+      brand: r.brand || '',
+      model: r.model || '',
+      specifications: r.specifications || '',
+      specification: r.specifications || '',
       unit,
       baseUnit,
       allowedSellingUnits,
       unitConversions,
       quantityPrecision,
-      allowFractionalSale: Boolean(allowFractionalSale),
-      hsnCode,
-      gstRate,
-      taxRate: gstRate,
+      allowFractionalSale,
+      hsnCode: r.hsn_code || '',
+      gstRate: gst,
+      taxRate: gst,
       unitPrice,
       sellingPrice,
-      currentStock,
-      reorderLevel,
-      minStockLevel: reorderLevel,
-      minStockThreshold: reorderLevel,
-      location,
-      warehouseId,
-      warehouseName,
+      currentStock: roundQty4(Number(r.current_stock ?? 0)),
+      reorderLevel: minStock,
+      minStockLevel: minStock,
+      minStockThreshold: minStock,
+      location: r.location || r.warehouse_name || '',
+      warehouseId: r.warehouse_id || '',
+      warehouseName: r.warehouse_name || '',
       warehouseStocks,
-      preferredVendorId,
-      preferredVendorName,
-      status,
-      createdAt: item.createdAt || existing?.created_at || new Date().toISOString(),
-      updatedAt: new Date().toISOString()
+      preferredVendorId: r.preferred_vendor_id || '',
+      preferredVendorName: r.preferred_vendor_name || '',
+      status: r.status || 'ACTIVE',
+      createdAt: r.created_at,
+      updatedAt: r.updated_at || r.created_at
     };
-    const items = this.getFallbackItems('products');
-    const idx = items.findIndex(p => p.id === id);
-    if (idx >= 0) items[idx] = saved;
-    else items.unshift(saved);
-    this.setFallbackItems('products', items);
-    return saved;
+  }
+
+  public async getProducts(): Promise<any[]> {
+    if (!this.isConnected) return this.getFallbackItems('products');
+    this.assertDbConnected();
+    const [rows] = await this.pool!.query('SELECT * FROM `solar_products` ORDER BY `created_at` DESC');
+    const mapped = (rows as any[]).map(r => this.mapProductRow(r));
+    this.setFallbackItems('products', mapped);
+    return mapped;
+  }
+
+  public async searchProducts(params: { q?: string; page?: number; limit?: number }): Promise<{
+    data: any[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    this.assertDbConnected();
+    const page = Math.max(1, Number(params?.page) || 1);
+    const limit = Math.min(50, Math.max(1, Number(params?.limit) || 20));
+    const offset = (page - 1) * limit;
+    const rawQ = String(params?.q || '').trim();
+    const cleanLower = rawQ.toLowerCase();
+
+    let whereSql = '';
+    const queryParams: any[] = [];
+    if (cleanLower) {
+      const likeTerm = `%${cleanLower}%`;
+      const clauses = [
+        "LOWER(COALESCE(`name`, '')) LIKE ?",
+        "LOWER(COALESCE(`sku`, '')) LIKE ?",
+        "LOWER(COALESCE(`category`, '')) LIKE ?",
+        "LOWER(COALESCE(`brand`, '')) LIKE ?",
+        "LOWER(COALESCE(`hsn_code`, '')) LIKE ?",
+        "LOWER(COALESCE(`id`, '')) LIKE ?"
+      ];
+      queryParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
+      whereSql = `WHERE (${clauses.join(' OR ')})`;
+    }
+
+    const [countRows]: any = await this.pool!.query(
+      `SELECT COUNT(*) AS total FROM \`solar_products\` ${whereSql}`,
+      queryParams
+    );
+    const total = Number(countRows?.[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    const [rows]: any = await this.pool!.query(
+      `SELECT * FROM \`solar_products\` ${whereSql} ORDER BY \`created_at\` DESC LIMIT ? OFFSET ?`,
+      [...queryParams, limit, offset]
+    );
+
+    const data = (rows as any[]).map(r => this.mapProductRow(r));
+    return {
+      data,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasMore: offset + data.length < total
+      }
+    };
+  }
+
+  public async saveProduct(item: any): Promise<any> {
+    this.assertDbConnected();
+    const id = String(item.id || `prod-${Date.now()}`).trim();
+    const conn = await this.pool!.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [exRows]: any = await conn.query(
+        'SELECT * FROM `solar_products` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+        [id]
+      );
+      const existing = exRows?.[0] || null;
+
+      const name = String(item.name ?? existing?.name ?? '').trim();
+      if (!name) {
+        const err: any = new Error('Product name is required.');
+        err.statusCode = 400;
+        err.code = 'VALIDATION_ERROR';
+        err.field = 'name';
+        throw err;
+      }
+
+      const sku = String(item.sku ?? item.itemCode ?? existing?.sku ?? '').trim().toUpperCase();
+      if (!sku) {
+        const err: any = new Error('Product SKU / code is required.');
+        err.statusCode = 400;
+        err.code = 'VALIDATION_ERROR';
+        err.field = 'sku';
+        throw err;
+      }
+
+      const category = String(item.category ?? existing?.category ?? 'Solar Panels').trim() || 'Solar Panels';
+      const brand = String(item.brand ?? existing?.brand ?? '').trim();
+      const model = String(item.model ?? existing?.model ?? '').trim();
+      const specifications = String(item.specification ?? item.specifications ?? existing?.specifications ?? '').trim();
+      const unit = String(item.unit ?? item.baseUnit ?? item.base_unit ?? existing?.unit ?? 'NOS').trim().toUpperCase() || 'NOS';
+      const baseUnit = String(item.baseUnit ?? item.base_unit ?? item.unit ?? existing?.base_unit ?? unit).trim().toUpperCase() || unit;
+      const allowedSellingUnits = item.allowedSellingUnits !== undefined
+        ? parseAllowedUnitsJson(item.allowedSellingUnits)
+        : parseAllowedUnitsJson(existing?.allowed_selling_units_json);
+      const unitConversions = item.unitConversions !== undefined
+        ? parseUnitConversionsJson(item.unitConversions)
+        : parseUnitConversionsJson(existing?.unit_conversions_json);
+      const allowedSellingUnitsJson = JSON.stringify(allowedSellingUnits);
+      const unitConversionsJson = JSON.stringify(unitConversions);
+      const rawPrecision = item.quantityPrecision ?? item.quantity_precision ?? existing?.quantity_precision;
+      const quantityPrecision = rawPrecision != null ? Math.max(0, Math.min(4, Math.floor(Number(rawPrecision) || 0))) : 3;
+      const allowFractionalSale = (
+        item.allowFractionalSale !== undefined
+          ? Boolean(item.allowFractionalSale)
+          : (existing?.allow_fractional_sale != null ? Boolean(existing.allow_fractional_sale) : true)
+      ) ? 1 : 0;
+
+      const hsnCode = String(item.hsnCode ?? item.hsn_code ?? existing?.hsn_code ?? '').trim();
+      const providedGst = item.gstRate ?? item.taxRate ?? item.gst_rate ?? item.tax_rate;
+      let gstRate: number;
+      if (providedGst !== undefined && providedGst !== null && String(providedGst).trim() !== '') {
+        const parsedGst = Number(providedGst);
+        if (!Number.isFinite(parsedGst) || parsedGst < 0 || parsedGst > 100) {
+          const err: any = new Error('GST Rate (%) must be a valid non-negative percentage between 0 and 100.');
+          err.statusCode = 400;
+          err.code = 'VALIDATION_ERROR';
+          err.field = 'gstRate';
+          throw err;
+        }
+        gstRate = Math.round(parsedGst * 100) / 100;
+      } else {
+        gstRate = existing?.gst_rate != null ? Number(existing.gst_rate) : 18;
+      }
+
+      const rawUnitPrice = item.unitPrice ?? item.unit_price ?? existing?.unit_price;
+      const unitPrice = rawUnitPrice != null ? Math.max(0, Number(rawUnitPrice) || 0) : 0;
+      const rawSellingPrice = item.sellingPrice ?? item.selling_price ?? existing?.selling_price;
+      const sellingPrice = rawSellingPrice != null ? Math.max(0, Number(rawSellingPrice) || 0) : unitPrice;
+      const rawCurrentStock = item.currentStock ?? item.current_stock ?? existing?.current_stock;
+      const currentStock = rawCurrentStock != null ? Math.max(0, roundQty4(Number(rawCurrentStock) || 0)) : 0;
+      const rawReorder = item.minStockThreshold ?? item.reorderLevel ?? item.minStockLevel ?? item.reorder_level ?? existing?.reorder_level;
+      const reorderLevel = rawReorder != null ? Math.max(0, roundQty4(Number(rawReorder) || 0)) : 10;
+      const warehouseId = String(item.warehouseId ?? item.warehouse_id ?? existing?.warehouse_id ?? '').trim();
+      const warehouseName = String(item.warehouseName ?? item.warehouse_name ?? existing?.warehouse_name ?? '').trim();
+      const location = String(item.location ?? existing?.location ?? warehouseName ?? '').trim();
+      const preferredVendorId = String(item.preferredVendorId ?? item.preferred_vendor_id ?? existing?.preferred_vendor_id ?? '').trim();
+      const preferredVendorName = String(item.preferredVendorName ?? item.preferred_vendor_name ?? existing?.preferred_vendor_name ?? '').trim();
+      let existingStocks: Record<string, number> = {};
+      try { if (existing?.warehouse_stocks_json) existingStocks = JSON.parse(existing.warehouse_stocks_json) || {}; } catch {}
+      const warehouseStocks = (item.warehouseStocks && typeof item.warehouseStocks === 'object') ? item.warehouseStocks : existingStocks;
+      const warehouseStocksJson = JSON.stringify(warehouseStocks);
+      const status = item.status ?? existing?.status ?? 'ACTIVE';
+
+      // Duplicate validation inside transaction
+      const normSku = sku.replace(/\s+/g, '');
+      const normName = name.toLowerCase().replace(/\s+/g, ' ');
+      const [otherRows]: any = await conn.query(
+        'SELECT `id`, `sku`, `name` FROM `solar_products` WHERE `id` <> ? FOR UPDATE',
+        [id]
+      );
+      for (const row of (otherRows as any[]) || []) {
+        const rowSku = String(row.sku || '').trim().toUpperCase().replace(/\s+/g, '');
+        if (normSku && rowSku && normSku === rowSku) {
+          const err: any = new Error(`Product with SKU "${sku}" already exists (${row.name}).`);
+          err.statusCode = 409;
+          err.code = 'DUPLICATE_PRODUCT_SKU';
+          err.field = 'sku';
+          throw err;
+        }
+        const rowName = String(row.name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+        if (normName && rowName && normName === rowName) {
+          const err: any = new Error(`Product with name "${name}" already exists (SKU: ${row.sku || row.id}).`);
+          err.statusCode = 409;
+          err.code = 'DUPLICATE_PRODUCT_NAME';
+          err.field = 'name';
+          throw err;
+        }
+      }
+
+      const sql = `
+        INSERT INTO \`solar_products\` (
+          \`id\`, \`name\`, \`sku\`, \`category\`, \`brand\`, \`model\`,
+          \`specifications\`, \`unit\`, \`base_unit\`, \`allowed_selling_units_json\`, \`unit_conversions_json\`,
+          \`quantity_precision\`, \`allow_fractional_sale\`,
+          \`hsn_code\`, \`gst_rate\`,
+          \`unit_price\`, \`selling_price\`, \`current_stock\`, \`reorder_level\`,
+          \`location\`, \`warehouse_id\`, \`warehouse_name\`, \`warehouse_stocks_json\`,
+          \`preferred_vendor_id\`, \`preferred_vendor_name\`, \`status\`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          \`name\` = VALUES(\`name\`), \`sku\` = VALUES(\`sku\`),
+          \`category\` = VALUES(\`category\`), \`brand\` = VALUES(\`brand\`),
+          \`model\` = VALUES(\`model\`), \`specifications\` = VALUES(\`specifications\`),
+          \`unit\` = VALUES(\`unit\`), \`base_unit\` = VALUES(\`base_unit\`),
+          \`allowed_selling_units_json\` = VALUES(\`allowed_selling_units_json\`),
+          \`unit_conversions_json\` = VALUES(\`unit_conversions_json\`),
+          \`quantity_precision\` = VALUES(\`quantity_precision\`),
+          \`allow_fractional_sale\` = VALUES(\`allow_fractional_sale\`),
+          \`hsn_code\` = VALUES(\`hsn_code\`),
+          \`gst_rate\` = VALUES(\`gst_rate\`), \`unit_price\` = VALUES(\`unit_price\`),
+          \`selling_price\` = VALUES(\`selling_price\`), \`current_stock\` = VALUES(\`current_stock\`),
+          \`reorder_level\` = VALUES(\`reorder_level\`), \`location\` = VALUES(\`location\`),
+          \`warehouse_id\` = VALUES(\`warehouse_id\`), \`warehouse_name\` = VALUES(\`warehouse_name\`),
+          \`warehouse_stocks_json\` = VALUES(\`warehouse_stocks_json\`),
+          \`preferred_vendor_id\` = VALUES(\`preferred_vendor_id\`),
+          \`preferred_vendor_name\` = VALUES(\`preferred_vendor_name\`),
+          \`status\` = VALUES(\`status\`)
+      `;
+      await conn.query(sql, [
+        id, name, sku, category, brand, model,
+        specifications, unit, baseUnit, allowedSellingUnitsJson, unitConversionsJson,
+        quantityPrecision, allowFractionalSale,
+        hsnCode, gstRate,
+        unitPrice, sellingPrice, currentStock, reorderLevel,
+        location, warehouseId, warehouseName, warehouseStocksJson,
+        preferredVendorId, preferredVendorName, status
+      ]);
+
+      await conn.commit();
+
+      const saved = {
+        ...item,
+        id,
+        name,
+        sku,
+        itemCode: sku,
+        category,
+        brand,
+        model,
+        specifications,
+        specification: specifications,
+        unit,
+        baseUnit,
+        allowedSellingUnits,
+        unitConversions,
+        quantityPrecision,
+        allowFractionalSale: Boolean(allowFractionalSale),
+        hsnCode,
+        gstRate,
+        taxRate: gstRate,
+        unitPrice,
+        sellingPrice,
+        currentStock,
+        reorderLevel,
+        minStockLevel: reorderLevel,
+        minStockThreshold: reorderLevel,
+        location,
+        warehouseId,
+        warehouseName,
+        warehouseStocks,
+        preferredVendorId,
+        preferredVendorName,
+        status,
+        createdAt: item.createdAt || existing?.created_at || new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+      const items = this.getFallbackItems('products');
+      const idx = items.findIndex(p => p.id === id);
+      if (idx >= 0) items[idx] = saved;
+      else items.unshift(saved);
+      this.setFallbackItems('products', items);
+      return saved;
+    } catch (err) {
+      await conn.rollback().catch(() => undefined);
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   public async deleteProduct(id: string): Promise<boolean> {
