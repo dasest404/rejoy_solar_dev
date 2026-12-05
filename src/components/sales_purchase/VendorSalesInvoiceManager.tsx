@@ -33,6 +33,7 @@ import { ProductPackagesModal } from './ProductPackagesModal';
 import { numberToIndianWords } from '../../utils/indianNumberWords';
 import { downloadVendorSalesInvoicePdf } from '../../utils/vendorSalesInvoicePdf';
 import { PrintPortal, triggerSafeWindowPrint } from '../common/PrintPortal';
+import { SearchableVendorSelect } from '../common/SearchableVendorSelect';
 import {
   AlertCircle,
   AlertTriangle,
@@ -239,6 +240,7 @@ export const VendorSalesInvoiceManager: React.FC = () => {
   const [payReference, setPayReference] = useState('');
   const [payNotes, setPayNotes] = useState('');
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
+  const [extraVendors, setExtraVendors] = useState<Vendor[]>([]);
   const [syncTick, setSyncTick] = useState(0);
 
   // Store-backed collections
@@ -293,9 +295,18 @@ export const VendorSalesInvoiceManager: React.FC = () => {
     return () => window.removeEventListener('solarpulse_storage_updated', onUpdated);
   }, []);
 
+  const availableVendors: Vendor[] = useMemo(() => {
+    const byId = new Map<string, Vendor>();
+    for (const v of vendors) byId.set(v.id, v);
+    for (const v of extraVendors) {
+      if (!byId.has(v.id)) byId.set(v.id, v);
+    }
+    return Array.from(byId.values());
+  }, [vendors, extraVendors]);
+
   const selectedVendor: Vendor | undefined = useMemo(
-    () => vendors.find(v => v.id === formVendorId),
-    [vendors, formVendorId]
+    () => availableVendors.find(v => v.id === formVendorId),
+    [availableVendors, formVendorId]
   );
 
   const supplyInfo = useMemo(() => {
@@ -536,6 +547,30 @@ export const VendorSalesInvoiceManager: React.FC = () => {
     setEditingInvoiceId(invoice.id);
     setFormInvoiceNumber(invoice.invoiceNumber);
     setFormVendorId(invoice.vendorId);
+    if (invoice.vendorId && !vendors.some(v => v.id === invoice.vendorId)) {
+      const snapshotVendor: Vendor = {
+        id: invoice.vendorId,
+        vendorCode: invoice.vendorCode || '',
+        name: invoice.vendorName || '',
+        companyName: invoice.vendorName || '',
+        contactPerson: invoice.vendorContactPerson || '',
+        phone: invoice.vendorPhone || '',
+        email: invoice.vendorEmail || '',
+        gstNumber: invoice.vendorGst || '',
+        address: invoice.vendorAddress || '',
+        city: invoice.vendorCity || '',
+        state: invoice.vendorState || '',
+        category: 'Other',
+        status: 'ACTIVE',
+        paymentTerms: invoice.paymentTerms || 'Net 15 Days',
+        rating: 0,
+        createdAt: invoice.createdAt || '',
+        updatedAt: invoice.updatedAt || ''
+      };
+      setExtraVendors(prev =>
+        prev.some(item => item.id === snapshotVendor.id) ? prev : [snapshotVendor, ...prev]
+      );
+    }
     const defaultWh = warehouses.find(w => w.isDefault && w.status === 'ACTIVE') || warehouses[0];
     setFormWarehouseId(invoice.warehouseId || defaultWh?.id || '');
     setFormInvoiceDate(invoice.invoiceDate || new Date().toISOString().slice(0, 10));
@@ -574,12 +609,16 @@ export const VendorSalesInvoiceManager: React.FC = () => {
   };
 
   // Vendor selection handler — auto-populates payment terms & due date if creating
-  const handleSelectVendor = (vendorId: string) => {
-    setFormVendorId(vendorId);
-    const v = vendors.find(item => item.id === vendorId);
-    if (v && v.paymentTerms && !editingInvoiceId) {
-      setFormPaymentTerms(v.paymentTerms);
-      const dayMatch = v.paymentTerms.match(/(\d+)\s*day/i);
+  const handleSelectVendor = (vendor: Vendor | null) => {
+    if (!vendor) {
+      setFormVendorId('');
+      return;
+    }
+    setFormVendorId(vendor.id);
+    setExtraVendors(prev => (prev.some(item => item.id === vendor.id) ? prev : [vendor, ...prev]));
+    if (vendor.paymentTerms && !editingInvoiceId) {
+      setFormPaymentTerms(vendor.paymentTerms);
+      const dayMatch = vendor.paymentTerms.match(/(\d+)\s*day/i);
       if (dayMatch) {
         const days = Math.min(365, Math.max(0, Number(dayMatch[1])));
         const baseTime = formInvoiceDate ? new Date(formInvoiceDate).getTime() : Date.now();
@@ -1571,22 +1610,17 @@ export const VendorSalesInvoiceManager: React.FC = () => {
               {/* Vendor Selector + Auto-Populated Vendor Card */}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
                 <div className="lg:col-span-5 space-y-2">
-                  <label className="block text-xs font-bold text-slate-700">
+                  <label htmlFor="vsi-vendor-select" className="block text-xs font-bold text-slate-700">
                     Select Vendor (MySQL Vendor Master) *
                   </label>
-                  <select
-                    required
+                  <SearchableVendorSelect
+                    id="vsi-vendor-select"
                     value={formVendorId}
-                    onChange={e => handleSelectVendor(e.target.value)}
-                    className="w-full px-3 py-2.5 text-xs bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-amber-400"
-                  >
-                    <option value="">-- Choose Registered Vendor --</option>
-                    {vendors.map(v => (
-                      <option key={v.id} value={v.id}>
-                        {v.name} ({v.vendorCode}) — {v.state || 'State N/A'}
-                      </option>
-                    ))}
-                  </select>
+                    vendors={availableVendors}
+                    required
+                    onChange={handleSelectVendor}
+                    placeholder="Search vendor by name, company, ID, contact, phone, email..."
+                  />
 
                   <div className="bg-amber-50/70 border border-amber-200 rounded-lg p-3 text-xs space-y-2">
                     <div className="font-bold text-amber-900 flex items-center justify-between">
