@@ -23,6 +23,7 @@ import {
   computePriceForUnit,
   convertToBaseQuantity,
   formatStockQty,
+  formatUnitIncompatibilityMessage,
   getAvailableUnitsForProduct,
   getProductBaseUnit,
   roundStockInternal
@@ -827,7 +828,7 @@ export const InvoiceCreator: React.FC = () => {
       const conv = convertToBaseQuantity(itemQty, resolvedUnit, prod);
       if (!conv.isCompatible) {
         showToast(
-          `Unit "${resolvedUnit}" is incompatible with base unit "${conv.baseUnit}" for ${prod.name}.`,
+          formatUnitIncompatibilityMessage(prod.name, resolvedUnit, conv.baseUnit, 'sale'),
           'warning'
         );
         return;
@@ -896,6 +897,27 @@ export const InvoiceCreator: React.FC = () => {
   };
 
   const handleUpdateLineItem = (index: number, patch: Partial<DraftInvoiceLineItem>) => {
+    const existingItem = lineItems[index];
+    if (
+      existingItem &&
+      patch.unit !== undefined &&
+      existingItem.productId &&
+      !existingItem.isPackage &&
+      !isInstallationLineItem(existingItem)
+    ) {
+      const prod = products.find(p => p.id === existingItem.productId);
+      if (prod) {
+        const check = convertToBaseQuantity(Number(existingItem.quantity || 0), patch.unit, prod);
+        if (!check.isCompatible) {
+          showToast(
+            formatUnitIncompatibilityMessage(prod.name, patch.unit, check.baseUnit, 'sale'),
+            'warning'
+          );
+          return;
+        }
+      }
+    }
+
     setLineItems(prev => {
       const updated = prev.map((it, i) => {
         if (i !== index) return it;
@@ -1068,7 +1090,7 @@ export const InvoiceCreator: React.FC = () => {
         if (prod) {
           const conv = convertToBaseQuantity(it.quantity, it.unit, prod);
           if (!conv.isCompatible) {
-            const msg = `Unit "${it.unit}" is incompatible with "${prod.name}" base unit "${conv.baseUnit}".`;
+            const msg = formatUnitIncompatibilityMessage(prod.name, it.unit, conv.baseUnit, 'sale');
             setFormError(msg);
             showToast(msg, 'warning');
             return;

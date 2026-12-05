@@ -9,6 +9,7 @@ import {
   computePriceForUnit,
   convertToBaseQuantity,
   formatStockQty,
+  formatUnitIncompatibilityMessage,
   getAvailableUnitsForProduct,
   getProductBaseUnit,
   roundStockInternal
@@ -396,6 +397,12 @@ export const PurchaseOrderEntry: React.FC = () => {
 
     const chosenUnit = (itemUnit || getProductBaseUnit(prod)).trim().toUpperCase();
     const conv = convertToBaseQuantity(itemQty, chosenUnit, prod);
+    if (!conv.isCompatible) {
+      const msg = formatUnitIncompatibilityMessage(prod.name, chosenUnit, conv.baseUnit, 'sale');
+      setLineItemError(msg);
+      showToast(msg, 'warning');
+      return;
+    }
     const cleanQty = roundStockInternal(itemQty);
     const baseAmount = round2(cleanQty * itemUnitPrice);
     const taxAmt = round2((baseAmount * itemTaxRate) / 100);
@@ -474,6 +481,28 @@ export const PurchaseOrderEntry: React.FC = () => {
       return;
     }
 
+    const validatedLineItems: PurchaseLineItem[] = [];
+    for (const it of lineItems) {
+      const prod = availableProducts.find(p => p.id === it.productId);
+      if (prod) {
+        const conv = convertToBaseQuantity(it.orderedQuantity, it.unit, prod);
+        if (!conv.isCompatible) {
+          const msg = formatUnitIncompatibilityMessage(prod.name, it.unit, conv.baseUnit, 'sale');
+          setFormError(msg);
+          showToast(msg, 'warning');
+          return;
+        }
+        validatedLineItems.push({
+          ...it,
+          baseQuantity: conv.baseQty,
+          baseUnit: conv.baseUnit,
+          conversionFactor: conv.conversionFactor
+        });
+      } else {
+        validatedLineItems.push(it);
+      }
+    }
+
     let initialPaidAmount = 0;
     if (formPaymentStatus === 'PAID') {
       initialPaidAmount = round2(formGrandTotal);
@@ -509,7 +538,7 @@ export const PurchaseOrderEntry: React.FC = () => {
       projectTitle: project?.title || undefined,
       warehouseId: selectedWh.id,
       warehouseName: selectedWh.name,
-      items: lineItems,
+      items: validatedLineItems,
       subtotal: formSubtotal,
       taxAmount: formTaxTotal,
       totalAmount: formGrandTotal,
@@ -1415,6 +1444,13 @@ export const PurchaseOrderEntry: React.FC = () => {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   {selectedLineProduct ? (() => {
                     const conv = convertToBaseQuantity(itemQty, itemUnit, selectedLineProduct);
+                    if (!conv.isCompatible) {
+                      return (
+                        <span className="text-[11px] text-rose-800 bg-rose-50 border border-rose-200 px-2.5 py-1 rounded-lg">
+                          {formatUnitIncompatibilityMessage(selectedLineProduct.name, itemUnit, conv.baseUnit, 'sale')}
+                        </span>
+                      );
+                    }
                     return (
                       <span className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 px-2.5 py-1 rounded-lg">
                         On GRN Receipt: Adds{' '}

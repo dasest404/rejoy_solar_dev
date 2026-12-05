@@ -419,6 +419,11 @@ function ensureRequiredTables($pdo) {
         } catch (Exception $e) {}
     }
 
+    // Safe, non-destructive hygiene: backfill blank solar_products.base_unit without altering stock or quantities
+    try {
+        $pdo->exec("UPDATE `solar_products` SET `base_unit` = UPPER(TRIM(COALESCE(NULLIF(TRIM(`unit`), ''), 'NOS'))) WHERE `base_unit` IS NULL OR TRIM(`base_unit`) = ''");
+    } catch (Exception $e) {}
+
     // Safely widen currency and fractional quantity columns without LIKE ? binding
     $widenMigrations = [
         ['solar_projects', 'total_value', 'DECIMAL(18,2) NOT NULL DEFAULT 0.00', '(18,'],
@@ -2739,11 +2744,27 @@ function spGetUnitInfoPhp($unit = 'NOS') {
         'CENTIMETRE' => ['CENTIMETER', 'LENGTH', 0.01],
         'CENTIMETRES' => ['CENTIMETER', 'LENGTH', 0.01],
         'MM' => ['MILLIMETER', 'LENGTH', 0.001],
+        'MMS' => ['MILLIMETER', 'LENGTH', 0.001],
         'MILLIMETER' => ['MILLIMETER', 'LENGTH', 0.001],
         'MILLIMETERS' => ['MILLIMETER', 'LENGTH', 0.001],
+        'MILLIMETRE' => ['MILLIMETER', 'LENGTH', 0.001],
+        'MILLIMETRES' => ['MILLIMETER', 'LENGTH', 0.001],
+        'KM' => ['KILOMETER', 'LENGTH', 1000.0],
+        'KMS' => ['KILOMETER', 'LENGTH', 1000.0],
+        'KILOMETER' => ['KILOMETER', 'LENGTH', 1000.0],
+        'KILOMETERS' => ['KILOMETER', 'LENGTH', 1000.0],
+        'KILOMETRE' => ['KILOMETER', 'LENGTH', 1000.0],
+        'KILOMETRES' => ['KILOMETER', 'LENGTH', 1000.0],
+        'IN' => ['INCH', 'LENGTH', 0.0254],
+        'INCH' => ['INCH', 'LENGTH', 0.0254],
+        'INCHES' => ['INCH', 'LENGTH', 0.0254],
         'FT' => ['FEET', 'LENGTH', 0.3048],
         'FEET' => ['FEET', 'LENGTH', 0.3048],
         'FOOT' => ['FEET', 'LENGTH', 0.3048],
+        'YD' => ['YARD', 'LENGTH', 0.9144],
+        'YDS' => ['YARD', 'LENGTH', 0.9144],
+        'YARD' => ['YARD', 'LENGTH', 0.9144],
+        'YARDS' => ['YARD', 'LENGTH', 0.9144],
 
         'KG' => ['KG', 'WEIGHT', 1.0],
         'KGS' => ['KG', 'WEIGHT', 1.0],
@@ -2754,6 +2775,10 @@ function spGetUnitInfoPhp($unit = 'NOS') {
         'GMS' => ['GRAM', 'WEIGHT', 0.001],
         'GRAM' => ['GRAM', 'WEIGHT', 0.001],
         'GRAMS' => ['GRAM', 'WEIGHT', 0.001],
+        'MG' => ['MILLIGRAM', 'WEIGHT', 0.000001],
+        'MGS' => ['MILLIGRAM', 'WEIGHT', 0.000001],
+        'MILLIGRAM' => ['MILLIGRAM', 'WEIGHT', 0.000001],
+        'MILLIGRAMS' => ['MILLIGRAM', 'WEIGHT', 0.000001],
 
         'L' => ['LITRE', 'VOLUME', 1.0],
         'LTR' => ['LITRE', 'VOLUME', 1.0],
@@ -2763,6 +2788,7 @@ function spGetUnitInfoPhp($unit = 'NOS') {
         'LITRE' => ['LITRE', 'VOLUME', 1.0],
         'LITRES' => ['LITRE', 'VOLUME', 1.0],
         'ML' => ['MILLILITRE', 'VOLUME', 0.001],
+        'MLS' => ['MILLILITRE', 'VOLUME', 0.001],
         'MILLILITER' => ['MILLILITRE', 'VOLUME', 0.001],
         'MILLILITERS' => ['MILLILITRE', 'VOLUME', 0.001],
         'MILLILITRE' => ['MILLILITRE', 'VOLUME', 0.001],
@@ -2770,7 +2796,11 @@ function spGetUnitInfoPhp($unit = 'NOS') {
 
         'NOS' => ['PIECE', 'COUNT', null],
         'NO' => ['PIECE', 'COUNT', null],
+        'NUM' => ['PIECE', 'COUNT', null],
+        'NUMBER' => ['PIECE', 'COUNT', null],
+        'NUMBERS' => ['PIECE', 'COUNT', null],
         'PC' => ['PIECE', 'COUNT', null],
+        'PCE' => ['PIECE', 'COUNT', null],
         'PCS' => ['PIECE', 'COUNT', null],
         'PIECE' => ['PIECE', 'COUNT', null],
         'PIECES' => ['PIECE', 'COUNT', null],
@@ -2783,13 +2813,33 @@ function spGetUnitInfoPhp($unit = 'NOS') {
         'SET' => ['SET', 'COUNT', null],
         'SETS' => ['SET', 'COUNT', null],
         'ROLL' => ['ROLL', 'COUNT', null],
+        'RL' => ['ROLL', 'COUNT', null],
         'ROLLS' => ['ROLL', 'COUNT', null],
         'PACK' => ['PACK', 'COUNT', null],
         'PACKS' => ['PACK', 'COUNT', null],
         'PKT' => ['PACK', 'COUNT', null],
+        'PKTS' => ['PACK', 'COUNT', null],
+        'PACKET' => ['PACK', 'COUNT', null],
+        'PACKETS' => ['PACK', 'COUNT', null],
+        'COIL' => ['COIL', 'COUNT', null],
+        'COILS' => ['COIL', 'COUNT', null],
+        'STICK' => ['STICK', 'COUNT', null],
+        'STICKS' => ['STICK', 'COUNT', null],
+        'LENGTH' => ['LENGTH_UNIT', 'COUNT', null],
+        'LENGTHS' => ['LENGTH_UNIT', 'COUNT', null],
+        'KIT' => ['KIT', 'COUNT', null],
+        'KITS' => ['KIT', 'COUNT', null],
+        'PAIR' => ['PAIR', 'COUNT', null],
+        'PAIRS' => ['PAIR', 'COUNT', null],
+        'SHEET' => ['SHEET', 'COUNT', null],
+        'SHEETS' => ['SHEET', 'COUNT', null],
+        'BAG' => ['BAG', 'COUNT', null],
+        'BAGS' => ['BAG', 'COUNT', null],
+        'BUNDLE' => ['BUNDLE', 'COUNT', null],
+        'BUNDLES' => ['BUNDLE', 'COUNT', null],
         'LS' => ['LS', 'COUNT', null]
     ];
-    $clean = strtoupper(trim((string)$unit)) ?: 'NOS';
+    $clean = spSanitizeUnitTokenPhp($unit) ?: 'NOS';
     if (isset($map[$clean])) {
         return [
             'raw' => $clean,
@@ -2798,18 +2848,58 @@ function spGetUnitInfoPhp($unit = 'NOS') {
             'scale' => $map[$clean][2]
         ];
     }
-    return ['raw' => $clean, 'canonical' => $clean, 'family' => 'COUNT', 'scale' => null];
+    $singular = spSingularFallbackPhp($clean);
+    if (isset($map[$singular])) {
+        return [
+            'raw' => $clean,
+            'canonical' => $map[$singular][0],
+            'family' => $map[$singular][1],
+            'scale' => $map[$singular][2]
+        ];
+    }
+    return ['raw' => $clean, 'canonical' => ($singular !== $clean ? $singular : $clean), 'family' => 'COUNT', 'scale' => null];
+}
+
+function spSanitizeUnitTokenPhp($unit) {
+    $s = strtoupper(trim((string)$unit));
+    $s = preg_replace('/[.,;:]+$/', '', $s);
+    $s = preg_replace('/\s+/', ' ', $s);
+    return $s;
+}
+
+function spSingularFallbackPhp($token) {
+    $len = strlen($token);
+    if ($len > 3 && substr($token, -3) === 'IES') return substr($token, 0, -3) . 'Y';
+    if ($len > 3 && substr($token, -2) === 'ES') return substr($token, 0, -2);
+    if ($len > 2 && substr($token, -1) === 'S' && substr($token, -2) !== 'SS') return substr($token, 0, -1);
+    return $token;
 }
 
 function spParseUnitConversionsPhp($raw) {
     if (empty($raw)) return [];
-    $arr = is_string($raw) ? json_decode($raw, true) : $raw;
-    if (!is_array($arr)) return [];
+    $parsed = is_string($raw) ? json_decode(trim($raw), true) : $raw;
+    if (!is_array($parsed)) return [];
     $out = [];
-    foreach ($arr as $item) {
+    $isAssoc = array_keys($parsed) !== range(0, count($parsed) - 1);
+    if ($isAssoc) {
+        foreach ($parsed as $k => $v) {
+            if (is_array($v)) {
+                $u = spSanitizeUnitTokenPhp($v['unit'] ?? $k);
+                $f = floatval($v['factorToBase'] ?? ($v['factor_to_base'] ?? ($v['factor'] ?? ($v['conversionFactor'] ?? ($v['conversion_factor'] ?? 0)))));
+            } else {
+                $u = spSanitizeUnitTokenPhp($k);
+                $f = floatval($v);
+            }
+            if ($u !== '' && is_finite($f) && $f > 0) {
+                $out[] = ['unit' => $u, 'factorToBase' => $f];
+            }
+        }
+        return $out;
+    }
+    foreach ($parsed as $item) {
         if (!is_array($item)) continue;
-        $u = strtoupper(trim((string)($item['unit'] ?? '')));
-        $f = floatval($item['factorToBase'] ?? ($item['factor_to_base'] ?? 0));
+        $u = spSanitizeUnitTokenPhp($item['unit'] ?? '');
+        $f = floatval($item['factorToBase'] ?? ($item['factor_to_base'] ?? ($item['factor'] ?? ($item['conversionFactor'] ?? ($item['conversion_factor'] ?? 0)))));
         if ($u !== '' && is_finite($f) && $f > 0) {
             $out[] = ['unit' => $u, 'factorToBase' => $f];
         }
@@ -2819,19 +2909,19 @@ function spParseUnitConversionsPhp($raw) {
 
 function spParseAllowedUnitsPhp($raw) {
     if (empty($raw)) return [];
-    $arr = is_string($raw) ? json_decode($raw, true) : $raw;
+    $arr = is_string($raw) ? json_decode(trim($raw), true) : $raw;
     if (!is_array($arr)) return [];
     $set = [];
     foreach ($arr as $u) {
-        $clean = strtoupper(trim((string)$u));
+        $clean = spSanitizeUnitTokenPhp($u);
         if ($clean !== '') $set[$clean] = true;
     }
     return array_keys($set);
 }
 
 function spGetUnitConversionFactorPhp($fromUnit, $baseUnit, $customConversions = []) {
-    $fromClean = trim((string)$fromUnit);
-    $baseClean = trim((string)$baseUnit);
+    $fromClean = spSanitizeUnitTokenPhp($fromUnit);
+    $baseClean = spSanitizeUnitTokenPhp($baseUnit);
     if ($fromClean === '' || $baseClean === '') return 1.0;
 
     $fromInfo = spGetUnitInfoPhp($fromClean);
@@ -2839,12 +2929,16 @@ function spGetUnitConversionFactorPhp($fromUnit, $baseUnit, $customConversions =
 
     if ($fromInfo['canonical'] === $baseInfo['canonical']) return 1.0;
 
+    if ($fromInfo['family'] === $baseInfo['family'] && $fromInfo['scale'] !== null && $baseInfo['scale'] !== null) {
+        return round($fromInfo['scale'] / $baseInfo['scale'], 8);
+    }
+
     if (is_array($customConversions)) {
         foreach ($customConversions as $c) {
             $cu = spGetUnitInfoPhp($c['unit'] ?? '');
             if ($cu['canonical'] === $fromInfo['canonical'] || $cu['raw'] === $fromInfo['raw']) {
                 $factor = floatval($c['factorToBase'] ?? 0);
-                if ($factor > 0) return $factor;
+                if (is_finite($factor) && $factor > 0) return round($factor, 8);
             }
         }
         if ($fromInfo['scale'] !== null) {
@@ -2859,26 +2953,23 @@ function spGetUnitConversionFactorPhp($fromUnit, $baseUnit, $customConversions =
         }
     }
 
-    if ($fromInfo['family'] === $baseInfo['family'] && $fromInfo['scale'] !== null && $baseInfo['scale'] !== null) {
-        return round($fromInfo['scale'] / $baseInfo['scale'], 8);
-    }
     return null;
 }
 
 function spFormatUnitIncompatibilityPhp($productName, $chosenUnit, $baseUnit, $context = 'package') {
     $safeName = trim((string)$productName) ?: 'Product';
-    $safeChosen = strtoupper(trim((string)$chosenUnit)) ?: 'UNKNOWN';
-    $safeBase = strtoupper(trim((string)$baseUnit)) ?: 'NOS';
+    $safeChosen = spSanitizeUnitTokenPhp($chosenUnit) ?: 'UNKNOWN';
+    $safeBase = spSanitizeUnitTokenPhp($baseUnit) ?: 'NOS';
     if ($context === 'package') {
-        return "Component \"{$safeName}\": unit \"{$safeChosen}\" has no conversion rule to product base unit \"{$safeBase}\". Define a conversion factor (e.g., 1 {$safeChosen} = <factor> {$safeBase}) for \"{$safeName}\", or align the product's Base Unit / component unit.";
+        return "Component \"{$safeName}\": unit \"{$safeChosen}\" has no conversion rule to product base unit \"{$safeBase}\". Define a conversion factor (e.g., 1 {$safeChosen} = <factor> {$safeBase} or 1 {$safeBase} = <qty> {$safeChosen}) for \"{$safeName}\", or align the product's Base Unit / component unit.";
     }
     return "Product \"{$safeName}\": unit \"{$safeChosen}\" has no conversion rule to base unit \"{$safeBase}\". Configure a conversion factor (1 {$safeChosen} = <factor> {$safeBase}) in Product Catalog, or select \"{$safeBase}\".";
 }
 
 function spConvertToBaseQuantityPhp($quantity, $fromUnit, $prodRow) {
     $qty = floatval($quantity);
-    $baseUnit = trim((string)($prodRow['base_unit'] ?? ($prodRow['baseUnit'] ?? ($prodRow['unit'] ?? 'NOS')))) ?: 'NOS';
-    $effUnit = trim((string)($fromUnit ?: $baseUnit)) ?: $baseUnit;
+    $baseUnit = spSanitizeUnitTokenPhp($prodRow['base_unit'] ?? ($prodRow['baseUnit'] ?? ($prodRow['unit'] ?? 'NOS'))) ?: 'NOS';
+    $effUnit = spSanitizeUnitTokenPhp($fromUnit ?: $baseUnit) ?: $baseUnit;
     $convs = spParseUnitConversionsPhp($prodRow['unit_conversions_json'] ?? ($prodRow['unitConversions'] ?? null));
     $factor = spGetUnitConversionFactorPhp($effUnit, $baseUnit, $convs);
     if ($factor === null || !is_finite($factor) || $factor <= 0) {
@@ -2891,7 +2982,7 @@ function spConvertToBaseQuantityPhp($quantity, $fromUnit, $prodRow) {
     }
     return [
         'baseQty' => spRoundQty4Php($qty * $factor),
-        'conversionFactor' => round($factor, 6),
+        'conversionFactor' => round($factor, 8),
         'baseUnit' => $baseUnit,
         'isCompatible' => true
     ];
@@ -2904,8 +2995,8 @@ function mapProductRowPhp($r) {
     $gst = isset($r['gst_rate']) ? floatval($r['gst_rate']) : 18.0;
     $unitPrice = floatval($r['unit_price'] ?? 0);
     $sellingPrice = floatval($r['selling_price'] ?? 0);
-    $unit = $r['unit'] ?? 'Nos';
-    $baseUnit = !empty($r['base_unit']) ? $r['base_unit'] : $unit;
+    $unit = trim((string)($r['unit'] ?? 'NOS')) ?: 'NOS';
+    $baseUnit = trim((string)($r['base_unit'] ?? '')) ?: $unit;
     $allowedSellingUnits = spParseAllowedUnitsPhp($r['allowed_selling_units_json'] ?? null);
     $unitConversions = spParseUnitConversionsPhp($r['unit_conversions_json'] ?? null);
     $quantityPrecision = isset($r['quantity_precision']) ? max(0, min(4, intval($r['quantity_precision']))) : 3;
@@ -3083,6 +3174,20 @@ function saveProductToDb($pdo, $item) {
                     $unitPrice = round(floatval($ex['unit_price'] ?? $unitPrice) / $factorFromOldToNew, 2);
                     $sellingPrice = round(floatval($ex['selling_price'] ?? $sellingPrice) / $factorFromOldToNew, 2);
 
+                    if (!array_key_exists('unitConversions', $item)) {
+                        $rescaledConvs = [];
+                        foreach ($unitConversions as $uc) {
+                            $cu = spGetUnitInfoPhp($uc['unit'] ?? '');
+                            if ($cu['canonical'] === $newInfo['canonical']) continue;
+                            if ($newInfo['scale'] !== null && $cu['family'] === $newInfo['family'] && $cu['scale'] !== null) continue;
+                            $scaledFactor = round(floatval($uc['factorToBase'] ?? 0) * $factorFromOldToNew, 8);
+                            if (is_finite($scaledFactor) && $scaledFactor > 0) {
+                                $rescaledConvs[] = ['unit' => $uc['unit'], 'factorToBase' => $scaledFactor];
+                            }
+                        }
+                        $unitConversions = $rescaledConvs;
+                    }
+
                     $hasOldConv = false;
                     foreach ($unitConversions as $uc) {
                         if (spGetUnitInfoPhp($uc['unit'])['canonical'] === $exInfo['canonical']) {
@@ -3091,7 +3196,7 @@ function saveProductToDb($pdo, $item) {
                         }
                     }
                     if (!$hasOldConv) {
-                        $unitConversions[] = ['unit' => $existingBaseUnit, 'factorToBase' => round($factorFromOldToNew, 6)];
+                        $unitConversions[] = ['unit' => $existingBaseUnit, 'factorToBase' => round($factorFromOldToNew, 8)];
                     }
                     if (!in_array($existingBaseUnit, $allowedSellingUnits, true)) {
                         $allowedSellingUnits[] = $existingBaseUnit;
@@ -3101,7 +3206,7 @@ function saveProductToDb($pdo, $item) {
                         'oldUnit' => $existingBaseUnit,
                         'oldStock' => $existingStockNum,
                         'newStock' => $currentStock,
-                        'factor' => round($factorFromOldToNew, 6)
+                        'factor' => round($factorFromOldToNew, 8)
                     ];
                 } else {
                     if (!$explicitConfirm) {
@@ -3109,6 +3214,16 @@ function saveProductToDb($pdo, $item) {
                             "Please confirm relabeling Base Unit of \"{$name}\" from \"{$existingBaseUnit}\" to \"{$baseUnit}\" without altering stock quantities.",
                             400
                         );
+                    }
+                    if (!array_key_exists('unitConversions', $item)) {
+                        $cleanedConvs = [];
+                        foreach ($unitConversions as $uc) {
+                            $cu = spGetUnitInfoPhp($uc['unit'] ?? '');
+                            if ($cu['canonical'] === $newInfo['canonical']) continue;
+                            if ($newInfo['scale'] !== null && $cu['family'] === $newInfo['family'] && $cu['scale'] !== null) continue;
+                            $cleanedConvs[] = $uc;
+                        }
+                        $unitConversions = $cleanedConvs;
                     }
                     $baseUnitAuditLog = [
                         'mode' => 'RELABEL',
@@ -4098,8 +4213,41 @@ function savePurchaseOrderToDb($pdo, $item, $actor = null) {
     $rawRecDate = $item['receivedDate'] ?? $item['received_date'] ?? ($ex['received_date'] ?? null);
     $receivedDate = !empty($rawRecDate) ? substr((string)$rawRecDate, 0, 10) : null;
     $items = $item['items'] ?? (!empty($ex['items_json']) ? json_decode($ex['items_json'], true) : []);
-    $itemsArr = is_string($items) ? (json_decode($items, true) ?: []) : $items;
-    $itemsJson = is_string($items) ? $items : json_encode($items);
+    $parsedItems = is_string($items) ? (json_decode($items, true) ?: []) : (is_array($items) ? $items : []);
+    $poProdIds = [];
+    foreach ($parsedItems as $li) {
+        $pid = trim((string)($li['productId'] ?? ''));
+        if ($pid !== '') $poProdIds[$pid] = true;
+    }
+    $poProdMap = [];
+    $poProdIdList = array_keys($poProdIds);
+    if (!empty($poProdIdList)) {
+        $ph = implode(',', array_fill(0, count($poProdIdList), '?'));
+        $ps = $pdo->prepare("SELECT * FROM `solar_products` WHERE `id` IN ({$ph})");
+        $ps->execute($poProdIdList);
+        foreach ($ps->fetchAll(PDO::FETCH_ASSOC) ?: [] as $pr) {
+            $poProdMap[(string)$pr['id']] = $pr;
+        }
+    }
+    $itemsArr = [];
+    foreach ($parsedItems as $li) {
+        $pid = trim((string)($li['productId'] ?? ''));
+        $prod = ($pid !== '' && isset($poProdMap[$pid])) ? $poProdMap[$pid] : null;
+        if ($prod) {
+            $orderedQty = spRoundQty4Php($li['orderedQuantity'] ?? ($li['quantity'] ?? 0));
+            $chosenUnit = trim((string)($li['unit'] ?? ($prod['base_unit'] ?? ($prod['unit'] ?? 'NOS')))) ?: 'NOS';
+            $conv = spConvertToBaseQuantityPhp($orderedQty, $chosenUnit, $prod);
+            if (!$conv['isCompatible']) {
+                throw new Exception(spFormatUnitIncompatibilityPhp($prod['name'], $chosenUnit, $conv['baseUnit'], 'sale'), 400);
+            }
+            $li['unit'] = $chosenUnit;
+            $li['baseQuantity'] = $conv['baseQty'];
+            $li['baseUnit'] = $conv['baseUnit'];
+            $li['conversionFactor'] = $conv['conversionFactor'];
+        }
+        $itemsArr[] = $li;
+    }
+    $itemsJson = json_encode($itemsArr);
     $subtotal = round(floatval($item['subtotal'] ?? ($ex['subtotal'] ?? 0)), 2);
     $gstAmount = round(floatval($item['taxAmount'] ?? $item['gstAmount'] ?? $item['gst_amount'] ?? ($ex['gst_amount'] ?? 0)), 2);
     $totalAmount = round(floatval($item['totalAmount'] ?? $item['grandTotal'] ?? $item['total_amount'] ?? ($ex['total_amount'] ?? ($subtotal + $gstAmount))), 2);
@@ -10186,11 +10334,13 @@ if ($method === 'POST' && in_array($cleanPath, ['/products/import', '/products/i
         $prodStmt = $pdo->prepare("
             INSERT INTO `solar_products` (
                 `id`, `sku`, `name`, `category`, `brand`, `model`,
-                `specifications`, `unit`, `hsn_code`, `gst_rate`,
+                `specifications`, `unit`, `base_unit`, `allowed_selling_units_json`, `unit_conversions_json`,
+                `quantity_precision`, `allow_fractional_sale`,
+                `hsn_code`, `gst_rate`,
                 `unit_price`, `selling_price`, `current_stock`, `reorder_level`,
                 `location`, `warehouse_id`, `warehouse_name`, `warehouse_stocks_json`,
                 `created_at`, `updated_at`
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
         ");
 
         foreach ($products as $idx => $raw) {
@@ -10233,7 +10383,15 @@ if ($method === 'POST' && in_array($cleanPath, ['/products/import', '/products/i
             $brand = trim($raw['brand'] ?? '');
             $model = trim($raw['model'] ?? '');
             $specs = trim($raw['specifications'] ?? ($raw['specification'] ?? ''));
-            $unit = trim($raw['unit'] ?? 'Nos');
+            $unit = strtoupper(trim((string)($raw['unit'] ?? ($raw['baseUnit'] ?? ($raw['base_unit'] ?? 'NOS'))))) ?: 'NOS';
+            $baseUnit = strtoupper(trim((string)($raw['baseUnit'] ?? ($raw['base_unit'] ?? $unit)))) ?: $unit;
+            $allowedSellingUnits = array_values(array_unique(array_merge([$baseUnit], spParseAllowedUnitsPhp($raw['allowedSellingUnits'] ?? ($raw['allowed_selling_units_json'] ?? [])))));
+            $unitConversions = spParseUnitConversionsPhp($raw['unitConversions'] ?? ($raw['unit_conversions_json'] ?? []));
+            $rawPrec = $raw['quantityPrecision'] ?? ($raw['quantity_precision'] ?? null);
+            $quantityPrecision = $rawPrec !== null ? max(0, min(4, intval($rawPrec))) : 3;
+            $allowFractionalSale = array_key_exists('allowFractionalSale', $raw)
+                ? ((bool)$raw['allowFractionalSale'] ? 1 : 0)
+                : (array_key_exists('allow_fractional_sale', $raw) ? ((bool)$raw['allow_fractional_sale'] ? 1 : 0) : 1);
             $hsn = trim($raw['hsnCode'] ?? ($raw['hsn_code'] ?? '85414011'));
             $rawGst = $raw['gstRate'] ?? ($raw['gst_rate'] ?? null);
             $rawGstClean = $rawGst !== null ? preg_replace('/[^0-9.-]/', '', (string)$rawGst) : '';
@@ -10254,10 +10412,14 @@ if ($method === 'POST' && in_array($cleanPath, ['/products/import', '/products/i
             $location = trim($raw['location'] ?? $whName);
             $whStocks = (isset($raw['warehouseStocks']) && is_array($raw['warehouseStocks'])) ? $raw['warehouseStocks'] : (!empty($whId) ? [$whId => $stock] : []);
             $whStocksJson = json_encode(empty($whStocks) ? new stdClass() : $whStocks);
+            $allowedUnitsJson = json_encode($allowedSellingUnits);
+            $unitConversionsJson = json_encode($unitConversions);
 
             $prodStmt->execute([
                 $prodId, $sku, $name, $cat, $brand, $model,
-                $specs, $unit, $hsn, $gstRate, $price, $sellingPrice, $stock, $reorder,
+                $specs, $unit, $baseUnit, $allowedUnitsJson, $unitConversionsJson,
+                $quantityPrecision, $allowFractionalSale,
+                $hsn, $gstRate, $price, $sellingPrice, $stock, $reorder,
                 $location, $whId, $whName, $whStocksJson
             ]);
 
@@ -10275,6 +10437,11 @@ if ($method === 'POST' && in_array($cleanPath, ['/products/import', '/products/i
                 'specifications' => $specs,
                 'specification' => $specs,
                 'unit' => $unit,
+                'baseUnit' => $baseUnit,
+                'allowedSellingUnits' => $allowedSellingUnits,
+                'unitConversions' => $unitConversions,
+                'quantityPrecision' => $quantityPrecision,
+                'allowFractionalSale' => (bool)$allowFractionalSale,
                 'hsnCode' => $hsn,
                 'gstRate' => $gstRate,
                 'taxRate' => $gstRate,
@@ -14210,6 +14377,7 @@ if (in_array($cleanPath, ['/products', '/products/'], true)) {
             exit;
         }
         try {
+            $body['updatedBy'] = $actor['name'] ?? ($actor['email'] ?? 'Admin');
             $saved = saveProductToDb($pdo, $body);
             http_response_code(201);
             echo json_encode(['success' => true, 'data' => $saved]);
@@ -14242,6 +14410,7 @@ if (preg_match('#^/products/([^/]+)/?$#', $cleanPath, $matches)) {
         if ($method === 'PUT' || $method === 'POST') {
             try {
                 $body['id'] = $prodId;
+                $body['updatedBy'] = $actor['name'] ?? ($actor['email'] ?? 'Admin');
                 $saved = saveProductToDb($pdo, $body);
                 http_response_code(200);
                 echo json_encode(['success' => true, 'data' => $saved]);
@@ -16587,10 +16756,17 @@ if (in_array($cleanPath, ['/purchase-orders', '/purchase-orders/'], true)) {
             echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot manage purchase orders.']);
             exit;
         }
-        $saved = savePurchaseOrderToDb($pdo, $body, $actor);
-        http_response_code(201);
-        echo json_encode(['success' => true, 'data' => $saved]);
-        exit;
+        try {
+            $saved = savePurchaseOrderToDb($pdo, $body, $actor);
+            http_response_code(201);
+            echo json_encode(['success' => true, 'data' => $saved]);
+            exit;
+        } catch (Exception $e) {
+            $code = intval($e->getCode());
+            http_response_code(($code >= 400 && $code < 600) ? $code : 400);
+            echo json_encode(['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()]);
+            exit;
+        }
     }
 }
 
@@ -16891,11 +17067,18 @@ if (preg_match('#^/purchase-orders/([^/]+)/?$#', $cleanPath, $matches)) {
         exit;
     }
     if ($method === 'PUT' || $method === 'POST') {
-        $body['id'] = $poId;
-        $saved = savePurchaseOrderToDb($pdo, $body, $actor);
-        http_response_code(200);
-        echo json_encode(['success' => true, 'data' => $saved]);
-        exit;
+        try {
+            $body['id'] = $poId;
+            $saved = savePurchaseOrderToDb($pdo, $body, $actor);
+            http_response_code(200);
+            echo json_encode(['success' => true, 'data' => $saved]);
+            exit;
+        } catch (Exception $e) {
+            $code = intval($e->getCode());
+            http_response_code(($code >= 400 && $code < 600) ? $code : 400);
+            echo json_encode(['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()]);
+            exit;
+        }
     }
     if ($method === 'DELETE') {
         try {

@@ -50,7 +50,12 @@ import { safeStorage, safeSessionStorage } from './safeStorage';
 import { apiClient } from './apiClient';
 import { buildStandardWorkflowStages, WorkflowProgressLevel } from './workflowStages';
 import { getCurrentSalaryMonth } from '../utils/payrollPeriods';
-import { convertToBaseQuantity, getProductBaseUnit, roundStockInternal } from '../utils/units';
+import {
+  convertToBaseQuantity,
+  formatUnitIncompatibilityMessage,
+  getProductBaseUnit,
+  roundStockInternal
+} from '../utils/units';
 import {
   validateCustomer,
   validateProduct,
@@ -2840,6 +2845,14 @@ class StorageService {
     return this.get<ProductItem[]>(STORAGE_KEYS.PRODUCTS, initialProducts);
   }
 
+  async fetchProductsAsync(): Promise<ProductItem[]> {
+    const list = await apiClient.getProducts();
+    const cleaned = Array.isArray(list) ? (list as ProductItem[]) : [];
+    this.memStore.set(STORAGE_KEYS.PRODUCTS, cleaned);
+    this.notifyStorageUpdated();
+    return cleaned;
+  }
+
   async searchProductsAsync(params: { q?: string; page?: number; limit?: number } = {}): Promise<{
     data: ProductItem[];
     pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
@@ -3538,6 +3551,16 @@ class StorageService {
             warehouseStocks: { ...(baseProd.warehouseStocks || {}) }
           };
           const conv = convertToBaseQuantity(arrivingQty, lineItem.unit, prod);
+          if (!conv.isCompatible) {
+            throw new Error(
+              formatUnitIncompatibilityMessage(
+                prod.name,
+                lineItem.unit || conv.baseUnit,
+                conv.baseUnit,
+                'sale'
+              )
+            );
+          }
           const stockDelta = conv.baseQty;
 
           prod.currentStock = roundStockInternal((prod.currentStock || 0) + stockDelta);

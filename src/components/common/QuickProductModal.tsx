@@ -102,6 +102,9 @@ export const QuickProductModal: React.FC<QuickProductModalProps> = ({
   const [warehouseId, setWarehouseId] = useState('');
   const [location, setLocation] = useState('Warehouse A - Bay 1');
   const [preferredVendorId, setPreferredVendorId] = useState('');
+  const [convAltUnit, setConvAltUnit] = useState('');
+  const [convAltFactor, setConvAltFactor] = useState<number>(1);
+  const [convDirection, setConvDirection] = useState<'BASE_TO_UNIT' | 'UNIT_TO_BASE'>('BASE_TO_UNIT');
 
   const [isSaving, setIsSaving] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
@@ -139,6 +142,9 @@ export const QuickProductModal: React.FC<QuickProductModalProps> = ({
     setWarehouseId(defaultWh?.id || warehouses[0]?.id || '');
     setLocation(defaultWh?.name ? `${defaultWh.name} - Bay 1` : 'Warehouse A - Bay 1');
     setPreferredVendorId(defaultVendorId || '');
+    setConvAltUnit('');
+    setConvAltFactor(1);
+    setConvDirection('BASE_TO_UNIT');
     setFieldErrors({});
   }, [isOpen, initialQuery, defaultVendorId, warehouses]);
 
@@ -208,6 +214,23 @@ export const QuickProductModal: React.FC<QuickProductModalProps> = ({
       whStocks[resolvedWhId] = openingStock;
     }
 
+    const cleanAltUnit = convAltUnit.trim().toUpperCase();
+    let unitConversions: Array<{ unit: string; factorToBase: number }> | undefined;
+    let allowedSellingUnits = [resolvedUnit];
+    if (cleanAltUnit && cleanAltUnit !== resolvedUnit) {
+      const rawAltFactor = Number(convAltFactor);
+      if (!Number.isFinite(rawAltFactor) || rawAltFactor <= 0) {
+        setFieldErrors({ unit: `Enter a positive conversion factor for ${cleanAltUnit}.` });
+        return;
+      }
+      const computedFactor =
+        convDirection === 'BASE_TO_UNIT'
+          ? Number((1 / rawAltFactor).toFixed(8))
+          : Number(rawAltFactor.toFixed(8));
+      unitConversions = [{ unit: cleanAltUnit, factorToBase: computedFactor }];
+      allowedSellingUnits = [resolvedUnit, cleanAltUnit];
+    }
+
     const newProduct: ProductItem = {
       id: `prod-${Date.now()}`,
       sku: cleanSku,
@@ -217,7 +240,8 @@ export const QuickProductModal: React.FC<QuickProductModalProps> = ({
       specification: specification.trim(),
       unit: resolvedUnit as ProductItem['unit'],
       baseUnit: resolvedUnit,
-      allowedSellingUnits: [resolvedUnit],
+      allowedSellingUnits,
+      unitConversions,
       quantityPrecision: clampQuantityPrecision(quantityPrecision),
       allowFractionalSale,
       hsnCode: hsnCode.trim(),
@@ -665,6 +689,76 @@ export const QuickProductModal: React.FC<QuickProductModalProps> = ({
                       />
                       <span>Allow decimal qty</span>
                     </label>
+                  </div>
+                </div>
+
+                <div className="pt-2 border-t border-slate-200 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold text-slate-600">
+                      Optional Alternate Unit Conversion (e.g. 1 {(useCustomUnit ? customUnit : unit) || 'NOS'} = 200 CM)
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setConvDirection('BASE_TO_UNIT')}
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold border cursor-pointer ${
+                          convDirection === 'BASE_TO_UNIT'
+                            ? 'bg-slate-800 text-white border-slate-800'
+                            : 'bg-white text-slate-600 border-slate-300'
+                        }`}
+                      >
+                        1 Base = ? Unit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConvDirection('UNIT_TO_BASE')}
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold border cursor-pointer ${
+                          convDirection === 'UNIT_TO_BASE'
+                            ? 'bg-slate-800 text-white border-slate-800'
+                            : 'bg-white text-slate-600 border-slate-300'
+                        }`}
+                      >
+                        1 Unit = ? Base
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-semibold text-slate-600">1</span>
+                    {convDirection === 'BASE_TO_UNIT' ? (
+                      <span className="text-xs font-mono font-bold text-slate-800 px-2 py-1 bg-slate-100 rounded">
+                        {(useCustomUnit ? customUnit : unit) || 'NOS'}
+                      </span>
+                    ) : (
+                      <input
+                        type="text"
+                        value={convAltUnit}
+                        onChange={e => setConvAltUnit(e.target.value.toUpperCase())}
+                        placeholder="CM / ROLL / BOX"
+                        className="w-28 px-2 py-1 text-xs font-mono uppercase border border-slate-300 rounded-lg"
+                      />
+                    )}
+                    <span className="text-xs font-semibold text-slate-600">=</span>
+                    <input
+                      type="number"
+                      min="0.000001"
+                      step="any"
+                      value={convAltFactor}
+                      onChange={e => setConvAltFactor(Number(e.target.value))}
+                      className="w-24 px-2 py-1 text-xs font-mono border border-slate-300 rounded-lg"
+                    />
+                    {convDirection === 'BASE_TO_UNIT' ? (
+                      <input
+                        type="text"
+                        value={convAltUnit}
+                        onChange={e => setConvAltUnit(e.target.value.toUpperCase())}
+                        placeholder="METER / CM / PCS"
+                        className="w-32 px-2 py-1 text-xs font-mono uppercase border border-slate-300 rounded-lg"
+                      />
+                    ) : (
+                      <span className="text-xs font-mono font-bold text-slate-800">
+                        {(useCustomUnit ? customUnit : unit) || 'NOS'}
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>

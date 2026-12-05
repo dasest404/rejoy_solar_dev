@@ -7,6 +7,7 @@ import {
   computePriceForUnit,
   convertToBaseQuantity,
   formatStockQty,
+  formatUnitIncompatibilityMessage,
   getAvailableUnitsForProduct,
   getProductBaseUnit,
   roundStockInternal
@@ -217,6 +218,12 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
 
     const chosenUnit = (newItemUnit || getProductBaseUnit(prod)).trim().toUpperCase();
     const conv = convertToBaseQuantity(newItemQty, chosenUnit, prod);
+    if (!conv.isCompatible) {
+      const msg = formatUnitIncompatibilityMessage(prod.name, chosenUnit, conv.baseUnit, 'sale');
+      setLineItemError(msg);
+      showToast(msg, 'warning');
+      return;
+    }
     const cleanQty = roundStockInternal(newItemQty);
     const baseAmount = Math.round((cleanQty * newItemUnitPrice + Number.EPSILON) * 100) / 100;
     const taxAmt = Number(((baseAmount * newItemTaxPercent) / 100).toFixed(2));
@@ -255,13 +262,28 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
   };
 
   const handleUpdateItem = (index: number, field: keyof PurchaseLineItem, value: any) => {
+    const existingItem = items[index];
+    if (field === 'unit' && existingItem) {
+      const prod = availableProducts.find(p => p.id === existingItem.productId);
+      if (prod) {
+        const check = convertToBaseQuantity(Number(existingItem.orderedQuantity || 0), String(value || ''), prod);
+        if (!check.isCompatible) {
+          const msg = formatUnitIncompatibilityMessage(prod.name, String(value || ''), check.baseUnit, 'sale');
+          setLineItemError(msg);
+          showToast(msg, 'warning');
+          return;
+        }
+      }
+      setLineItemError('');
+    }
+
     setItems(prev => {
       const copy = [...prev];
       const item = { ...copy[index], [field]: value };
 
       if (field === 'orderedQuantity' || field === 'unitPrice' || field === 'taxPercent' || field === 'unit') {
         const orderedQty = roundStockInternal(Math.max(0, Number(item.orderedQuantity || 0)));
-        const prod = products.find(p => p.id === item.productId);
+        const prod = availableProducts.find(p => p.id === item.productId);
         if (field === 'unit' && prod) {
           const baseU = getProductBaseUnit(prod);
           item.unitPrice = computePriceForUnit(prod.unitPrice, baseU, String(value || baseU), prod.unitConversions);
@@ -357,6 +379,28 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
       return;
     }
 
+    const validatedItems: PurchaseLineItem[] = [];
+    for (const it of items) {
+      const prod = availableProducts.find(p => p.id === it.productId);
+      if (prod) {
+        const conv = convertToBaseQuantity(it.orderedQuantity, it.unit, prod);
+        if (!conv.isCompatible) {
+          const msg = formatUnitIncompatibilityMessage(prod.name, it.unit, conv.baseUnit, 'sale');
+          setFormError(msg);
+          showToast(msg, 'warning');
+          return;
+        }
+        validatedItems.push({
+          ...it,
+          baseQuantity: conv.baseQty,
+          baseUnit: conv.baseUnit,
+          conversionFactor: conv.conversionFactor
+        });
+      } else {
+        validatedItems.push(it);
+      }
+    }
+
     const vendor = availableVendors.find(v => v.id === vendorId);
     const project = projects.find(p => p.id === projectId);
     const selectedWh = warehouses.find(w => w.id === warehouseId) || storageService.getDefaultWarehouse();
@@ -389,7 +433,7 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
       invoiceReference: invoiceReference.trim() || undefined,
       notes: notes.trim() || undefined,
       status: orderStatus,
-      items,
+      items: validatedItems,
       subtotal: totals.subtotal,
       taxAmount: totals.taxAmount,
       totalAmount: totals.grandTotal,
@@ -648,7 +692,7 @@ export const EditPurchaseOrderModal: React.FC<EditPurchaseOrderModalProps> = ({
                 <tbody className="divide-y divide-slate-100">
                   {items.map((it, idx) => {
                     const isLess = it.orderedQuantity + 1e-6 < it.receivedQuantity;
-                    const matchedProd = products.find(p => p.id === it.productId);
+                    const matchedProd = availableProducts.find(p => p.id === it.productId);
                     const itemUnitOptions = getAvailableUnitsForProduct(matchedProd);
                     return (
                       <tr key={it.id || idx} className={isLess ? 'bg-rose-50/50' : 'hover:bg-slate-50/70'}>

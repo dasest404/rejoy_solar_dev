@@ -25,6 +25,7 @@ import {
   computePriceForUnit,
   convertToBaseQuantity,
   formatStockQty,
+  formatUnitIncompatibilityMessage,
   getAvailableUnitsForProduct,
   getProductBaseUnit,
   roundStockInternal
@@ -715,7 +716,7 @@ export const VendorSalesInvoiceManager: React.FC = () => {
         const conv = convertToBaseQuantity(draftQty, draftUnit, prod);
         if (!conv.isCompatible) {
           showToast(
-            `Unit "${draftUnit}" is incompatible with base unit "${conv.baseUnit}" for ${prod.name}.`,
+            formatUnitIncompatibilityMessage(prod.name, draftUnit, conv.baseUnit, 'sale'),
             'warning'
           );
           return;
@@ -759,6 +760,21 @@ export const VendorSalesInvoiceManager: React.FC = () => {
   };
 
   const handleUpdateLineItem = (index: number, patch: Partial<DraftLineItem>) => {
+    const existingItem = formItems[index];
+    if (existingItem && patch.unit !== undefined && existingItem.productId && !existingItem.isPackage) {
+      const prod = products.find(p => p.id === existingItem.productId);
+      if (prod) {
+        const check = convertToBaseQuantity(Number(existingItem.quantity || 0), patch.unit, prod);
+        if (!check.isCompatible) {
+          showToast(
+            formatUnitIncompatibilityMessage(prod.name, patch.unit, check.baseUnit, 'sale'),
+            'warning'
+          );
+          return;
+        }
+      }
+    }
+
     setFormItems(prev =>
       prev.map((item, idx) => {
         if (idx !== index) return item;
@@ -826,7 +842,7 @@ export const VendorSalesInvoiceManager: React.FC = () => {
         if (prod) {
           const conv = convertToBaseQuantity(it.quantity, it.unit, prod);
           if (!conv.isCompatible) {
-            const msg = `Line #${i + 1}: Unit "${it.unit}" is incompatible with "${prod.name}" base unit "${conv.baseUnit}".`;
+            const msg = `Line #${i + 1}: ${formatUnitIncompatibilityMessage(prod.name, it.unit, conv.baseUnit, 'sale')}`;
             setEditorError(msg);
             showToast(msg, 'warning');
             return;

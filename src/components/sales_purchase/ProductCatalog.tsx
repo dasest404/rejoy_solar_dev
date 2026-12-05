@@ -61,6 +61,7 @@ export const ProductCatalog: React.FC = () => {
   const [formAllowedSellingUnits, setFormAllowedSellingUnits] = useState<string[]>([]);
   const [formUnitConversions, setFormUnitConversions] = useState<ProductUnitConversionItem[]>([]);
   const [convUnitInput, setConvUnitInput] = useState('');
+  const [convDirection, setConvDirection] = useState<'UNIT_TO_BASE' | 'BASE_TO_UNIT'>('UNIT_TO_BASE');
   const [convFactorInput, setConvFactorInput] = useState<number>(1);
   const [formHsn, setFormHsn] = useState('85414011');
   const [formGstOption, setFormGstOption] = useState<string>('18');
@@ -222,15 +223,19 @@ export const ProductCatalog: React.FC = () => {
 
   const handleAddConversionRule = () => {
     const u = convUnitInput.trim().toUpperCase();
-    const factor = Number(convFactorInput);
+    const rawVal = Number(convFactorInput);
     if (!u) {
-      showToast('Enter a unit name (e.g., BOX, ROLL, PACK)', 'warning');
+      showToast('Enter a unit name (e.g., BOX, ROLL, CENTIMETER)', 'warning');
       return;
     }
-    if (!Number.isFinite(factor) || factor <= 0) {
+    if (!Number.isFinite(rawVal) || rawVal <= 0) {
       showToast('Conversion factor must be greater than 0', 'warning');
       return;
     }
+    const factor =
+      convDirection === 'BASE_TO_UNIT'
+        ? Number((1 / rawVal).toFixed(8))
+        : Number(rawVal.toFixed(8));
     setFormUnitConversions(prev => {
       const filtered = prev.filter(c => c.unit.trim().toUpperCase() !== u);
       return [...filtered, { unit: u, factorToBase: factor }];
@@ -319,7 +324,26 @@ export const ProductCatalog: React.FC = () => {
       nextWhStocks[warehouseId] = Math.max(0, Number(formStock) || 0);
     }
 
-    const cleanedConversions = formUnitConversions
+    const pendingConvUnit = convUnitInput.trim().toUpperCase();
+    const pendingConvRaw = Number(convFactorInput);
+    let mergedConversionsInput = [...formUnitConversions];
+    if (pendingConvUnit) {
+      if (!Number.isFinite(pendingConvRaw) || pendingConvRaw <= 0) {
+        setFormErrors({ general: `Conversion factor for pending unit "${pendingConvUnit}" must be greater than 0.` });
+        showToast(`Conversion factor for "${pendingConvUnit}" must be greater than 0`, 'warning');
+        return;
+      }
+      const computedFactor =
+        convDirection === 'BASE_TO_UNIT'
+          ? Number((1 / pendingConvRaw).toFixed(8))
+          : Number(pendingConvRaw.toFixed(8));
+      mergedConversionsInput = [
+        ...mergedConversionsInput.filter(c => c.unit.trim().toUpperCase() !== pendingConvUnit),
+        { unit: pendingConvUnit, factorToBase: computedFactor }
+      ];
+    }
+
+    const cleanedConversions = mergedConversionsInput
       .map(c => ({ unit: c.unit.trim().toUpperCase(), factorToBase: Number(c.factorToBase) }))
       .filter(c => c.unit && Number.isFinite(c.factorToBase) && c.factorToBase > 0);
     const cleanedAllowedUnits = Array.from(
@@ -1034,30 +1058,72 @@ export const ProductCatalog: React.FC = () => {
 
                 {/* Custom Unit Conversions */}
                 <div className="space-y-2 pt-1 border-t border-slate-200/80">
-                  <span className="block text-[11px] font-bold text-slate-700">
-                    Custom Pack / Bulk Conversions (e.g. 1 ROLL = 100 METER, 1 BOX = 24 PIECE)
-                  </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="block text-[11px] font-bold text-slate-700">
+                      Custom Pack / Bulk Conversions (e.g. 1 ROLL = 100 METER, 1 NOS = 200 CENTIMETER)
+                    </span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setConvDirection('UNIT_TO_BASE')}
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold border cursor-pointer ${
+                          convDirection === 'UNIT_TO_BASE'
+                            ? 'bg-slate-800 text-white border-slate-800'
+                            : 'bg-white text-slate-600 border-slate-300'
+                        }`}
+                      >
+                        1 Unit = ? Base
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConvDirection('BASE_TO_UNIT')}
+                        className={`px-2 py-0.5 rounded text-[10px] font-semibold border cursor-pointer ${
+                          convDirection === 'BASE_TO_UNIT'
+                            ? 'bg-slate-800 text-white border-slate-800'
+                            : 'bg-white text-slate-600 border-slate-300'
+                        }`}
+                      >
+                        1 Base = ? Unit
+                      </button>
+                    </div>
+                  </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-xs text-slate-600 font-semibold">1</span>
-                    <input
-                      type="text"
-                      value={convUnitInput}
-                      onChange={e => setConvUnitInput(e.target.value.toUpperCase())}
-                      placeholder="BOX / ROLL"
-                      className="w-28 px-2.5 py-1.5 text-xs font-mono uppercase bg-white border border-slate-300 rounded-lg"
-                    />
+                    {convDirection === 'BASE_TO_UNIT' ? (
+                      <span className="text-xs font-mono font-bold text-slate-700 px-2 py-1 bg-slate-100 rounded-lg">
+                        {(useCustomUnit ? customUnit : formUnit) || 'NOS'}
+                      </span>
+                    ) : (
+                      <input
+                        type="text"
+                        value={convUnitInput}
+                        onChange={e => setConvUnitInput(e.target.value.toUpperCase())}
+                        placeholder="BOX / ROLL / CM"
+                        className="w-28 px-2.5 py-1.5 text-xs font-mono uppercase bg-white border border-slate-300 rounded-lg"
+                      />
+                    )}
                     <span className="text-xs text-slate-600 font-semibold">=</span>
                     <input
                       type="number"
-                      min="0.0001"
+                      min="0.000001"
                       step="any"
                       value={convFactorInput}
                       onChange={e => setConvFactorInput(Number(e.target.value))}
                       className="w-24 px-2.5 py-1.5 text-xs font-mono bg-white border border-slate-300 rounded-lg"
                     />
-                    <span className="text-xs font-mono font-bold text-slate-700">
-                      {(useCustomUnit ? customUnit : formUnit) || 'NOS'}
-                    </span>
+                    {convDirection === 'BASE_TO_UNIT' ? (
+                      <input
+                        type="text"
+                        value={convUnitInput}
+                        onChange={e => setConvUnitInput(e.target.value.toUpperCase())}
+                        placeholder="METER / CM / PCS"
+                        className="w-32 px-2.5 py-1.5 text-xs font-mono uppercase bg-white border border-slate-300 rounded-lg"
+                      />
+                    ) : (
+                      <span className="text-xs font-mono font-bold text-slate-700">
+                        {(useCustomUnit ? customUnit : formUnit) || 'NOS'}
+                      </span>
+                    )}
                     <button
                       type="button"
                       onClick={handleAddConversionRule}

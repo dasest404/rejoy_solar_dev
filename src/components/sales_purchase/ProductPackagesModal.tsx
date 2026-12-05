@@ -4,11 +4,14 @@ import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
 import { ProductItem, ProductPackage, ProductPackageItem } from '../../types/solar';
 import {
+  STANDARD_UNIT_CATALOG,
   convertToBaseQuantity,
   formatStockQty,
   formatUnitIncompatibilityMessage,
   getAvailableUnitsForProduct,
   getProductBaseUnit,
+  getUnitConversionFactor,
+  getUnitInfo,
   roundStockInternal
 } from '../../utils/units';
 import {
@@ -84,7 +87,13 @@ export const ProductPackagesModal: React.FC<ProductPackagesModalProps> = ({
   const [pickUnit, setPickUnit] = useState('');
   const [pickQty, setPickQty] = useState<number>(1);
   const [quickFixRowIdx, setQuickFixRowIdx] = useState<number | null>(null);
+  const [quickFixAction, setQuickFixAction] = useState<'RULE' | 'BASE_UNIT'>('RULE');
+  const [quickFixDirection, setQuickFixDirection] = useState<'BASE_TO_UNIT' | 'UNIT_TO_BASE'>('BASE_TO_UNIT');
   const [quickFixFactor, setQuickFixFactor] = useState<number>(1);
+  const [quickFixNewBaseUnit, setQuickFixNewBaseUnit] = useState<string>('METER');
+  const [quickFixMigrationMode, setQuickFixMigrationMode] = useState<'CONVERT' | 'RELABEL'>('CONVERT');
+  const [quickFixMigrationFactor, setQuickFixMigrationFactor] = useState<number>(1);
+  const [quickFixConfirmRelabel, setQuickFixConfirmRelabel] = useState<boolean>(false);
   const [isSavingQuickFix, setIsSavingQuickFix] = useState(false);
 
   const products = useMemo(() => storageService.getProducts(), [refreshTrigger, syncTick]);
@@ -103,13 +112,17 @@ export const ProductPackagesModal: React.FC<ProductPackagesModalProps> = ({
     setEditorMode('LIST');
     setFormError('');
     setConfirmDeletePkg(null);
+    setQuickFixRowIdx(null);
     let active = true;
     setIsLoading(true);
-    storageService
-      .fetchProductPackagesAsync()
-      .then(list => {
+    Promise.all([
+      storageService.fetchProductsAsync().catch(() => null),
+      storageService.fetchProductPackagesAsync()
+    ])
+      .then(([, list]) => {
         if (active && Array.isArray(list)) {
           setPackages(list);
+          setSyncTick(t => t + 1);
         }
       })
       .catch(() => undefined)
@@ -1081,108 +1094,359 @@ export const ProductPackagesModal: React.FC<ProductPackagesModalProps> = ({
                           </tr>
                           {isIncompatible && prod && (
                             <tr className="bg-rose-50/90 border-t border-rose-200/70">
-                              <td colSpan={7} className="px-3 py-2 text-[11px] text-rose-900">
+                              <td colSpan={7} className="px-3 py-2.5 text-[11px] text-rose-900">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                   <div className="flex items-start gap-1.5">
                                     <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
                                     <span>
                                       Unit <strong>{it.unit}</strong> has no conversion rule to base unit{' '}
-                                      <strong>{it.baseUnit}</strong> for <strong>{prod.name}</strong>. Switch to a compatible unit above or add a product conversion rule:
+                                      <strong>{it.baseUnit}</strong> for <strong>{prod.name}</strong>. Switch to a compatible unit above, define a product conversion rule, or align the product's Base Unit:
                                     </span>
                                   </div>
-                                  {!isEditingQuickFix && (
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        setQuickFixRowIdx(idx);
-                                        setQuickFixFactor(1);
-                                      }}
-                                      className="px-2.5 py-1 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-bold cursor-pointer shrink-0"
-                                    >
-                                      Define 1 {it.unit} = ? {it.baseUnit}
-                                    </button>
+                                  {!isEditingQuickFix && canManagePackages && (
+                                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const unitInfo = getUnitInfo(it.unit);
+                                          const baseInfo = getUnitInfo(it.baseUnit);
+                                          const preferBaseToUnit =
+                                            baseInfo.family === 'COUNT' && unitInfo.family !== 'COUNT';
+                                          setQuickFixRowIdx(idx);
+                                          setQuickFixAction('RULE');
+                                          setQuickFixDirection(preferBaseToUnit ? 'BASE_TO_UNIT' : 'UNIT_TO_BASE');
+                                          setQuickFixFactor(1);
+                                        }}
+                                        className="px-2.5 py-1 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-bold cursor-pointer"
+                                      >
+                                        + Set Conversion Rule
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const unitInfo = getUnitInfo(it.unit);
+                                          const suggestedBase =
+                                            unitInfo.family === 'LENGTH'
+                                              ? 'METER'
+                                              : unitInfo.family === 'WEIGHT'
+                                              ? 'KG'
+                                              : unitInfo.family === 'VOLUME'
+                                              ? 'LITRE'
+                                              : it.unit.trim().toUpperCase();
+                                          setQuickFixRowIdx(idx);
+                                          setQuickFixAction('BASE_UNIT');
+                                          setQuickFixNewBaseUnit(suggestedBase);
+                                          setQuickFixMigrationMode('CONVERT');
+                                          setQuickFixMigrationFactor(1);
+                                          setQuickFixConfirmRelabel(false);
+                                        }}
+                                        className="px-2.5 py-1 rounded-lg bg-white border border-rose-300 hover:bg-rose-100 text-rose-800 text-[11px] font-bold cursor-pointer"
+                                      >
+                                        Switch Base Unit
+                                      </button>
+                                    </div>
                                   )}
                                 </div>
-                                {isEditingQuickFix && (
-                                  <div className="mt-2 flex flex-wrap items-center gap-2 bg-white border border-rose-200 rounded-lg p-2">
-                                    <span className="font-mono font-bold text-slate-800">
-                                      1 {it.unit} =
-                                    </span>
-                                    <input
-                                      type="number"
-                                      min="0.0001"
-                                      step="any"
-                                      value={quickFixFactor}
-                                      onChange={e => setQuickFixFactor(Number(e.target.value))}
-                                      className="w-24 px-2 py-1 text-xs font-mono font-bold border border-slate-300 rounded-lg"
-                                    />
-                                    <span className="font-mono font-bold text-slate-800">
-                                      {it.baseUnit}
-                                    </span>
-                                    <button
-                                      type="button"
-                                      disabled={isSavingQuickFix}
-                                      onClick={async () => {
-                                        const f = Number(quickFixFactor);
-                                        if (!Number.isFinite(f) || f <= 0) {
-                                          setFormError('Conversion factor must be greater than 0.');
-                                          return;
-                                        }
-                                        setIsSavingQuickFix(true);
-                                        setFormError('');
-                                        try {
-                                          const cleanUnit = it.unit.trim().toUpperCase();
-                                          const existingConvs = Array.isArray(prod.unitConversions)
-                                            ? prod.unitConversions.filter(
-                                                c => c.unit.trim().toUpperCase() !== cleanUnit
-                                              )
-                                            : [];
-                                          const existingAllowed = Array.isArray(prod.allowedSellingUnits)
-                                            ? prod.allowedSellingUnits
-                                            : [getProductBaseUnit(prod)];
-                                          const updatedProd: ProductItem = {
-                                            ...prod,
-                                            unitConversions: [
-                                              ...existingConvs,
-                                              { unit: cleanUnit, factorToBase: f }
-                                            ],
-                                            allowedSellingUnits: Array.from(
-                                              new Set([...existingAllowed, cleanUnit])
-                                            )
-                                          };
-                                          await storageService.saveProductAsync(updatedProd);
-                                          setSyncTick(t => t + 1);
-                                          triggerRefresh();
-                                          setQuickFixRowIdx(null);
-                                          showToast(
-                                            `Saved conversion rule: 1 ${cleanUnit} = ${f} ${it.baseUnit} on "${prod.name}".`,
-                                            'success'
-                                          );
-                                        } catch (err: unknown) {
-                                          const msg =
-                                            err instanceof Error
-                                              ? err.message
-                                              : 'Failed to save conversion rule.';
-                                          setFormError(msg);
-                                          showToast(msg, 'error');
-                                        } finally {
-                                          setIsSavingQuickFix(false);
-                                        }
-                                      }}
-                                      className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
-                                    >
-                                      {isSavingQuickFix ? 'Saving...' : 'Save Rule'}
-                                    </button>
-                                    <button
-                                      type="button"
-                                      disabled={isSavingQuickFix}
-                                      onClick={() => setQuickFixRowIdx(null)}
-                                      className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold cursor-pointer"
-                                    >
-                                      Cancel
-                                    </button>
-                                  </div>
-                                )}
+                                {isEditingQuickFix && quickFixAction === 'RULE' && (() => {
+                                  const rawVal = Number(quickFixFactor);
+                                  const computedFactorToBase =
+                                    Number.isFinite(rawVal) && rawVal > 0
+                                      ? Number(
+                                          (quickFixDirection === 'BASE_TO_UNIT'
+                                            ? 1 / rawVal
+                                            : rawVal
+                                          ).toFixed(8)
+                                        )
+                                      : 0;
+                                  const previewConsumedBase =
+                                    computedFactorToBase > 0
+                                      ? roundStockInternal(Number(it.quantity || 0) * computedFactorToBase)
+                                      : 0;
+                                  return (
+                                    <div className="mt-2 bg-white border border-rose-200 rounded-lg p-2.5 space-y-2">
+                                      <div className="flex flex-wrap items-center gap-1.5">
+                                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 mr-1">
+                                          Input Direction:
+                                        </span>
+                                        <button
+                                          type="button"
+                                          onClick={() => setQuickFixDirection('BASE_TO_UNIT')}
+                                          className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer border ${
+                                            quickFixDirection === 'BASE_TO_UNIT'
+                                              ? 'bg-slate-900 text-white border-slate-900'
+                                              : 'bg-slate-50 text-slate-700 border-slate-200'
+                                          }`}
+                                        >
+                                          1 {it.baseUnit} = ? {it.unit}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setQuickFixDirection('UNIT_TO_BASE')}
+                                          className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer border ${
+                                            quickFixDirection === 'UNIT_TO_BASE'
+                                              ? 'bg-slate-900 text-white border-slate-900'
+                                              : 'bg-slate-50 text-slate-700 border-slate-200'
+                                          }`}
+                                        >
+                                          1 {it.unit} = ? {it.baseUnit}
+                                        </button>
+                                      </div>
+
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="font-mono font-bold text-slate-800">
+                                          {quickFixDirection === 'BASE_TO_UNIT'
+                                            ? `1 ${it.baseUnit} =`
+                                            : `1 ${it.unit} =`}
+                                        </span>
+                                        <input
+                                          type="number"
+                                          min="0.000001"
+                                          step="any"
+                                          value={quickFixFactor}
+                                          onChange={e => setQuickFixFactor(Number(e.target.value))}
+                                          className="w-28 px-2 py-1 text-xs font-mono font-bold border border-slate-300 rounded-lg"
+                                        />
+                                        <span className="font-mono font-bold text-slate-800">
+                                          {quickFixDirection === 'BASE_TO_UNIT' ? it.unit : it.baseUnit}
+                                        </span>
+                                        <button
+                                          type="button"
+                                          disabled={isSavingQuickFix || computedFactorToBase <= 0}
+                                          onClick={async () => {
+                                            if (!Number.isFinite(computedFactorToBase) || computedFactorToBase <= 0) {
+                                              setFormError('Conversion factor must be greater than 0.');
+                                              return;
+                                            }
+                                            setIsSavingQuickFix(true);
+                                            setFormError('');
+                                            try {
+                                              const cleanUnit = it.unit.trim().toUpperCase();
+                                              const existingConvs = Array.isArray(prod.unitConversions)
+                                                ? prod.unitConversions.filter(
+                                                    c => c.unit.trim().toUpperCase() !== cleanUnit
+                                                  )
+                                                : [];
+                                              const existingAllowed = Array.isArray(prod.allowedSellingUnits)
+                                                ? prod.allowedSellingUnits
+                                                : [getProductBaseUnit(prod)];
+                                              const updatedProd: ProductItem = {
+                                                ...prod,
+                                                unitConversions: [
+                                                  ...existingConvs,
+                                                  { unit: cleanUnit, factorToBase: computedFactorToBase }
+                                                ],
+                                                allowedSellingUnits: Array.from(
+                                                  new Set([...existingAllowed, cleanUnit])
+                                                )
+                                              };
+                                              await storageService.saveProductAsync(updatedProd);
+                                              await storageService.fetchProductPackagesAsync().then(list => {
+                                                if (Array.isArray(list)) setPackages(list);
+                                              }).catch(() => undefined);
+                                              setSyncTick(t => t + 1);
+                                              triggerRefresh();
+                                              setQuickFixRowIdx(null);
+                                              showToast(
+                                                `Saved conversion rule: 1 ${cleanUnit} = ${computedFactorToBase} ${it.baseUnit} on "${prod.name}".`,
+                                                'success'
+                                              );
+                                            } catch (err: unknown) {
+                                              const msg =
+                                                err instanceof Error
+                                                  ? err.message
+                                                  : 'Failed to save conversion rule.';
+                                              setFormError(msg);
+                                              showToast(msg, 'error');
+                                            } finally {
+                                              setIsSavingQuickFix(false);
+                                            }
+                                          }}
+                                          className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                                        >
+                                          {isSavingQuickFix ? 'Saving...' : 'Save Rule'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isSavingQuickFix}
+                                          onClick={() => setQuickFixRowIdx(null)}
+                                          className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold cursor-pointer"
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+
+                                      {computedFactorToBase > 0 && (
+                                        <div className="text-[10px] text-slate-600 font-mono bg-slate-50 px-2 py-1 rounded">
+                                          Stored rule: 1 {it.unit} = {computedFactorToBase} {it.baseUnit} · Package consumption ({it.quantity} {it.unit}) = <strong>{formatStockQty(previewConsumedBase, 4)} {it.baseUnit}</strong>
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })()}
+
+                                {isEditingQuickFix && quickFixAction === 'BASE_UNIT' && (() => {
+                                  const oldBase = getProductBaseUnit(prod).toUpperCase();
+                                  const nextBase = quickFixNewBaseUnit.trim().toUpperCase();
+                                  const existingStock = Number(prod.currentStock || 0);
+                                  const factorValid = Number.isFinite(quickFixMigrationFactor) && quickFixMigrationFactor > 0;
+                                  const baseUnitChanged =
+                                    Boolean(nextBase) &&
+                                    getUnitInfo(oldBase).canonical !== getUnitInfo(nextBase).canonical;
+                                  return (
+                                    <div className="mt-2 bg-white border border-amber-300 rounded-lg p-3 space-y-2.5 text-slate-800">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2">
+                                          <span className="font-bold text-xs">New Base Unit for {prod.name}:</span>
+                                          <select
+                                            value={nextBase}
+                                            onChange={e => {
+                                              const chosen = e.target.value;
+                                              setQuickFixNewBaseUnit(chosen);
+                                              const autoF = getUnitConversionFactor(oldBase, chosen, prod.unitConversions);
+                                              setQuickFixMigrationFactor(autoF && autoF > 0 ? autoF : 1);
+                                            }}
+                                            className="px-2 py-1 text-xs font-mono font-bold bg-slate-50 border border-slate-300 rounded-lg"
+                                          >
+                                            {Array.from(new Set([...STANDARD_UNIT_CATALOG.map(u => u.unit), it.unit.trim().toUpperCase()])).map(u => (
+                                              <option key={u} value={u}>
+                                                {u}
+                                              </option>
+                                            ))}
+                                          </select>
+                                        </div>
+                                        <span className="text-[10px] text-slate-500">
+                                          Current stock: <strong>{formatStockQty(existingStock, 4)} {oldBase}</strong>
+                                        </span>
+                                      </div>
+
+                                      {existingStock > 0 && baseUnitChanged && (
+                                        <div className="space-y-2 bg-amber-50 border border-amber-200 rounded-lg p-2">
+                                          <div className="flex flex-wrap gap-1.5">
+                                            <button
+                                              type="button"
+                                              onClick={() => setQuickFixMigrationMode('CONVERT')}
+                                              className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer border ${
+                                                quickFixMigrationMode === 'CONVERT'
+                                                  ? 'bg-white border-amber-500 text-amber-950'
+                                                  : 'bg-amber-100/50 border-amber-200 text-slate-700'
+                                              }`}
+                                            >
+                                              Convert Stock &amp; Prices
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => setQuickFixMigrationMode('RELABEL')}
+                                              className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer border ${
+                                                quickFixMigrationMode === 'RELABEL'
+                                                  ? 'bg-white border-amber-500 text-amber-950'
+                                                  : 'bg-amber-100/50 border-amber-200 text-slate-700'
+                                              }`}
+                                            >
+                                              Relabel Unit Only
+                                            </button>
+                                          </div>
+                                          {quickFixMigrationMode === 'CONVERT' ? (
+                                            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                              <span className="font-mono font-semibold">1 {oldBase} =</span>
+                                              <input
+                                                type="number"
+                                                min="0.0001"
+                                                step="any"
+                                                value={quickFixMigrationFactor}
+                                                onChange={e => setQuickFixMigrationFactor(Number(e.target.value))}
+                                                className="w-24 px-2 py-1 text-xs font-mono font-bold bg-white border border-slate-300 rounded"
+                                              />
+                                              <span className="font-mono font-semibold">{nextBase}</span>
+                                              {factorValid && (
+                                                <span className="text-slate-600">
+                                                  → Stock becomes <strong>{formatStockQty(existingStock * quickFixMigrationFactor, 4)} {nextBase}</strong>
+                                                </span>
+                                              )}
+                                            </div>
+                                          ) : (
+                                            <label className="flex items-start gap-2 text-[11px] cursor-pointer">
+                                              <input
+                                                type="checkbox"
+                                                checked={quickFixConfirmRelabel}
+                                                onChange={e => setQuickFixConfirmRelabel(e.target.checked)}
+                                                className="mt-0.5 rounded border-slate-300 text-amber-600"
+                                              />
+                                              <span>
+                                                Confirm {formatStockQty(existingStock, 4)} is already measured in <strong>{nextBase}</strong> (do not alter stock count or historical documents).
+                                              </span>
+                                            </label>
+                                          )}
+                                        </div>
+                                      )}
+
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <button
+                                          type="button"
+                                          disabled={isSavingQuickFix || !baseUnitChanged}
+                                          onClick={async () => {
+                                            if (!baseUnitChanged) return;
+                                            if (existingStock > 0) {
+                                              if (quickFixMigrationMode === 'CONVERT' && !factorValid) {
+                                                setFormError(`Enter a valid conversion factor (1 ${oldBase} = ? ${nextBase}).`);
+                                                return;
+                                              }
+                                              if (quickFixMigrationMode === 'RELABEL' && !quickFixConfirmRelabel) {
+                                                setFormError('Confirm relabeling Base Unit or choose Convert Stock & Prices.');
+                                                return;
+                                              }
+                                            }
+                                            setIsSavingQuickFix(true);
+                                            setFormError('');
+                                            try {
+                                              const nextInfo = getUnitInfo(nextBase);
+                                              const allowFrac = nextInfo.family !== 'COUNT' ? true : prod.allowFractionalSale;
+                                              const updatedProd: ProductItem = {
+                                                ...prod,
+                                                unit: nextBase as ProductItem['unit'],
+                                                baseUnit: nextBase,
+                                                allowFractionalSale: allowFrac,
+                                                ...(existingStock > 0
+                                                  ? {
+                                                      baseUnitMigration:
+                                                        quickFixMigrationMode === 'CONVERT'
+                                                          ? { mode: 'CONVERT' as const, factorFromOldToNew: Number(quickFixMigrationFactor) }
+                                                          : { mode: 'RELABEL' as const, confirmRelabel: true },
+                                                      confirmBaseUnitChange: quickFixMigrationMode === 'RELABEL' ? true : undefined
+                                                    }
+                                                  : {})
+                                              };
+                                              await storageService.saveProductAsync(updatedProd);
+                                              await storageService.fetchProductPackagesAsync().then(list => {
+                                                if (Array.isArray(list)) setPackages(list);
+                                              }).catch(() => undefined);
+                                              setSyncTick(t => t + 1);
+                                              triggerRefresh();
+                                              setQuickFixRowIdx(null);
+                                              showToast(`Updated "${prod.name}" Base Unit from ${oldBase} to ${nextBase}.`, 'success');
+                                            } catch (err: unknown) {
+                                              const msg = err instanceof Error ? err.message : 'Failed to update product Base Unit.';
+                                              setFormError(msg);
+                                              showToast(msg, 'error');
+                                            } finally {
+                                              setIsSavingQuickFix(false);
+                                            }
+                                          }}
+                                          className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                                        >
+                                          {isSavingQuickFix ? 'Updating...' : 'Apply Base Unit Change'}
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={isSavingQuickFix}
+                                          onClick={() => setQuickFixRowIdx(null)}
+                                          className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold cursor-pointer"
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+                                    </div>
+                                  );
+                                })()}
                               </td>
                             </tr>
                           )}

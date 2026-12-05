@@ -456,6 +456,13 @@ class MySqlDatabaseManager {
         } catch {}
       }
 
+      // Safe, non-destructive hygiene: backfill blank solar_products.base_unit without altering any stock or quantities
+      try {
+        await this.pool.query(
+          "UPDATE `solar_products` SET `base_unit` = UPPER(TRIM(COALESCE(NULLIF(TRIM(`unit`), ''), 'NOS'))) WHERE `base_unit` IS NULL OR TRIM(`base_unit`) = ''"
+        );
+      } catch {}
+
       // Check and migrate table & columns on solar_employee (authoritative employee table)
       try {
         // Ensure base table solar_employee exists
@@ -3534,7 +3541,18 @@ class MySqlDatabaseManager {
       const brand = String(raw.brand || '').trim();
       const model = String(raw.model || '').trim();
       const specifications = String(raw.specifications || raw.specification || '').trim();
-      const unit = String(raw.unit || 'Nos').trim();
+      const unit = String(raw.unit || raw.baseUnit || raw.base_unit || 'NOS').trim().toUpperCase() || 'NOS';
+      const baseUnit = String(raw.baseUnit || raw.base_unit || unit).trim().toUpperCase() || unit;
+      const allowedSellingUnits = Array.from(
+        new Set([baseUnit, ...parseAllowedUnitsJson(raw.allowedSellingUnits ?? raw.allowed_selling_units_json)])
+      );
+      const unitConversions = parseUnitConversionsJson(raw.unitConversions ?? raw.unit_conversions_json);
+      const quantityPrecision = raw.quantityPrecision != null || raw.quantity_precision != null
+        ? Math.max(0, Math.min(4, Math.floor(Number(raw.quantityPrecision ?? raw.quantity_precision) || 0)))
+        : 3;
+      const allowFractionalSale = raw.allowFractionalSale !== undefined
+        ? Boolean(raw.allowFractionalSale)
+        : (raw.allow_fractional_sale !== undefined ? Boolean(raw.allow_fractional_sale) : true);
       const hsnCode = String(raw.hsnCode || raw.hsn_code || '85414011').trim();
       const rawPrice = String(raw.unitPrice ?? raw.unit_price ?? raw.sellingPrice ?? '').replace(/[^0-9.]/g, '');
       const unitPrice = parseFloat(rawPrice) || 0;
@@ -3587,6 +3605,8 @@ class MySqlDatabaseManager {
         ? raw.warehouseStocks
         : (warehouseId ? { [warehouseId]: currentStock } : {});
       const warehouseStocksJson = JSON.stringify(warehouseStocks);
+      const allowedSellingUnitsJson = JSON.stringify(allowedSellingUnits);
+      const unitConversionsJson = JSON.stringify(unitConversions);
       const preferredVendorId = String(raw.preferredVendorId || raw.preferred_vendor_id || '').trim();
       const preferredVendorName = String(raw.preferredVendorName || raw.preferred_vendor_name || '').trim();
 
@@ -3601,6 +3621,11 @@ class MySqlDatabaseManager {
         specifications,
         specification: specifications,
         unit,
+        baseUnit,
+        allowedSellingUnits,
+        unitConversions,
+        quantityPrecision,
+        allowFractionalSale,
         hsnCode,
         gstRate,
         taxRate: gstRate,
@@ -3626,16 +3651,23 @@ class MySqlDatabaseManager {
           const sql = `
             INSERT INTO \`solar_products\` (
               \`id\`, \`name\`, \`sku\`, \`category\`, \`brand\`, \`model\`,
-              \`specifications\`, \`unit\`, \`hsn_code\`, \`gst_rate\`,
+              \`specifications\`, \`unit\`, \`base_unit\`, \`allowed_selling_units_json\`, \`unit_conversions_json\`,
+              \`quantity_precision\`, \`allow_fractional_sale\`,
+              \`hsn_code\`, \`gst_rate\`,
               \`unit_price\`, \`selling_price\`, \`current_stock\`, \`reorder_level\`,
               \`location\`, \`warehouse_id\`, \`warehouse_name\`, \`warehouse_stocks_json\`,
               \`preferred_vendor_id\`, \`preferred_vendor_name\`, \`status\`
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE
               \`name\` = VALUES(\`name\`), \`sku\` = VALUES(\`sku\`),
               \`category\` = VALUES(\`category\`), \`brand\` = VALUES(\`brand\`),
               \`model\` = VALUES(\`model\`), \`specifications\` = VALUES(\`specifications\`),
-              \`unit\` = VALUES(\`unit\`), \`hsn_code\` = VALUES(\`hsn_code\`),
+              \`unit\` = VALUES(\`unit\`), \`base_unit\` = VALUES(\`base_unit\`),
+              \`allowed_selling_units_json\` = VALUES(\`allowed_selling_units_json\`),
+              \`unit_conversions_json\` = VALUES(\`unit_conversions_json\`),
+              \`quantity_precision\` = VALUES(\`quantity_precision\`),
+              \`allow_fractional_sale\` = VALUES(\`allow_fractional_sale\`),
+              \`hsn_code\` = VALUES(\`hsn_code\`),
               \`gst_rate\` = VALUES(\`gst_rate\`), \`unit_price\` = VALUES(\`unit_price\`),
               \`selling_price\` = VALUES(\`selling_price\`), \`current_stock\` = VALUES(\`current_stock\`),
               \`reorder_level\` = VALUES(\`reorder_level\`), \`location\` = VALUES(\`location\`),
@@ -3646,7 +3678,9 @@ class MySqlDatabaseManager {
           `;
           await this.pool.query(sql, [
             record.id, record.name, record.sku, record.category, record.brand, record.model,
-            record.specifications, record.unit, record.hsnCode, record.gstRate,
+            record.specifications, record.unit, record.baseUnit, allowedSellingUnitsJson, unitConversionsJson,
+            record.quantityPrecision, record.allowFractionalSale ? 1 : 0,
+            record.hsnCode, record.gstRate,
             record.unitPrice, record.sellingPrice, record.currentStock, record.reorderLevel,
             record.location, record.warehouseId, record.warehouseName, warehouseStocksJson,
             record.preferredVendorId, record.preferredVendorName, record.status
@@ -5684,8 +5718,8 @@ class MySqlDatabaseManager {
     const gst = r.gst_rate != null ? Number(r.gst_rate) : 18;
     const unitPrice = r.unit_price != null ? Number(r.unit_price) : 0;
     const sellingPrice = r.selling_price != null ? Number(r.selling_price) : 0;
-    const unit = r.unit || 'Nos';
-    const baseUnit = r.base_unit || unit;
+    const unit = String(r.unit || 'NOS').trim() || 'NOS';
+    const baseUnit = String(r.base_unit || '').trim() || unit;
     const allowedSellingUnits = parseAllowedUnitsJson(r.allowed_selling_units_json);
     const unitConversions = parseUnitConversionsJson(r.unit_conversions_json);
     const quantityPrecision = Math.max(0, Math.min(4, Number(r.quantity_precision ?? 3) || 0));
@@ -5948,10 +5982,27 @@ class MySqlDatabaseManager {
             unitPrice = roundCurrency((Number(existing.unit_price ?? unitPrice) || 0) / factorFromOldToNew);
             sellingPrice = roundCurrency((Number(existing.selling_price ?? sellingPrice) || 0) / factorFromOldToNew);
 
+            const newBaseInfo = getUnitInfo(baseUnit);
             const oldInfo = getUnitInfo(existingBaseUnit);
+            if (item.unitConversions === undefined) {
+              unitConversions = unitConversions
+                .filter(c => {
+                  const cu = getUnitInfo(c.unit);
+                  if (cu.canonical === newBaseInfo.canonical) return false;
+                  if (newBaseInfo.familyScaleToAnchor && cu.family === newBaseInfo.family && cu.familyScaleToAnchor) {
+                    return false;
+                  }
+                  return true;
+                })
+                .map(c => ({
+                  unit: c.unit,
+                  factorToBase: Number((Number(c.factorToBase) * factorFromOldToNew).toFixed(8))
+                }))
+                .filter(c => Number.isFinite(c.factorToBase) && c.factorToBase > 0);
+            }
             const hasOldConv = unitConversions.some(c => getUnitInfo(c.unit).canonical === oldInfo.canonical);
             if (!hasOldConv) {
-              unitConversions = [...unitConversions, { unit: existingBaseUnit, factorToBase: Number(factorFromOldToNew.toFixed(6)) }];
+              unitConversions = [...unitConversions, { unit: existingBaseUnit, factorToBase: Number(factorFromOldToNew.toFixed(8)) }];
             }
             if (!allowedSellingUnits.includes(existingBaseUnit)) {
               allowedSellingUnits = [...allowedSellingUnits, existingBaseUnit];
@@ -5961,7 +6012,7 @@ class MySqlDatabaseManager {
               oldUnit: existingBaseUnit,
               oldStock: existingStockNum,
               newStock: currentStock,
-              factor: Number(factorFromOldToNew.toFixed(6))
+              factor: Number(factorFromOldToNew.toFixed(8))
             };
           } else {
             if (!explicitConfirm) {
@@ -5972,6 +6023,17 @@ class MySqlDatabaseManager {
               err.code = 'BASE_UNIT_RELABEL_CONFIRM_REQUIRED';
               err.field = 'unit';
               throw err;
+            }
+            if (item.unitConversions === undefined) {
+              const newBaseInfo = getUnitInfo(baseUnit);
+              unitConversions = unitConversions.filter(c => {
+                const cu = getUnitInfo(c.unit);
+                if (cu.canonical === newBaseInfo.canonical) return false;
+                if (newBaseInfo.familyScaleToAnchor && cu.family === newBaseInfo.family && cu.familyScaleToAnchor) {
+                  return false;
+                }
+                return true;
+              });
             }
             baseUnitAuditLog = {
               mode: 'RELABEL',
@@ -6785,8 +6847,41 @@ class MySqlDatabaseManager {
     const rawRecDate = item.receivedDate ?? item.received_date ?? existing?.received_date;
     const receivedDate = this.toSqlDate(rawRecDate);
     const rawItems = item.items ?? (existing?.items_json ? JSON.parse(existing.items_json) : []);
-    const itemsArr = typeof rawItems === 'string' ? JSON.parse(rawItems) : rawItems;
-    const itemsJson = typeof rawItems === 'string' ? rawItems : JSON.stringify(rawItems);
+    const parsedItems = typeof rawItems === 'string' ? JSON.parse(rawItems) : rawItems;
+    const rawItemsArr = Array.isArray(parsedItems) ? parsedItems : [];
+    const poProdIds = Array.from(new Set(rawItemsArr.map((li: any) => String(li?.productId || '').trim()).filter(Boolean)));
+    const poProdMap = new Map<string, any>();
+    if (poProdIds.length > 0) {
+      const ph = poProdIds.map(() => '?').join(',');
+      const [pRows]: any = await this.pool!.query(`SELECT * FROM \`solar_products\` WHERE \`id\` IN (${ph})`, poProdIds);
+      for (const p of (pRows || []) as any[]) {
+        poProdMap.set(String(p.id), p);
+      }
+    }
+    const itemsArr = rawItemsArr.map((li: any) => {
+      const pid = String(li?.productId || '').trim();
+      const prod = pid ? poProdMap.get(pid) : null;
+      const orderedQty = roundQty4(Number(li?.orderedQuantity ?? li?.quantity ?? 0) || 0);
+      if (prod) {
+        const chosenUnit = String(li?.unit || prod.base_unit || prod.unit || 'NOS').trim() || 'NOS';
+        const conv = convertToBaseQuantityServer(orderedQty, chosenUnit, prod);
+        if (!conv.isCompatible) {
+          const err: any = new Error(formatUnitIncompatibilityMessageServer(prod.name, chosenUnit, conv.baseUnit, 'sale'));
+          err.statusCode = 400;
+          err.code = 'UNIT_INCOMPATIBLE';
+          throw err;
+        }
+        return {
+          ...li,
+          unit: chosenUnit,
+          baseQuantity: conv.baseQty,
+          baseUnit: conv.baseUnit,
+          conversionFactor: conv.conversionFactor
+        };
+      }
+      return li;
+    });
+    const itemsJson = JSON.stringify(itemsArr);
     const subtotal = roundCurrency(Number(item.subtotal ?? existing?.subtotal) || 0);
     const gstAmount = roundCurrency(Number(item.taxAmount ?? item.gstAmount ?? item.gst_amount ?? existing?.gst_amount) || 0);
     const totalAmount = roundCurrency(Number(item.totalAmount ?? item.grandTotal ?? item.total_amount ?? existing?.total_amount) || (subtotal + gstAmount));
