@@ -931,6 +931,7 @@ class MySqlDatabaseManager {
             \`is_active\` TINYINT(1) NOT NULL DEFAULT 1,
             \`notes\` TEXT,
             \`created_by\` VARCHAR(255) DEFAULT '',
+            \`updated_by\` VARCHAR(255) DEFAULT '',
             \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
             INDEX \`idx_pkg_sku\` (\`sku\`),
@@ -948,6 +949,7 @@ class MySqlDatabaseManager {
             \`quantity\` DECIMAL(14,4) NOT NULL DEFAULT 1.0000,
             \`unit\` VARCHAR(32) NOT NULL DEFAULT 'NOS',
             \`base_quantity\` DECIMAL(14,4) NOT NULL DEFAULT 1.0000,
+            \`base_unit\` VARCHAR(32) NOT NULL DEFAULT 'NOS',
             \`conversion_factor\` DECIMAL(14,6) NOT NULL DEFAULT 1.000000,
             \`unit_cost\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
             \`line_cost\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
@@ -956,6 +958,46 @@ class MySqlDatabaseManager {
             CONSTRAINT \`fk_pkgi_package\` FOREIGN KEY (\`package_id\`) REFERENCES \`solar_product_packages\` (\`id\`) ON DELETE CASCADE
           ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
         `);
+
+        // Idempotent migration for existing production solar_product_packages / solar_product_package_items tables
+        try {
+          const [pkgCols]: any = await this.pool.query('SHOW COLUMNS FROM `solar_product_packages`');
+          const pkgColSet = new Set((pkgCols || []).map((c: any) => String(c.Field || '').toLowerCase()));
+          if (!pkgColSet.has('sku') && pkgColSet.has('package_code')) {
+            await this.pool.query('ALTER TABLE `solar_product_packages` CHANGE COLUMN `package_code` `sku` VARCHAR(64) NOT NULL');
+            pkgColSet.add('sku');
+          } else if (!pkgColSet.has('sku')) {
+            await this.pool.query("ALTER TABLE `solar_product_packages` ADD COLUMN `sku` VARCHAR(64) NOT NULL DEFAULT '' AFTER `id`");
+            await this.pool.query("UPDATE `solar_product_packages` SET `sku` = CONCAT('PKG-', UPPER(SUBSTRING(REPLACE(`id`, 'pkg-', ''), 1, 20))) WHERE `sku` = '' OR `sku` IS NULL");
+            pkgColSet.add('sku');
+          }
+          if (!pkgColSet.has('notes')) {
+            await this.pool.query('ALTER TABLE `solar_product_packages` ADD COLUMN `notes` TEXT');
+          }
+          if (!pkgColSet.has('created_by')) {
+            await this.pool.query("ALTER TABLE `solar_product_packages` ADD COLUMN `created_by` VARCHAR(255) DEFAULT ''");
+          }
+          if (!pkgColSet.has('updated_by')) {
+            await this.pool.query("ALTER TABLE `solar_product_packages` ADD COLUMN `updated_by` VARCHAR(255) DEFAULT '' AFTER `created_by`");
+          }
+          // Ensure unique index exists on sku without failing if duplicates or existing unique index already exist
+          const [pkgIndexes]: any = await this.pool.query("SHOW INDEX FROM `solar_product_packages` WHERE `Column_name` = 'sku'");
+          const hasUniqueSkuIdx = Array.isArray(pkgIndexes) && pkgIndexes.some((idx: any) => Number(idx.Non_unique) === 0);
+          if (!hasUniqueSkuIdx) {
+            await this.pool.query('ALTER TABLE `solar_product_packages` ADD UNIQUE INDEX `idx_pkg_sku_unique` (`sku`)').catch(() => undefined);
+          }
+
+          const [pkgiCols]: any = await this.pool.query('SHOW COLUMNS FROM `solar_product_package_items`');
+          const pkgiColSet = new Set((pkgiCols || []).map((c: any) => String(c.Field || '').toLowerCase()));
+          if (!pkgiColSet.has('line_order')) {
+            await this.pool.query('ALTER TABLE `solar_product_package_items` ADD COLUMN `line_order` INT NOT NULL DEFAULT 0 AFTER `package_id`');
+          }
+          if (!pkgiColSet.has('base_unit')) {
+            await this.pool.query("ALTER TABLE `solar_product_package_items` ADD COLUMN `base_unit` VARCHAR(32) NOT NULL DEFAULT 'NOS' AFTER `base_quantity`");
+          }
+        } catch (migErr: any) {
+          console.warn('[MySQL Migration] Notice aligning solar_product_packages columns:', migErr?.message || migErr);
+        }
       } catch (err: any) {
         console.warn('[MySQL Migration] Notice ensuring vendor sales invoice / package tables:', err.message);
       }
@@ -7122,6 +7164,7 @@ class MySqlDatabaseManager {
       }
       const liveUnitCost = prod ? roundCurrency((Number(prod.unit_price) || 0) * convFactor) : roundCurrency(Number(r.unit_cost) || 0);
       const liveLineCost = roundCurrency(qty * liveUnitCost);
+      const availStock = prod ? roundQty4(Number(prod.current_stock ?? 0)) : 0;
       const entry = {
         id: r.id,
         packageId: r.package_id,
@@ -7135,7 +7178,8 @@ class MySqlDatabaseManager {
         conversionFactor: convFactor,
         unitCost: liveUnitCost,
         lineCost: liveLineCost,
-        availableBaseStock: prod ? roundQty4(Number(prod.current_stock ?? 0)) : 0
+        availableStock: availStock,
+        availableBaseStock: availStock
       };
       const list = itemsByPkg.get(String(r.package_id)) || [];
       list.push(entry);
@@ -7153,9 +7197,11 @@ class MySqlDatabaseManager {
       }
       if (!Number.isFinite(maxBuildableQty)) maxBuildableQty = 0;
 
+      const resolvedSku = String(p.sku ?? p.package_code ?? '').trim();
       return {
         id: p.id,
-        packageCode: p.package_code || '',
+        sku: resolvedSku,
+        packageCode: resolvedSku,
         name: p.name,
         description: p.description || '',
         category: p.category || 'Solar Kit',
@@ -7165,6 +7211,7 @@ class MySqlDatabaseManager {
         hsnCode: p.hsn_code || '',
         computedCost,
         isActive: p.is_active != null ? Boolean(p.is_active) : true,
+        notes: p.notes || '',
         items: components,
         maxBuildableQty: roundQty4(maxBuildableQty),
         createdBy: p.created_by || '',
@@ -7186,6 +7233,11 @@ class MySqlDatabaseManager {
       err.statusCode = 400;
       throw err;
     }
+    if (name.length > 255) {
+      const err: any = new Error('Package name cannot exceed 255 characters.');
+      err.statusCode = 400;
+      throw err;
+    }
     const rawItems = Array.isArray(item?.items) ? item.items : [];
     if (rawItems.length === 0) {
       const err: any = new Error('Product package must contain at least one component product.');
@@ -7196,12 +7248,71 @@ class MySqlDatabaseManager {
     const conn = await this.pool!.getConnection();
     try {
       await conn.beginTransaction();
-      const existing = await this.getExistingRow('solar_product_packages', id);
-      const packageCode = String(item?.packageCode ?? item?.package_code ?? existing?.package_code ?? `PKG-${Date.now().toString().slice(-5)}`).trim();
+      const [existingRows]: any = await conn.query(
+        'SELECT * FROM `solar_product_packages` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+        [id]
+      );
+      const existing = existingRows?.[0] || null;
+
+      let requestedSku = String(item?.sku ?? item?.packageCode ?? item?.package_code ?? '').trim().toUpperCase();
+      if (!requestedSku && existing) {
+        requestedSku = String(existing.sku ?? existing.package_code ?? '').trim().toUpperCase();
+      }
+      if (requestedSku.length > 64) {
+        const err: any = new Error('Package SKU cannot exceed 64 characters.');
+        err.statusCode = 400;
+        throw err;
+      }
+
+      const wasAutoGenerated = !requestedSku;
+      let pkgSku = requestedSku;
+
+      if (!wasAutoGenerated) {
+        const [dupRows]: any = await conn.query(
+          'SELECT `id` FROM `solar_product_packages` WHERE UPPER(`sku`) = UPPER(?) AND `id` <> ? LIMIT 1 FOR UPDATE',
+          [pkgSku, id]
+        );
+        if (Array.isArray(dupRows) && dupRows.length > 0) {
+          const err: any = new Error(`Package SKU "${pkgSku}" already exists. Please enter a unique SKU.`);
+          err.statusCode = 409;
+          throw err;
+        }
+      } else {
+        const [seqRows]: any = await conn.query(
+          "SELECT `sku` FROM `solar_product_packages` WHERE `sku` REGEXP '^PKG-[0-9]+$' FOR UPDATE"
+        );
+        let maxSeq = 0;
+        for (const r of (seqRows || []) as any[]) {
+          const m = String(r.sku || '').match(/^PKG-(\d+)$/);
+          if (m) {
+            const n = parseInt(m[1], 10);
+            if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+          }
+        }
+        let candidateSeq = maxSeq + 1;
+        pkgSku = `PKG-${String(candidateSeq).padStart(4, '0')}`;
+        for (let attempt = 0; attempt < 20; attempt++) {
+          const [existsRows]: any = await conn.query(
+            'SELECT `id` FROM `solar_product_packages` WHERE UPPER(`sku`) = UPPER(?) LIMIT 1 FOR UPDATE',
+            [pkgSku]
+          );
+          if (!Array.isArray(existsRows) || existsRows.length === 0) break;
+          candidateSeq++;
+          pkgSku = `PKG-${String(candidateSeq).padStart(4, '0')}`;
+        }
+      }
+
       const description = String(item?.description ?? existing?.description ?? '').trim();
       const category = String(item?.category ?? existing?.category ?? 'Solar Kit').trim() || 'Solar Kit';
-      const packageUnit = String(item?.packageUnit ?? item?.package_unit ?? existing?.package_unit ?? 'SET').trim() || 'SET';
-      const sellingPrice = roundCurrency(Number(item?.sellingPrice ?? item?.selling_price ?? existing?.selling_price ?? 0) || 0);
+      const packageUnit = String(item?.packageUnit ?? item?.package_unit ?? existing?.package_unit ?? 'SET').trim().toUpperCase() || 'SET';
+      const rawSellingPrice = item?.sellingPrice ?? item?.selling_price ?? existing?.selling_price ?? 0;
+      const sellingPriceNum = Number(rawSellingPrice);
+      if (!Number.isFinite(sellingPriceNum) || sellingPriceNum < 0) {
+        const err: any = new Error('Package selling price cannot be negative.');
+        err.statusCode = 400;
+        throw err;
+      }
+      const sellingPrice = roundCurrency(sellingPriceNum);
       const gstRate = Number(item?.gstRate ?? item?.gst_rate ?? existing?.gst_rate ?? 18);
       if (!Number.isFinite(gstRate) || gstRate < 0 || gstRate > 100) {
         const err: any = new Error('Package GST rate must be between 0 and 100.');
@@ -7209,6 +7320,7 @@ class MySqlDatabaseManager {
         throw err;
       }
       const hsnCode = String(item?.hsnCode ?? item?.hsn_code ?? existing?.hsn_code ?? '').trim();
+      const notes = String(item?.notes ?? existing?.notes ?? '').trim();
       const isActive = (item?.isActive !== undefined ? Boolean(item.isActive) : (existing?.is_active != null ? Boolean(existing.is_active) : true)) ? 1 : 0;
       const actorName = String(actor?.name || actor?.email || 'Admin');
       const createdBy = existing?.created_by || actorName;
@@ -7264,25 +7376,44 @@ class MySqlDatabaseManager {
 
       const finalSellingPrice = sellingPrice > 0 ? sellingPrice : computedCost;
 
-      await conn.query(
-        `INSERT INTO \`solar_product_packages\` (
-          \`id\`, \`package_code\`, \`name\`, \`description\`, \`category\`, \`package_unit\`,
-          \`selling_price\`, \`gst_rate\`, \`hsn_code\`, \`computed_cost\`, \`is_active\`, \`created_by\`, \`updated_by\`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE
-          \`package_code\` = VALUES(\`package_code\`),
-          \`name\` = VALUES(\`name\`),
-          \`description\` = VALUES(\`description\`),
-          \`category\` = VALUES(\`category\`),
-          \`package_unit\` = VALUES(\`package_unit\`),
-          \`selling_price\` = VALUES(\`selling_price\`),
-          \`gst_rate\` = VALUES(\`gst_rate\`),
-          \`hsn_code\` = VALUES(\`hsn_code\`),
-          \`computed_cost\` = VALUES(\`computed_cost\`),
-          \`is_active\` = VALUES(\`is_active\`),
-          \`updated_by\` = VALUES(\`updated_by\`)`,
-        [id, packageCode, name, description, category, packageUnit, finalSellingPrice, gstRate, hsnCode, computedCost, isActive, createdBy, actorName]
-      );
+      for (let insertAttempt = 0; insertAttempt < 5; insertAttempt++) {
+        try {
+          await conn.query(
+            `INSERT INTO \`solar_product_packages\` (
+              \`id\`, \`sku\`, \`name\`, \`description\`, \`category\`, \`package_unit\`,
+              \`selling_price\`, \`gst_rate\`, \`hsn_code\`, \`computed_cost\`, \`is_active\`, \`notes\`, \`created_by\`, \`updated_by\`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON DUPLICATE KEY UPDATE
+              \`sku\` = VALUES(\`sku\`),
+              \`name\` = VALUES(\`name\`),
+              \`description\` = VALUES(\`description\`),
+              \`category\` = VALUES(\`category\`),
+              \`package_unit\` = VALUES(\`package_unit\`),
+              \`selling_price\` = VALUES(\`selling_price\`),
+              \`gst_rate\` = VALUES(\`gst_rate\`),
+              \`hsn_code\` = VALUES(\`hsn_code\`),
+              \`computed_cost\` = VALUES(\`computed_cost\`),
+              \`is_active\` = VALUES(\`is_active\`),
+              \`notes\` = VALUES(\`notes\`),
+              \`updated_by\` = VALUES(\`updated_by\`)`,
+            [id, pkgSku, name, description, category, packageUnit, finalSellingPrice, gstRate, hsnCode, computedCost, isActive, notes, createdBy, actorName]
+          );
+          break;
+        } catch (insErr: any) {
+          const isDupKey = insErr?.code === 'ER_DUP_ENTRY' || Number(insErr?.errno) === 1062;
+          if (isDupKey && wasAutoGenerated && insertAttempt < 4) {
+            const randSuffix = Math.floor(100 + Math.random() * 900);
+            pkgSku = `PKG-${Date.now().toString().slice(-4)}-${randSuffix}`.slice(0, 64);
+            continue;
+          }
+          if (isDupKey) {
+            const err: any = new Error(`Package SKU "${pkgSku}" already exists. Please choose a unique SKU.`);
+            err.statusCode = 409;
+            throw err;
+          }
+          throw insErr;
+        }
+      }
 
       await conn.query('DELETE FROM `solar_product_package_items` WHERE `package_id` = ?', [id]);
       for (let i = 0; i < resolvedItems.length; i++) {
@@ -7302,7 +7433,22 @@ class MySqlDatabaseManager {
       await conn.commit();
       conn.release();
       const all = await this.getProductPackages();
-      return all.find(p => p.id === id) || { id, packageCode, name, description, category, packageUnit, sellingPrice: finalSellingPrice, gstRate, hsnCode, computedCost, isActive: Boolean(isActive), items: resolvedItems };
+      return all.find(p => p.id === id) || {
+        id,
+        sku: pkgSku,
+        packageCode: pkgSku,
+        name,
+        description,
+        category,
+        packageUnit,
+        sellingPrice: finalSellingPrice,
+        gstRate,
+        hsnCode,
+        computedCost,
+        isActive: Boolean(isActive),
+        notes,
+        items: resolvedItems
+      };
     } catch (err) {
       try { await conn.rollback(); } catch {}
       conn.release();

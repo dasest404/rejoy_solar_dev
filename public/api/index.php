@@ -884,6 +884,7 @@ function ensureRequiredTables($pdo) {
               `is_active` TINYINT(1) NOT NULL DEFAULT 1,
               `notes` TEXT,
               `created_by` VARCHAR(255) DEFAULT '',
+              `updated_by` VARCHAR(255) DEFAULT '',
               `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
               `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
               INDEX `idx_pkg_sku` (`sku`),
@@ -901,6 +902,7 @@ function ensureRequiredTables($pdo) {
               `quantity` DECIMAL(14,4) NOT NULL DEFAULT 1.0000,
               `unit` VARCHAR(32) NOT NULL DEFAULT 'NOS',
               `base_quantity` DECIMAL(14,4) NOT NULL DEFAULT 1.0000,
+              `base_unit` VARCHAR(32) NOT NULL DEFAULT 'NOS',
               `conversion_factor` DECIMAL(14,6) NOT NULL DEFAULT 1.000000,
               `unit_cost` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
               `line_cost` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
@@ -909,6 +911,59 @@ function ensureRequiredTables($pdo) {
               CONSTRAINT `fk_pkgi_package` FOREIGN KEY (`package_id`) REFERENCES `solar_product_packages` (`id`) ON DELETE CASCADE
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
         ");
+
+        // Idempotent migration for existing production package tables
+        try {
+            $pkgColsRes = $pdo->query("SHOW COLUMNS FROM `solar_product_packages`")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            $pkgColSet = [];
+            foreach ($pkgColsRes as $c) {
+                $pkgColSet[strtolower((string)($c['Field'] ?? ''))] = true;
+            }
+            if (empty($pkgColSet['sku']) && !empty($pkgColSet['package_code'])) {
+                $pdo->exec("ALTER TABLE `solar_product_packages` CHANGE COLUMN `package_code` `sku` VARCHAR(64) NOT NULL");
+                $pkgColSet['sku'] = true;
+            } elseif (empty($pkgColSet['sku'])) {
+                $pdo->exec("ALTER TABLE `solar_product_packages` ADD COLUMN `sku` VARCHAR(64) NOT NULL DEFAULT '' AFTER `id`");
+                $pdo->exec("UPDATE `solar_product_packages` SET `sku` = CONCAT('PKG-', UPPER(SUBSTRING(REPLACE(`id`, 'pkg-', ''), 1, 20))) WHERE `sku` = '' OR `sku` IS NULL");
+                $pkgColSet['sku'] = true;
+            }
+            if (empty($pkgColSet['notes'])) {
+                $pdo->exec("ALTER TABLE `solar_product_packages` ADD COLUMN `notes` TEXT");
+            }
+            if (empty($pkgColSet['created_by'])) {
+                $pdo->exec("ALTER TABLE `solar_product_packages` ADD COLUMN `created_by` VARCHAR(255) DEFAULT ''");
+            }
+            if (empty($pkgColSet['updated_by'])) {
+                $pdo->exec("ALTER TABLE `solar_product_packages` ADD COLUMN `updated_by` VARCHAR(255) DEFAULT '' AFTER `created_by`");
+            }
+            try {
+                $skuIndexes = $pdo->query("SHOW INDEX FROM `solar_product_packages` WHERE `Column_name` = 'sku'")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+                $hasUniqueSkuIdx = false;
+                foreach ($skuIndexes as $idxRow) {
+                    if (intval($idxRow['Non_unique'] ?? 1) === 0) {
+                        $hasUniqueSkuIdx = true;
+                        break;
+                    }
+                }
+                if (!$hasUniqueSkuIdx) {
+                    $pdo->exec("ALTER TABLE `solar_product_packages` ADD UNIQUE INDEX `idx_pkg_sku_unique` (`sku`)");
+                }
+            } catch (Exception $idxEx) {}
+
+            $pkgiColsRes = $pdo->query("SHOW COLUMNS FROM `solar_product_package_items`")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            $pkgiColSet = [];
+            foreach ($pkgiColsRes as $c) {
+                $pkgiColSet[strtolower((string)($c['Field'] ?? ''))] = true;
+            }
+            if (empty($pkgiColSet['line_order'])) {
+                $pdo->exec("ALTER TABLE `solar_product_package_items` ADD COLUMN `line_order` INT NOT NULL DEFAULT 0 AFTER `package_id`");
+            }
+            if (empty($pkgiColSet['base_unit'])) {
+                $pdo->exec("ALTER TABLE `solar_product_package_items` ADD COLUMN `base_unit` VARCHAR(32) NOT NULL DEFAULT 'NOS' AFTER `base_quantity`");
+            }
+        } catch (Exception $migEx) {
+            error_log('Notice aligning solar_product_packages columns: ' . $migEx->getMessage());
+        }
     } catch (Exception $e) {
         error_log('Notice ensuring vendor sales invoice / package schema: ' . $e->getMessage());
     }
@@ -3104,6 +3159,7 @@ function getProductPackagesPhp($pdo) {
         }
         $liveUnitCost = $prod ? round(floatval($prod['unit_price'] ?? 0) * $convFactor, 2) : round(floatval($r['unit_cost'] ?? 0), 2);
         $liveLineCost = round($qty * $liveUnitCost, 2);
+        $availStock = $prod ? spRoundQty4Php($prod['current_stock'] ?? 0) : 0.0;
         $itemsByPkg[(string)$r['package_id']][] = [
             'id' => $r['id'],
             'packageId' => $r['package_id'],
@@ -3117,7 +3173,8 @@ function getProductPackagesPhp($pdo) {
             'conversionFactor' => $convFactor,
             'unitCost' => $liveUnitCost,
             'lineCost' => $liveLineCost,
-            'availableBaseStock' => $prod ? spRoundQty4Php($prod['current_stock'] ?? 0) : 0.0
+            'availableStock' => $availStock,
+            'availableBaseStock' => $availStock
         ];
     }
 
@@ -3133,9 +3190,11 @@ function getProductPackagesPhp($pdo) {
             if ($possible < $maxBuildable) $maxBuildable = $possible;
         }
         if (!is_finite($maxBuildable)) $maxBuildable = 0.0;
+        $resolvedSku = trim((string)($p['sku'] ?? ($p['package_code'] ?? '')));
         return [
             'id' => $p['id'],
-            'packageCode' => $p['package_code'] ?? '',
+            'sku' => $resolvedSku,
+            'packageCode' => $resolvedSku,
             'name' => $p['name'],
             'description' => $p['description'] ?? '',
             'category' => $p['category'] ?? 'Solar Kit',
@@ -3145,6 +3204,7 @@ function getProductPackagesPhp($pdo) {
             'hsnCode' => $p['hsn_code'] ?? '',
             'computedCost' => $computedCost,
             'isActive' => isset($p['is_active']) ? (bool)$p['is_active'] : true,
+            'notes' => $p['notes'] ?? '',
             'items' => $comps,
             'maxBuildableQty' => spRoundQty4Php($maxBuildable),
             'createdBy' => $p['created_by'] ?? '',
@@ -3159,22 +3219,67 @@ function saveProductPackagePhp($pdo, $item, $actor = null) {
     $id = trim((string)($item['id'] ?? '')) ?: ('pkg-' . round(microtime(true) * 1000));
     $name = trim((string)($item['name'] ?? ''));
     if ($name === '') throw new Exception('Package name is required.', 400);
+    if (strlen($name) > 255) throw new Exception('Package name cannot exceed 255 characters.', 400);
     $rawItems = is_array($item['items'] ?? null) ? $item['items'] : [];
     if (empty($rawItems)) throw new Exception('Product package must contain at least one component product.', 400);
 
     $pdo->beginTransaction();
     try {
-        $existing = fetchExistingRowPhp($pdo, 'solar_product_packages', $id);
-        $packageCode = trim((string)($item['packageCode'] ?? $item['package_code'] ?? ($existing['package_code'] ?? ('PKG-' . substr((string)time(), -5)))));
+        $exStmt = $pdo->prepare('SELECT * FROM `solar_product_packages` WHERE `id` = ? LIMIT 1 FOR UPDATE');
+        $exStmt->execute([$id]);
+        $existing = $exStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+
+        $requestedSku = strtoupper(trim((string)($item['sku'] ?? $item['packageCode'] ?? $item['package_code'] ?? '')));
+        if ($requestedSku === '' && $existing) {
+            $requestedSku = strtoupper(trim((string)($existing['sku'] ?? ($existing['package_code'] ?? ''))));
+        }
+        if (strlen($requestedSku) > 64) {
+            throw new Exception('Package SKU cannot exceed 64 characters.', 400);
+        }
+
+        $wasAutoGenerated = ($requestedSku === '');
+        $pkgSku = $requestedSku;
+
+        if (!$wasAutoGenerated) {
+            $dupStmt = $pdo->prepare('SELECT `id` FROM `solar_product_packages` WHERE UPPER(`sku`) = UPPER(?) AND `id` <> ? LIMIT 1 FOR UPDATE');
+            $dupStmt->execute([$pkgSku, $id]);
+            if ($dupStmt->fetch(PDO::FETCH_ASSOC)) {
+                throw new Exception("Package SKU \"{$pkgSku}\" already exists. Please enter a unique SKU.", 409);
+            }
+        } else {
+            $seqRows = $pdo->query("SELECT `sku` FROM `solar_product_packages` WHERE `sku` REGEXP '^PKG-[0-9]+$' FOR UPDATE")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            $maxSeq = 0;
+            foreach ($seqRows as $sr) {
+                if (preg_match('/^PKG-(\d+)$/', (string)($sr['sku'] ?? ''), $m)) {
+                    $n = intval($m[1]);
+                    if ($n > $maxSeq) $maxSeq = $n;
+                }
+            }
+            $candidateSeq = $maxSeq + 1;
+            $pkgSku = 'PKG-' . str_pad((string)$candidateSeq, 4, '0', STR_PAD_LEFT);
+            for ($attempt = 0; $attempt < 20; $attempt++) {
+                $chk = $pdo->prepare('SELECT `id` FROM `solar_product_packages` WHERE UPPER(`sku`) = UPPER(?) LIMIT 1 FOR UPDATE');
+                $chk->execute([$pkgSku]);
+                if (!$chk->fetch(PDO::FETCH_ASSOC)) break;
+                $candidateSeq++;
+                $pkgSku = 'PKG-' . str_pad((string)$candidateSeq, 4, '0', STR_PAD_LEFT);
+            }
+        }
+
         $description = trim((string)($item['description'] ?? ($existing['description'] ?? '')));
         $category = trim((string)($item['category'] ?? ($existing['category'] ?? 'Solar Kit'))) ?: 'Solar Kit';
-        $packageUnit = trim((string)($item['packageUnit'] ?? $item['package_unit'] ?? ($existing['package_unit'] ?? 'SET'))) ?: 'SET';
-        $sellingPrice = round(floatval($item['sellingPrice'] ?? $item['selling_price'] ?? ($existing['selling_price'] ?? 0)), 2);
+        $packageUnit = strtoupper(trim((string)($item['packageUnit'] ?? $item['package_unit'] ?? ($existing['package_unit'] ?? 'SET')))) ?: 'SET';
+        $rawSelling = $item['sellingPrice'] ?? $item['selling_price'] ?? ($existing['selling_price'] ?? 0);
+        if (!is_numeric($rawSelling) || floatval($rawSelling) < 0) {
+            throw new Exception('Package selling price cannot be negative.', 400);
+        }
+        $sellingPrice = round(floatval($rawSelling), 2);
         $gstRate = floatval($item['gstRate'] ?? $item['gst_rate'] ?? ($existing['gst_rate'] ?? 18));
         if (!is_finite($gstRate) || $gstRate < 0 || $gstRate > 100) {
             throw new Exception('Package GST rate must be between 0 and 100.', 400);
         }
         $hsnCode = trim((string)($item['hsnCode'] ?? $item['hsn_code'] ?? ($existing['hsn_code'] ?? '')));
+        $notes = trim((string)($item['notes'] ?? ($existing['notes'] ?? '')));
         $isActive = (array_key_exists('isActive', $item) ? (bool)$item['isActive'] : (!isset($existing['is_active']) || (bool)$existing['is_active'])) ? 1 : 0;
         $actorName = trim((string)($actor['name'] ?? ($actor['email'] ?? 'Admin'))) ?: 'Admin';
         $createdBy = !empty($existing['created_by']) ? $existing['created_by'] : $actorName;
@@ -3216,19 +3321,37 @@ function saveProductPackagePhp($pdo, $item, $actor = null) {
         }
 
         $finalSelling = $sellingPrice > 0 ? $sellingPrice : $computedCost;
-        $pdo->prepare("
+        $insPkgStmt = $pdo->prepare("
             INSERT INTO `solar_product_packages` (
-                `id`, `package_code`, `name`, `description`, `category`, `package_unit`,
-                `selling_price`, `gst_rate`, `hsn_code`, `computed_cost`, `is_active`, `created_by`, `updated_by`
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `id`, `sku`, `name`, `description`, `category`, `package_unit`,
+                `selling_price`, `gst_rate`, `hsn_code`, `computed_cost`, `is_active`, `notes`, `created_by`, `updated_by`
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE
-                `package_code` = VALUES(`package_code`), `name` = VALUES(`name`),
+                `sku` = VALUES(`sku`), `name` = VALUES(`name`),
                 `description` = VALUES(`description`), `category` = VALUES(`category`),
                 `package_unit` = VALUES(`package_unit`), `selling_price` = VALUES(`selling_price`),
                 `gst_rate` = VALUES(`gst_rate`), `hsn_code` = VALUES(`hsn_code`),
                 `computed_cost` = VALUES(`computed_cost`), `is_active` = VALUES(`is_active`),
-                `updated_by` = VALUES(`updated_by`)
-        ")->execute([$id, $packageCode, $name, $description, $category, $packageUnit, $finalSelling, $gstRate, $hsnCode, $computedCost, $isActive, $createdBy, $actorName]);
+                `notes` = VALUES(`notes`), `updated_by` = VALUES(`updated_by`)
+        ");
+
+        for ($insertAttempt = 0; $insertAttempt < 5; $insertAttempt++) {
+            try {
+                $insPkgStmt->execute([$id, $pkgSku, $name, $description, $category, $packageUnit, $finalSelling, $gstRate, $hsnCode, $computedCost, $isActive, $notes, $createdBy, $actorName]);
+                break;
+            } catch (PDOException $insEx) {
+                $mysqlErrNo = intval($insEx->errorInfo[1] ?? 0);
+                $isDupKey = ($mysqlErrNo === 1062 || (string)$insEx->getCode() === '23000');
+                if ($isDupKey && $wasAutoGenerated && $insertAttempt < 4) {
+                    $pkgSku = substr('PKG-' . substr((string)time(), -4) . '-' . mt_rand(100, 999), 0, 64);
+                    continue;
+                }
+                if ($isDupKey) {
+                    throw new Exception("Package SKU \"{$pkgSku}\" already exists. Please choose a unique SKU.", 409);
+                }
+                throw $insEx;
+            }
+        }
 
         $pdo->prepare('DELETE FROM `solar_product_package_items` WHERE `package_id` = ?')->execute([$id]);
         $insComp = $pdo->prepare("
@@ -3250,10 +3373,10 @@ function saveProductPackagePhp($pdo, $item, $actor = null) {
             if ($pkg['id'] === $id) return $pkg;
         }
         return [
-            'id' => $id, 'packageCode' => $packageCode, 'name' => $name, 'description' => $description,
+            'id' => $id, 'sku' => $pkgSku, 'packageCode' => $pkgSku, 'name' => $name, 'description' => $description,
             'category' => $category, 'packageUnit' => $packageUnit, 'sellingPrice' => $finalSelling,
             'gstRate' => $gstRate, 'hsnCode' => $hsnCode, 'computedCost' => $computedCost,
-            'isActive' => (bool)$isActive, 'items' => $resolvedItems
+            'isActive' => (bool)$isActive, 'notes' => $notes, 'items' => $resolvedItems
         ];
     } catch (Exception $e) {
         if ($pdo->inTransaction()) $pdo->rollBack();
@@ -14017,6 +14140,11 @@ if (($method === 'PATCH' || $method === 'PUT' || $method === 'POST') && preg_mat
     }
     try {
         $updated = toggleProductPackageStatusPhp($pdo, $pkgId, !empty($body['isActive']), $actor);
+        if (!$updated) {
+            http_response_code(404);
+            echo json_encode(['success' => false, 'error' => 'Product package not found.']);
+            exit;
+        }
         http_response_code(200);
         echo json_encode(['success' => true, 'data' => $updated]);
         exit;

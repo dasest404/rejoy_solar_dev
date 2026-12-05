@@ -333,8 +333,8 @@ export const ProductPackagesModal: React.FC<ProductPackagesModalProps> = ({
     setFormError('');
 
     const resolvedPkgUnit = (useCustomPkgUnit ? customPkgUnit : formPackageUnit).trim().toUpperCase();
-    if (!formSku.trim()) {
-      setFormError('Package SKU is required.');
+    if (formSku.trim().length > 64) {
+      setFormError('Package SKU cannot exceed 64 characters.');
       return;
     }
     if (!formName.trim()) {
@@ -716,13 +716,13 @@ export const ProductPackagesModal: React.FC<ProductPackagesModalProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Package SKU *</label>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Package SKU</label>
                 <input
                   type="text"
-                  required
+                  maxLength={64}
                   value={formSku}
                   onChange={e => setFormSku(e.target.value.toUpperCase())}
-                  placeholder="PKG-KIT-3KW"
+                  placeholder="Auto-generated if blank"
                   className="w-full px-3 py-2 text-xs font-mono bg-white border border-slate-300 rounded-xl"
                 />
               </div>
