@@ -2102,6 +2102,70 @@ class MySqlDatabaseManager {
     return mapped;
   }
 
+  public async searchProjects(params: { q?: string; page?: number; limit?: number } = {}): Promise<{
+    data: any[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    this.assertDbConnected();
+    const requestedPage = Math.max(1, Math.floor(Number(params?.page) || 1));
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(params?.limit) || 20)));
+    const rawQ = String(params?.q || '').trim().toLowerCase();
+
+    const whereClauses: string[] = [];
+    const queryParams: any[] = [];
+    if (rawQ) {
+      const likeTerm = `%${rawQ}%`;
+      whereClauses.push(
+        "(LOWER(COALESCE(`project_code`, '')) LIKE ? OR LOWER(COALESCE(`title`, '')) LIKE ? OR LOWER(COALESCE(`customer_name`, '')) LIKE ? OR LOWER(COALESCE(`city`, '')) LIKE ? OR LOWER(COALESCE(`site_address`, '')) LIKE ? OR LOWER(COALESCE(`status`, '')) LIKE ? OR LOWER(COALESCE(`id`, '')) LIKE ?)"
+      );
+      queryParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+    const [countRows]: any = await this.pool!.query(
+      `SELECT COUNT(*) AS total FROM \`solar_projects\` ${whereSql}`,
+      queryParams
+    );
+    const total = Number(countRows?.[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(requestedPage, totalPages);
+    const offset = (safePage - 1) * limit;
+
+    const [rows]: any = await this.pool!.query(
+      `SELECT \`id\`, \`project_code\`, \`customer_id\`, \`customer_name\`, \`title\`, \`capacity_kw\`, \`total_value\`, \`status\`, \`city\`, \`site_address\`, \`created_at\`
+       FROM \`solar_projects\` ${whereSql}
+       ORDER BY \`created_at\` DESC, \`id\` DESC
+       LIMIT ? OFFSET ?`,
+      [...queryParams, limit, offset]
+    );
+
+    const data = ((rows as any[]) || []).map(r => ({
+      id: r.id,
+      projectCode: r.project_code || '',
+      customerId: r.customer_id || '',
+      customerName: r.customer_name || '',
+      title: r.title || '',
+      capacityKw: Number(r.capacity_kw) || 0,
+      totalValue: Number(r.total_value) || 0,
+      status: r.status || 'PLANNING',
+      city: r.city || '',
+      siteAddress: r.site_address || '',
+      location: r.city || r.site_address || '',
+      createdAt: r.created_at
+    }));
+
+    return {
+      data,
+      pagination: {
+        page: safePage,
+        limit,
+        total,
+        totalPages,
+        hasMore: offset + data.length < total
+      }
+    };
+  }
+
   public async saveProject(proj: any): Promise<any> {
     this.assertDbConnected();
     const timestamp = new Date().toISOString();
@@ -8483,6 +8547,7 @@ class MySqlDatabaseManager {
     limit?: number;
     q?: string;
     eligibleForReturn?: boolean;
+    excludeDraftCancelled?: boolean;
   } = {}): Promise<{
     data: any[];
     pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
@@ -8506,6 +8571,10 @@ class MySqlDatabaseManager {
     if (params?.eligibleForReturn) {
       whereClauses.push(
         "UPPER(COALESCE(`payment_status`, 'ISSUED')) NOT IN ('DRAFT', 'CANCELLED') AND ROUND(GREATEST(0, COALESCE(`total_amount`, 0) - COALESCE(`returned_amount`, 0)), 2) > 0.01"
+      );
+    } else if (params?.excludeDraftCancelled) {
+      whereClauses.push(
+        "UPPER(COALESCE(`payment_status`, 'ISSUED')) NOT IN ('DRAFT', 'CANCELLED')"
       );
     }
 

@@ -1115,6 +1115,30 @@ apiRouter.get(['/projects', '/projects/'], async (_req: Request, res: Response) 
   }
 });
 
+apiRouter.get(['/projects/search', '/projects/search/'], async (req: Request, res: Response) => {
+  try {
+    const actor = (req as any).user;
+    if (!actor) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(actor)) {
+      return res.status(403).json({ success: false, message: 'Forbidden: Customers cannot search internal projects.' });
+    }
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const page = req.query.page !== undefined ? Number(req.query.page) : 1;
+    const limit = req.query.limit !== undefined ? Number(req.query.limit) : 20;
+    const result = await dbManager.searchProjects({ q, page, limit });
+    res.json({
+      success: true,
+      count: result.data.length,
+      data: result.data,
+      pagination: result.pagination
+    });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to search projects');
+  }
+});
+
 apiRouter.get(['/projects/:id', '/projects/:id/'], async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
@@ -2694,6 +2718,7 @@ apiRouter.get('/sales-invoices', async (req: Request, res: Response) => {
       req.query.limit !== undefined ||
       req.query.paginated === '1' ||
       req.query.eligibleForReturn === '1' ||
+      req.query.excludeDraftCancelled === '1' ||
       req.query.q !== undefined;
 
     if (isPaginated) {
@@ -2708,7 +2733,8 @@ apiRouter.get('/sales-invoices', async (req: Request, res: Response) => {
         page: req.query.page !== undefined ? Number(req.query.page) : 1,
         limit: req.query.limit !== undefined ? Number(req.query.limit) : 20,
         q: typeof req.query.q === 'string' ? req.query.q : '',
-        eligibleForReturn: req.query.eligibleForReturn === '1' || req.query.eligibleForReturn === 'true'
+        eligibleForReturn: req.query.eligibleForReturn === '1' || req.query.eligibleForReturn === 'true',
+        excludeDraftCancelled: req.query.excludeDraftCancelled === '1' || req.query.excludeDraftCancelled === 'true'
       });
       return res.json({
         success: true,
@@ -3887,6 +3913,37 @@ apiRouter.get('/accounting/workspace', requireFinanceViewer, async (_req: Reques
     res.json({ success: true, data });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to load Accounting & Finance workspace');
+  }
+});
+
+// Master Options (Account Types, Register Types, Expense Entry Types, Asset Categories)
+apiRouter.get('/accounting/master-options', requireFinanceViewer, async (req: Request, res: Response) => {
+  try {
+    const pool = getRequiredPool();
+    const optionGroup = typeof req.query.group === 'string' ? req.query.group : undefined;
+    const data = await accountingService.getMasterOptions(pool, optionGroup);
+    res.json({ success: true, count: data.length, data });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to fetch finance master options');
+  }
+});
+
+apiRouter.post('/accounting/master-options', requireFinanceViewer, async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user;
+    const optionGroup = String(req.body?.optionGroup || '').trim().toUpperCase();
+    const role = String(user?.role || '').trim();
+    if (optionGroup !== 'ENTRY_TYPE' && !['Admin', 'Super Admin', 'Accountant'].includes(role)) {
+      return res.status(403).json({
+        success: false,
+        message: 'Access denied: Admin or Accountant authorization required to create this master option.'
+      });
+    }
+    const pool = getRequiredPool();
+    const created = await accountingService.createMasterOption(pool, req.body || {}, user);
+    res.status(201).json({ success: true, data: created });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to create finance master option');
   }
 });
 

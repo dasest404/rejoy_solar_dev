@@ -4123,6 +4123,7 @@ class StorageService {
     limit?: number;
     q?: string;
     eligibleForReturn?: boolean;
+    excludeDraftCancelled?: boolean;
   } = {}): Promise<{
     data: SalesInvoice[];
     pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };

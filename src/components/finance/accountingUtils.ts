@@ -14,7 +14,8 @@ import {
   BillOfMaterials,
   SolarProject,
   SalesReturn,
-  PurchaseReturn
+  PurchaseReturn,
+  FinanceMasterOption
 } from '../../types/solar';
 
 export const round2 = (n: number): number => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
@@ -58,8 +59,41 @@ export const formatDateIN = (dateStr?: string | null): string => {
   return `${parts[2]}-${parts[1]}-${parts[0]}`;
 };
 
-export const isDebitNormalAccount = (type: AccountType): boolean =>
-  type === 'ASSET' || type === 'EXPENSE';
+export type BaseAccountGroup = 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE';
+
+export const resolveAccountTypeClassification = (
+  type: AccountType | string,
+  masterOptions?: FinanceMasterOption[]
+): { baseGroup: BaseAccountGroup; isDebitNormal: boolean; label: string } => {
+  const code = String(type || '').trim().toUpperCase();
+  const opt = (masterOptions || []).find(
+    m => m.optionGroup === 'ACCOUNT_TYPE' && String(m.code || '').toUpperCase() === code
+  );
+  const metaBase = String(opt?.metadata?.baseGroup || '').toUpperCase();
+  const builtin: BaseAccountGroup | '' =
+    code === 'ASSET' || code === 'LIABILITY' || code === 'EQUITY' || code === 'REVENUE' || code === 'EXPENSE'
+      ? (code as BaseAccountGroup)
+      : '';
+  const baseGroup: BaseAccountGroup =
+    metaBase === 'ASSET' || metaBase === 'LIABILITY' || metaBase === 'EQUITY' || metaBase === 'REVENUE' || metaBase === 'EXPENSE'
+      ? (metaBase as BaseAccountGroup)
+      : (builtin || 'EXPENSE');
+
+  const metaNormal = String(opt?.metadata?.normalBalance || '').toUpperCase();
+  const isDebitNormal =
+    metaNormal === 'DEBIT' || metaNormal === 'CREDIT'
+      ? metaNormal === 'DEBIT'
+      : (baseGroup === 'ASSET' || baseGroup === 'EXPENSE');
+
+  return {
+    baseGroup,
+    isDebitNormal,
+    label: opt?.label || (code ? code.replace(/_/g, ' ') : 'Account')
+  };
+};
+
+export const isDebitNormalAccount = (type: AccountType, masterOptions?: FinanceMasterOption[]): boolean =>
+  resolveAccountTypeClassification(type, masterOptions).isDebitNormal;
 
 export const getPostedJournals = (journals: JournalEntry[]): JournalEntry[] =>
   (journals || []).filter(j => j.status === 'POSTED');
@@ -97,9 +131,10 @@ export function buildAccountLedger(
   account: ChartAccount,
   journals: JournalEntry[],
   startDate?: string,
-  endDate?: string
+  endDate?: string,
+  masterOptions?: FinanceMasterOption[]
 ): AccountLedgerResult {
-  const debitNormal = isDebitNormalAccount(account.accountType);
+  const debitNormal = isDebitNormalAccount(account.accountType, masterOptions);
   const posted = getPostedJournals(journals)
     .slice()
     .sort((a, b) => a.entryDate.localeCompare(b.entryDate) || a.entryNumber.localeCompare(b.entryNumber));
@@ -207,7 +242,8 @@ export interface TrialBalanceResult {
 export function buildTrialBalance(
   accounts: ChartAccount[],
   journals: JournalEntry[],
-  asOfDate?: string
+  asOfDate?: string,
+  masterOptions?: FinanceMasterOption[]
 ): TrialBalanceResult {
   const posted = getPostedJournals(journals).filter(j => !asOfDate || j.entryDate <= asOfDate);
 
@@ -228,7 +264,7 @@ export function buildTrialBalance(
   for (const acc of (accounts || []).slice().sort((a, b) => a.code.localeCompare(b.code))) {
     const mov = movMap.get(acc.id) || { dr: 0, cr: 0 };
     const ob = round2(Number(acc.openingBalance || 0));
-    const debitNormal = isDebitNormalAccount(acc.accountType);
+    const debitNormal = isDebitNormalAccount(acc.accountType, masterOptions);
 
     // Express everything as signed debit (+) / credit (-)
     const obNet = debitNormal ? ob : -ob;
@@ -299,7 +335,8 @@ export function buildProfitAndLoss(
   accounts: ChartAccount[],
   journals: JournalEntry[],
   startDate?: string,
-  endDate?: string
+  endDate?: string,
+  masterOptions?: FinanceMasterOption[]
 ): ProfitAndLossResult {
   const posted = getPostedJournals(journals).filter(
     j => (!startDate || j.entryDate >= startDate) && (!endDate || j.entryDate <= endDate)
@@ -321,11 +358,12 @@ export function buildProfitAndLoss(
   const depreciationLines: StatementLine[] = [];
 
   for (const acc of (accounts || []).slice().sort((a, b) => a.code.localeCompare(b.code))) {
-    if (acc.accountType !== 'REVENUE' && acc.accountType !== 'EXPENSE') continue;
+    const cls = resolveAccountTypeClassification(acc.accountType, masterOptions);
+    if (cls.baseGroup !== 'REVENUE' && cls.baseGroup !== 'EXPENSE') continue;
     const mov = movMap.get(acc.id) || { dr: 0, cr: 0 };
     const ob = !startDate ? Number(acc.openingBalance || 0) : 0;
 
-    if (acc.accountType === 'REVENUE') {
+    if (cls.baseGroup === 'REVENUE') {
       const amount = round2(ob + mov.cr - mov.dr);
       if (Math.abs(amount) >= 0.01) {
         revenueLines.push({ accountId: acc.id, code: acc.code, name: acc.name, subType: acc.subType, amount });
@@ -391,10 +429,11 @@ export interface BalanceSheetResult {
 export function buildBalanceSheet(
   accounts: ChartAccount[],
   journals: JournalEntry[],
-  asOfDate?: string
+  asOfDate?: string,
+  masterOptions?: FinanceMasterOption[]
 ): BalanceSheetResult {
-  const tb = buildTrialBalance(accounts, journals, asOfDate);
-  const pnl = buildProfitAndLoss(accounts, journals, undefined, asOfDate);
+  const tb = buildTrialBalance(accounts, journals, asOfDate, masterOptions);
+  const pnl = buildProfitAndLoss(accounts, journals, undefined, asOfDate, masterOptions);
 
   const tbMap = new Map(tb.rows.map(r => [r.accountId, r]));
   const assetLines: StatementLine[] = [];
@@ -405,17 +444,18 @@ export function buildBalanceSheet(
     const row = tbMap.get(acc.id);
     if (!row) continue;
 
-    if (acc.accountType === 'ASSET') {
+    const cls = resolveAccountTypeClassification(acc.accountType, masterOptions);
+    if (cls.baseGroup === 'ASSET') {
       const amount = round2(row.closingDebit - row.closingCredit);
       if (Math.abs(amount) >= 0.01) {
         assetLines.push({ accountId: acc.id, code: acc.code, name: acc.name, subType: acc.subType, amount });
       }
-    } else if (acc.accountType === 'LIABILITY') {
+    } else if (cls.baseGroup === 'LIABILITY') {
       const amount = round2(row.closingCredit - row.closingDebit);
       if (Math.abs(amount) >= 0.01) {
         liabilityLines.push({ accountId: acc.id, code: acc.code, name: acc.name, subType: acc.subType, amount });
       }
-    } else if (acc.accountType === 'EQUITY') {
+    } else if (cls.baseGroup === 'EQUITY') {
       const amount = round2(row.closingCredit - row.closingDebit);
       if (Math.abs(amount) >= 0.01) {
         equityLines.push({ accountId: acc.id, code: acc.code, name: acc.name, subType: acc.subType, amount });
@@ -470,13 +510,14 @@ export function buildCashFlowStatement(
   bankAccounts: BankAccount[],
   journals: JournalEntry[],
   startDate?: string,
-  endDate?: string
+  endDate?: string,
+  masterOptions?: FinanceMasterOption[]
 ): CashFlowResult {
   const cashCoaIds = new Set<string>(
     (accounts || [])
       .filter(
         a =>
-          a.accountType === 'ASSET' &&
+          resolveAccountTypeClassification(a.accountType, masterOptions).baseGroup === 'ASSET' &&
           (a.subType.toLowerCase().includes('cash') ||
             a.subType.toLowerCase().includes('bank') ||
             a.code === '1010' ||
@@ -529,11 +570,11 @@ export function buildCashFlowStatement(
     // Classify cash impact by counterpart accounts
     const hasFixedAssetCounterpart = nonCashLines.some(l => {
       const a = accById.get(l.accountId);
-      return a && a.accountType === 'ASSET' && a.subType.toLowerCase().includes('fixed');
+      return a && resolveAccountTypeClassification(a.accountType, masterOptions).baseGroup === 'ASSET' && a.subType.toLowerCase().includes('fixed');
     });
     const hasEquityOrLoanCounterpart = nonCashLines.some(l => {
       const a = accById.get(l.accountId);
-      return a && (a.accountType === 'EQUITY' || a.subType.toLowerCase().includes('loan'));
+      return a && (resolveAccountTypeClassification(a.accountType, masterOptions).baseGroup === 'EQUITY' || a.subType.toLowerCase().includes('loan'));
     });
 
     const absAmt = Math.abs(round2(cashDelta));

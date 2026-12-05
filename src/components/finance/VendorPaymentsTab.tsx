@@ -8,7 +8,9 @@ import {
   SolarProject
 } from '../../types/solar';
 import { apiClient } from '../../services/apiClient';
-import { formatINR, formatDateIN, round2 } from './accountingUtils';
+import { formatINR, formatDateIN, round2, resolveAccountTypeClassification } from './accountingUtils';
+import { SearchableVendorSelect } from '../common/SearchableVendorSelect';
+import { SearchableProjectSelect } from '../common/SearchableProjectSelect';
 import { Plus, Search, AlertCircle, Trash2, X, FileCheck2, Eye, Edit2 } from 'lucide-react';
 
 interface VendorPaymentsTabProps {
@@ -58,6 +60,8 @@ export const VendorPaymentsTab: React.FC<VendorPaymentsTabProps> = ({
     expenseAccountId: 'acc-5010',
     notes: ''
   });
+  const [selectedVendorHint, setSelectedVendorHint] = useState<Vendor | null>(null);
+  const [selectedProjectHint, setSelectedProjectHint] = useState<SolarProject | null>(null);
   const [billLines, setBillLines] = useState<VendorBillLineItem[]>([
     { id: 'bl-1', description: '', hsnCode: '', quantity: 1, rate: 0, taxableAmount: 0, gstRate: 18, gstAmount: 0, totalAmount: 0 }
   ]);
@@ -174,7 +178,12 @@ export const VendorPaymentsTab: React.FC<VendorPaymentsTabProps> = ({
           ? items
           : [{ id: 'bl-1', description: `Materials for ${po.purchaseNumber}`, hsnCode: '', quantity: 1, rate: po.subtotal, taxableAmount: po.subtotal, gstRate: 18, gstAmount: po.taxAmount, totalAmount: po.totalAmount }]
       );
+      setSelectedVendorHint(vendors.find(v => v.id === po.vendorId) || null);
+      setSelectedProjectHint(projects.find(p => p.id === po.projectId) || null);
+      setIsBillModalOpen(true);
     } else {
+      setSelectedVendorHint(vendors[0] || null);
+      setSelectedProjectHint(null);
       setBillForm({
         id: '',
         billNumber: '',
@@ -194,12 +203,14 @@ export const VendorPaymentsTab: React.FC<VendorPaymentsTabProps> = ({
       setBillLines([
         { id: `bl-${Date.now()}`, description: '', hsnCode: '', quantity: 1, rate: 0, taxableAmount: 0, gstRate: 18, gstAmount: 0, totalAmount: 0 }
       ]);
+      setIsBillModalOpen(true);
     }
-    setIsBillModalOpen(true);
   };
 
   const openEditBill = (b: VendorBill) => {
     setBillError(null);
+    setSelectedVendorHint(vendors.find(v => v.id === b.vendorId) || null);
+    setSelectedProjectHint(projects.find(p => p.id === b.projectId) || null);
     setBillForm({
       id: b.id,
       billNumber: b.billNumber,
@@ -254,7 +265,9 @@ export const VendorPaymentsTab: React.FC<VendorPaymentsTabProps> = ({
     e.preventDefault();
     if (savingBill) return;
     setBillError(null);
-    const vendor = vendors.find(v => v.id === billForm.vendorId);
+    const vendor =
+      (selectedVendorHint && selectedVendorHint.id === billForm.vendorId ? selectedVendorHint : null) ||
+      vendors.find(v => v.id === billForm.vendorId);
     if (!vendor) {
       setBillError('Please select a vendor.');
       return;
@@ -266,7 +279,9 @@ export const VendorPaymentsTab: React.FC<VendorPaymentsTabProps> = ({
     setSavingBill(true);
     try {
       const po = purchaseOrders.find(p => p.id === billForm.poId);
-      const proj = projects.find(p => p.id === billForm.projectId);
+      const proj =
+        (selectedProjectHint && selectedProjectHint.id === billForm.projectId ? selectedProjectHint : null) ||
+        projects.find(p => p.id === billForm.projectId);
       await apiClient.saveVendorBill({
         id: billForm.id || undefined,
         billNumber: billForm.billNumber.trim() || undefined,
@@ -968,19 +983,22 @@ export const VendorPaymentsTab: React.FC<VendorPaymentsTabProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Vendor *</label>
-                  <select
-                    required
+                  <SearchableVendorSelect
+                    id="vendor-bill-vendor-select"
                     value={billForm.vendorId}
-                    onChange={e => setBillForm({ ...billForm, vendorId: e.target.value })}
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
-                  >
-                    <option value="">Select Vendor</option>
-                    {vendors.map(v => (
-                      <option key={v.id} value={v.id}>
-                        {v.name} ({v.gstNumber || 'No GSTIN'})
-                      </option>
-                    ))}
-                  </select>
+                    vendors={
+                      selectedVendorHint && !vendors.some(v => v.id === selectedVendorHint.id)
+                        ? [selectedVendorHint, ...vendors]
+                        : vendors
+                    }
+                    onChange={v => {
+                      setSelectedVendorHint(v);
+                      setBillForm(prev => ({ ...prev, vendorId: v?.id || '' }));
+                    }}
+                    showClear={false}
+                    required
+                    placeholder="Search vendor by name, phone, GSTIN..."
+                  />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Vendor Invoice / Bill #</label>
@@ -994,18 +1012,18 @@ export const VendorPaymentsTab: React.FC<VendorPaymentsTabProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Project Allocation</label>
-                  <select
+                  <SearchableProjectSelect
+                    id="vendor-bill-project-select"
                     value={billForm.projectId}
-                    onChange={e => setBillForm({ ...billForm, projectId: e.target.value })}
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
-                  >
-                    <option value="">— Overhead / Stock —</option>
-                    {projects.map(p => (
-                      <option key={p.id} value={p.id}>
-                        {p.projectCode} · {p.title}
-                      </option>
-                    ))}
-                  </select>
+                    projects={projects}
+                    selectedProjectHint={selectedProjectHint}
+                    onChange={proj => {
+                      setSelectedProjectHint(proj);
+                      setBillForm(prev => ({ ...prev, projectId: proj?.id || '' }));
+                    }}
+                    noneLabel="— Overhead / Stock —"
+                    placeholder="Search project by code, title, or customer..."
+                  />
                 </div>
               </div>
 
@@ -1049,7 +1067,10 @@ export const VendorPaymentsTab: React.FC<VendorPaymentsTabProps> = ({
                     className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
                   >
                     {workspace.accounts
-                      .filter(a => a.accountType === 'EXPENSE' || a.accountType === 'ASSET')
+                      .filter(a => {
+                        const base = resolveAccountTypeClassification(a.accountType, workspace.masterOptions).baseGroup;
+                        return base === 'EXPENSE' || base === 'ASSET';
+                      })
                       .map(a => (
                         <option key={a.id} value={a.id}>
                           {a.code} — {a.name}

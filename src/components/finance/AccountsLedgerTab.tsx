@@ -4,7 +4,8 @@ import {
   ChartAccount,
   AccountType,
   JournalEntry,
-  SolarProject
+  SolarProject,
+  FinanceMasterOption
 } from '../../types/solar';
 import { apiClient } from '../../services/apiClient';
 import {
@@ -15,6 +16,7 @@ import {
   round2,
   downloadCsv
 } from './accountingUtils';
+import { CreateMasterOptionModal } from './CreateMasterOptionModal';
 import {
   Plus,
   Search,
@@ -70,6 +72,8 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
     description: ''
   });
   const [savingAccount, setSavingAccount] = useState(false);
+  const [createdAccountTypes, setCreatedAccountTypes] = useState<FinanceMasterOption[]>([]);
+  const [isCreateAccountTypeOpen, setIsCreateAccountTypeOpen] = useState(false);
 
   // Journal Modal State
   const [isJournalModalOpen, setIsJournalModalOpen] = useState(false);
@@ -140,6 +144,39 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
     return ids;
   }, [workspace.journals]);
 
+  const allMasterOptions = useMemo(() => {
+    const base = workspace.masterOptions || [];
+    const seen = new Set(base.map(m => `${m.optionGroup}:${m.code}`));
+    const merged = [...base];
+    for (const c of createdAccountTypes) {
+      if (!seen.has(`${c.optionGroup}:${c.code}`)) {
+        merged.push(c);
+        seen.add(`${c.optionGroup}:${c.code}`);
+      }
+    }
+    return merged;
+  }, [workspace.masterOptions, createdAccountTypes]);
+
+  const accountTypeOptions = useMemo(() => {
+    const defaults: Array<{ code: string; label: string }> = [
+      { code: 'ASSET', label: 'ASSET' },
+      { code: 'LIABILITY', label: 'LIABILITY' },
+      { code: 'EQUITY', label: 'EQUITY' },
+      { code: 'REVENUE', label: 'REVENUE' },
+      { code: 'EXPENSE', label: 'EXPENSE' }
+    ];
+    const fromMaster = allMasterOptions
+      .filter(m => m.optionGroup === 'ACCOUNT_TYPE' && m.isActive !== false)
+      .map(m => ({ code: m.code, label: m.label }));
+    const merged = new Map<string, { code: string; label: string }>();
+    for (const d of defaults) merged.set(d.code, d);
+    for (const m of fromMaster) {
+      const existing = merged.get(m.code);
+      merged.set(m.code, existing ? existing : m);
+    }
+    return Array.from(merged.values());
+  }, [allMasterOptions]);
+
   const selectedLedgerAccount = useMemo(
     () => workspace.accounts.find(a => a.id === selectedLedgerAccountId) || workspace.accounts[0] || null,
     [workspace.accounts, selectedLedgerAccountId]
@@ -147,12 +184,18 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
 
   const ledgerResult = useMemo(() => {
     if (!selectedLedgerAccount) return null;
-    return buildAccountLedger(selectedLedgerAccount, workspace.journals, ledgerStartDate || undefined, ledgerEndDate || undefined);
-  }, [selectedLedgerAccount, workspace.journals, ledgerStartDate, ledgerEndDate]);
+    return buildAccountLedger(
+      selectedLedgerAccount,
+      workspace.journals,
+      ledgerStartDate || undefined,
+      ledgerEndDate || undefined,
+      allMasterOptions
+    );
+  }, [selectedLedgerAccount, workspace.journals, ledgerStartDate, ledgerEndDate, allMasterOptions]);
 
   const trialBalance = useMemo(
-    () => buildTrialBalance(workspace.accounts, workspace.journals, tbAsOfDate || undefined),
-    [workspace.accounts, workspace.journals, tbAsOfDate]
+    () => buildTrialBalance(workspace.accounts, workspace.journals, tbAsOfDate || undefined, allMasterOptions),
+    [workspace.accounts, workspace.journals, tbAsOfDate, allMasterOptions]
   );
 
   const journalTotals = useMemo(() => {
@@ -472,7 +515,7 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
       {subTab === 'COA' && (
         <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
           <div className="px-3 sm:px-4 py-3 border-b border-slate-200 flex flex-wrap items-center gap-1.5 sm:gap-2 bg-slate-50">
-            {(['ALL', 'ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'] as const).map(t => (
+            {(['ALL', ...accountTypeOptions.map(o => o.code)] as const).map(t => (
               <button
                 key={t}
                 type="button"
@@ -1292,15 +1335,25 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Account Type *</label>
                   <select
                     value={accountForm.accountType}
-                    onChange={e => setAccountForm({ ...accountForm, accountType: e.target.value as AccountType })}
+                    onChange={e => {
+                      const val = e.target.value;
+                      if (val === '__CREATE_NEW__') {
+                        setIsCreateAccountTypeOpen(true);
+                        return;
+                      }
+                      setAccountForm({ ...accountForm, accountType: val as AccountType });
+                    }}
                     disabled={Boolean(editingAccount?.isSystem)}
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
+                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
                   >
-                    <option value="ASSET">ASSET</option>
-                    <option value="LIABILITY">LIABILITY</option>
-                    <option value="EQUITY">EQUITY</option>
-                    <option value="REVENUE">REVENUE</option>
-                    <option value="EXPENSE">EXPENSE</option>
+                    {accountTypeOptions.map(opt => (
+                      <option key={opt.code} value={opt.code}>
+                        {opt.code === opt.label.toUpperCase() ? opt.code : `${opt.label} (${opt.code})`}
+                      </option>
+                    ))}
+                    {!editingAccount?.isSystem && (
+                      <option value="__CREATE_NEW__">+ Create New Account Type</option>
+                    )}
                   </select>
                 </div>
               </div>
@@ -1364,6 +1417,18 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
           </div>
         </div>
       )}
+
+      <CreateMasterOptionModal
+        isOpen={isCreateAccountTypeOpen}
+        optionGroup="ACCOUNT_TYPE"
+        onClose={() => setIsCreateAccountTypeOpen(false)}
+        onCreated={created => {
+          setCreatedAccountTypes(prev => [...prev.filter(x => x.code !== created.code), created]);
+          setAccountForm(prev => ({ ...prev, accountType: created.code as AccountType }));
+          showToast(`Account Type "${created.label}" created and selected.`, 'success');
+          void onRefresh();
+        }}
+      />
 
       {/* Journal Voucher Modal */}
       {isJournalModalOpen && (

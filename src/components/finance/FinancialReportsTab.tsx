@@ -44,18 +44,18 @@ export const FinancialReportsTab: React.FC<FinancialReportsTabProps> = ({
   const [endDate, setEndDate] = useState(today);
 
   const pnl = useMemo(
-    () => buildProfitAndLoss(workspace.accounts, workspace.journals, startDate || undefined, endDate || undefined),
-    [workspace.accounts, workspace.journals, startDate, endDate]
+    () => buildProfitAndLoss(workspace.accounts, workspace.journals, startDate || undefined, endDate || undefined, workspace.masterOptions),
+    [workspace.accounts, workspace.journals, startDate, endDate, workspace.masterOptions]
   );
 
   const bs = useMemo(
-    () => buildBalanceSheet(workspace.accounts, workspace.journals, endDate || undefined),
-    [workspace.accounts, workspace.journals, endDate]
+    () => buildBalanceSheet(workspace.accounts, workspace.journals, endDate || undefined, workspace.masterOptions),
+    [workspace.accounts, workspace.journals, endDate, workspace.masterOptions]
   );
 
   const cf = useMemo(
-    () => buildCashFlowStatement(workspace.accounts, workspace.bankAccounts, workspace.journals, startDate || undefined, endDate || undefined),
-    [workspace.accounts, workspace.bankAccounts, workspace.journals, startDate, endDate]
+    () => buildCashFlowStatement(workspace.accounts, workspace.bankAccounts, workspace.journals, startDate || undefined, endDate || undefined, workspace.masterOptions),
+    [workspace.accounts, workspace.bankAccounts, workspace.journals, startDate, endDate, workspace.masterOptions]
   );
 
   const arAgeing = useMemo(

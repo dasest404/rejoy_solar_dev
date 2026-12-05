@@ -11,6 +11,8 @@ import {
 import { apiClient } from '../../services/apiClient';
 import { generateTallyReceiptXML, attemptTallySync } from '../../services/tally';
 import { formatINR, formatDateIN, round2 } from './accountingUtils';
+import { SearchableReceiptInvoiceSelect } from '../common/SearchableReceiptInvoiceSelect';
+import { SearchableProjectSelect } from '../common/SearchableProjectSelect';
 import { Plus, Search, AlertCircle, CheckCircle2, FileCode, RefreshCw, X, Eye, Edit2, Trash2 } from 'lucide-react';
 
 interface CustomerPaymentsTabProps {
@@ -68,6 +70,8 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
     bankAccountId: workspace.bankAccounts.find(b => b.isPrimary)?.id || workspace.bankAccounts[0]?.id || '',
     notes: ''
   });
+  const [selectedInvoiceHint, setSelectedInvoiceHint] = useState<SalesInvoice | null>(null);
+  const [selectedProjectHint, setSelectedProjectHint] = useState<SolarProject | null>(null);
 
   // Compute open & overdue customer invoices
   const invoiceRows = useMemo(() => {
@@ -132,6 +136,8 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
     setEditingReceiptId(null);
     const defaultBank = workspace.bankAccounts.find(b => b.isPrimary)?.id || workspace.bankAccounts[0]?.id || '';
     if (inv) {
+      setSelectedInvoiceHint(inv);
+      setSelectedProjectHint(projects.find(p => p.id === inv.projectId) || null);
       setForm({
         invoiceId: inv.id,
         customerId: inv.customerId || '',
@@ -146,6 +152,8 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
         notes: ''
       });
     } else {
+      setSelectedInvoiceHint(null);
+      setSelectedProjectHint(null);
       setForm({
         invoiceId: '',
         customerId: '',
@@ -166,6 +174,8 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
   const openEditReceipt = (p: PaymentRecord) => {
     setErrorMsg(null);
     setEditingReceiptId(p.id);
+    setSelectedInvoiceHint(salesInvoices.find(i => i.id === p.invoiceId) || null);
+    setSelectedProjectHint(projects.find(pr => pr.id === p.projectId) || null);
     const defaultBank = workspace.bankAccounts.find(b => b.isPrimary)?.id || workspace.bankAccounts[0]?.id || '';
     setForm({
       invoiceId: p.invoiceId || '',
@@ -198,29 +208,34 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
     }
   };
 
-  const selectableInvoices = useMemo(() => {
-    const list = [...openInvoices];
-    if (editingReceiptId && form.invoiceId && !list.some(r => r.inv.id === form.invoiceId)) {
-      const existing = invoiceRows.find(r => r.inv.id === form.invoiceId);
-      if (existing) list.unshift(existing);
-    }
-    return list;
-  }, [openInvoices, invoiceRows, editingReceiptId, form.invoiceId]);
-
-  const handleInvoiceSelect = (invoiceId: string) => {
-    const match = selectableInvoices.find(r => r.inv.id === invoiceId);
-    if (!match) {
+  const handleInvoiceSelected = (inv: SalesInvoice | null, computedBalance?: number) => {
+    setSelectedInvoiceHint(inv);
+    if (!inv) {
       setForm(prev => ({ ...prev, invoiceId: '' }));
       return;
     }
+    const matchedProj = inv.projectId ? projects.find(p => p.id === inv.projectId) || null : null;
+    if (matchedProj) setSelectedProjectHint(matchedProj);
+    const localRow = invoiceRows.find(r => r.inv.id === inv.id);
+    const bal =
+      localRow?.balance ??
+      computedBalance ??
+      Math.max(
+        0,
+        round2(
+          Number(inv.totalAmount || 0) -
+            Number(inv.returnedAmount || 0) -
+            Math.max(0, Number(inv.paidAmount || 0) - Number(inv.refundedAmount || 0))
+        )
+      );
     setForm(prev => ({
       ...prev,
-      invoiceId,
-      customerId: match.inv.customerId || prev.customerId,
-      customerName: match.inv.customerName,
-      projectId: match.inv.projectId || prev.projectId,
-      milestone: `Against ${match.inv.invoiceNumber}`,
-      amount: editingReceiptId ? prev.amount : match.balance
+      invoiceId: inv.id,
+      customerId: inv.customerId || prev.customerId,
+      customerName: inv.customerName,
+      projectId: inv.projectId || prev.projectId,
+      milestone: `Against ${inv.invoiceNumber}`,
+      amount: editingReceiptId ? prev.amount : bal
     }));
   };
 
@@ -239,13 +254,26 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
     }
     if (form.invoiceId) {
       const targetRow = invoiceRows.find(r => r.inv.id === form.invoiceId);
-      if (targetRow) {
+      const hintInv = selectedInvoiceHint && selectedInvoiceHint.id === form.invoiceId ? selectedInvoiceHint : null;
+      const targetBalance =
+        targetRow?.balance ??
+        (hintInv
+          ? Math.max(
+              0,
+              round2(
+                Number(hintInv.totalAmount || 0) -
+                  Number(hintInv.returnedAmount || 0) -
+                  Math.max(0, Number(hintInv.paidAmount || 0) - Number(hintInv.refundedAmount || 0))
+              )
+            )
+          : undefined);
+      if (targetBalance !== undefined) {
         const origReceipt = editingReceiptId ? payments.find(p => p.id === editingReceiptId) : undefined;
         const prevLinkedAmt =
           origReceipt && origReceipt.invoiceId === form.invoiceId && origReceipt.status === 'PAID'
             ? Number(origReceipt.amount || 0)
             : 0;
-        const maxAllowed = round2(targetRow.balance + prevLinkedAmt);
+        const maxAllowed = round2(targetBalance + prevLinkedAmt);
         if (round2(Number(form.amount)) > maxAllowed + 0.01) {
           setErrorMsg(
             `Receipt amount (${formatINR(Number(form.amount))}) cannot exceed remaining invoice balance (${formatINR(maxAllowed)}).`
@@ -752,18 +780,16 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Link to Open Invoice (Optional)</label>
-                <select
+                <SearchableReceiptInvoiceSelect
+                  id="receipt-invoice-select"
                   value={form.invoiceId}
-                  onChange={e => handleInvoiceSelect(e.target.value)}
-                  className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
-                >
-                  <option value="">— Direct / On-Account Receipt —</option>
-                  {selectableInvoices.map(({ inv, balance }) => (
-                    <option key={inv.id} value={inv.id}>
-                      {inv.invoiceNumber} — {inv.customerName} (Due: {formatINR(balance)})
-                    </option>
-                  ))}
-                </select>
+                  invoices={salesInvoices}
+                  payments={payments}
+                  selectedInvoiceHint={selectedInvoiceHint}
+                  onChange={handleInvoiceSelected}
+                  noneLabel="— Direct / On-Account Receipt —"
+                  placeholder="Search invoice by #, customer, GSTIN, or project..."
+                />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -788,18 +814,18 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Project</label>
-                  <select
+                  <SearchableProjectSelect
+                    id="receipt-project-select"
                     value={form.projectId}
-                    onChange={e => setForm({ ...form, projectId: e.target.value })}
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
-                  >
-                    <option value="">— None —</option>
-                    {projects.map(p => (
-                      <option key={p.id} value={p.id}>
-                        {p.projectCode} · {p.title}
-                      </option>
-                    ))}
-                  </select>
+                    projects={projects}
+                    selectedProjectHint={selectedProjectHint}
+                    onChange={proj => {
+                      setSelectedProjectHint(proj);
+                      setForm(prev => ({ ...prev, projectId: proj?.id || '' }));
+                    }}
+                    noneLabel="— None —"
+                    placeholder="Search project by code, title, or customer..."
+                  />
                 </div>
               </div>
 

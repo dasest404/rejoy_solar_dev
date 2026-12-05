@@ -1,4 +1,32 @@
-export type AccountType = 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE';
+export type FinanceMasterOptionGroup =
+  | 'ACCOUNT_TYPE'
+  | 'REGISTER_TYPE'
+  | 'ENTRY_TYPE'
+  | 'ASSET_CATEGORY';
+
+export interface FinanceMasterOptionMetadata {
+  baseGroup?: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE' | string;
+  normalBalance?: 'DEBIT' | 'CREDIT' | string;
+  baseBehavior?: 'BANK' | 'CASH' | string;
+  requiresEmployee?: boolean;
+  requireApproval?: boolean;
+  description?: string;
+}
+
+export interface FinanceMasterOption {
+  id: string;
+  optionGroup: FinanceMasterOptionGroup;
+  code: string;
+  label: string;
+  metadata?: FinanceMasterOptionMetadata;
+  isSystem: boolean;
+  isActive: boolean;
+  createdBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export type AccountType = 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE' | (string & {});
 
 export interface ChartAccount {
   id: string;
@@ -58,7 +86,7 @@ export interface JournalEntry {
 export interface BankAccount {
   id: string;
   accountName: string;
-  accountType: 'CASH' | 'BANK';
+  accountType: 'CASH' | 'BANK' | (string & {});
   bankName?: string;
   accountNumber?: string;
   ifscCode?: string;
@@ -318,4 +346,5 @@ export interface AccountingWorkspace {
   assetDepreciationLogs: AssetDepreciationLog[];
   settings: AccountingSettings;
   auditLogs: AccountingAuditLog[];
+  masterOptions?: FinanceMasterOption[];
 }

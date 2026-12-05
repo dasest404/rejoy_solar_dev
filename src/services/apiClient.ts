@@ -1018,6 +1018,52 @@ class ApiClient {
     return { data: rows, pagination: pg };
   }
 
+  async searchProjects(params: {
+    q?: string;
+    page?: number;
+    limit?: number;
+  } = {}): Promise<{
+    data: any[];
+    pagination: {
+      page: number;
+      limit: number;
+      total: number;
+      totalPages: number;
+      hasMore: boolean;
+    };
+  }> {
+    const qs = new URLSearchParams();
+    if (params.q !== undefined && params.q !== '') qs.set('q', params.q);
+    if (params.page !== undefined) qs.set('page', String(params.page));
+    if (params.limit !== undefined) qs.set('limit', String(params.limit));
+    const queryStr = qs.toString();
+    const url = `${this.baseUrl}/projects/search${queryStr ? `?${queryStr}` : ''}`;
+    const res = await this.request(url, {
+      headers: this.getAuthHeaders()
+    });
+    const text = await res.text().catch(() => '');
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    if (!res.ok || json?.success === false) {
+      const err = new Error(json?.error || json?.message || `Project search failed (HTTP ${res.status})`);
+      (err as any).status = res.status;
+      throw err;
+    }
+    const rows = Array.isArray(json?.data) ? json.data : [];
+    const pg = json?.pagination || {
+      page: Number(params.page || 1),
+      limit: Number(params.limit || 20),
+      total: rows.length,
+      totalPages: 1,
+      hasMore: false
+    };
+    return { data: rows, pagination: pg };
+  }
+
   async saveVendor(item: any): Promise<any> {
     const res = await this.request(`${this.baseUrl}/vendors`, {
       method: 'POST',
@@ -1194,6 +1240,7 @@ class ApiClient {
     limit?: number;
     q?: string;
     eligibleForReturn?: boolean;
+    excludeDraftCancelled?: boolean;
   } = {}): Promise<{
     data: any[];
     pagination: {
@@ -1210,6 +1257,7 @@ class ApiClient {
     qs.set('limit', String(params.limit ?? 20));
     if (params.q !== undefined && params.q.trim() !== '') qs.set('q', params.q.trim());
     if (params.eligibleForReturn) qs.set('eligibleForReturn', '1');
+    if (params.excludeDraftCancelled) qs.set('excludeDraftCancelled', '1');
 
     const res = await this.request(`${this.baseUrl}/sales-invoices?${qs.toString()}`, {
       headers: this.getAuthHeaders()
@@ -2033,6 +2081,30 @@ class ApiClient {
   async getAccountingWorkspace(): Promise<any> {
     const res = await this.request(`${this.baseUrl}/accounting/workspace`);
     const data = await this.parseJsonResponse(res, 'Failed to load Accounting & Finance workspace');
+    return data.data;
+  }
+
+  async getAccountingMasterOptions(group?: string): Promise<any[]> {
+    const qs = group ? `?group=${encodeURIComponent(group)}` : '';
+    const res = await this.request(`${this.baseUrl}/accounting/master-options${qs}`, {
+      headers: this.getAuthHeaders()
+    });
+    const data = await this.parseJsonResponse(res, 'Failed to load finance master options');
+    return Array.isArray(data?.data) ? data.data : [];
+  }
+
+  async createAccountingMasterOption(payload: {
+    optionGroup: 'ACCOUNT_TYPE' | 'REGISTER_TYPE' | 'ENTRY_TYPE' | 'ASSET_CATEGORY';
+    label: string;
+    code?: string;
+    metadata?: Record<string, any>;
+  }): Promise<any> {
+    const res = await this.request(`${this.baseUrl}/accounting/master-options`, {
+      method: 'POST',
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    const data = await this.parseJsonResponse(res, 'Failed to create finance master option');
     return data.data;
   }
 

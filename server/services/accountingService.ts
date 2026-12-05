@@ -48,6 +48,47 @@ const DEFAULT_COA = [
   { id: 'acc-5090', code: '5090', name: 'Bank Charges & Loss on Asset Disposal', account_type: 'EXPENSE', sub_type: 'Other Expense', is_system: 1, description: 'Bank transaction fees & write-off losses' }
 ];
 
+export type FinanceMasterOptionGroup = 'ACCOUNT_TYPE' | 'REGISTER_TYPE' | 'ENTRY_TYPE' | 'ASSET_CATEGORY';
+
+const VALID_MASTER_GROUPS: FinanceMasterOptionGroup[] = [
+  'ACCOUNT_TYPE',
+  'REGISTER_TYPE',
+  'ENTRY_TYPE',
+  'ASSET_CATEGORY'
+];
+
+const DEFAULT_MASTER_OPTIONS: Array<{
+  id: string;
+  option_group: FinanceMasterOptionGroup;
+  code: string;
+  label: string;
+  metadata: Record<string, any>;
+}> = [
+  { id: 'mo-acc-asset', option_group: 'ACCOUNT_TYPE', code: 'ASSET', label: 'Asset', metadata: { baseGroup: 'ASSET', normalBalance: 'DEBIT' } },
+  { id: 'mo-acc-liability', option_group: 'ACCOUNT_TYPE', code: 'LIABILITY', label: 'Liability', metadata: { baseGroup: 'LIABILITY', normalBalance: 'CREDIT' } },
+  { id: 'mo-acc-equity', option_group: 'ACCOUNT_TYPE', code: 'EQUITY', label: 'Equity', metadata: { baseGroup: 'EQUITY', normalBalance: 'CREDIT' } },
+  { id: 'mo-acc-revenue', option_group: 'ACCOUNT_TYPE', code: 'REVENUE', label: 'Revenue', metadata: { baseGroup: 'REVENUE', normalBalance: 'CREDIT' } },
+  { id: 'mo-acc-expense', option_group: 'ACCOUNT_TYPE', code: 'EXPENSE', label: 'Expense', metadata: { baseGroup: 'EXPENSE', normalBalance: 'DEBIT' } },
+
+  { id: 'mo-reg-bank', option_group: 'REGISTER_TYPE', code: 'BANK', label: 'Bank Account', metadata: { baseBehavior: 'BANK' } },
+  { id: 'mo-reg-cash', option_group: 'REGISTER_TYPE', code: 'CASH', label: 'Cash Register', metadata: { baseBehavior: 'CASH' } },
+
+  { id: 'mo-ent-direct', option_group: 'ENTRY_TYPE', code: 'DIRECT_EXPENSE', label: 'Direct Expense', metadata: { requiresEmployee: false, requireApproval: false } },
+  { id: 'mo-ent-reimb', option_group: 'ENTRY_TYPE', code: 'REIMBURSEMENT', label: 'Employee Reimbursement', metadata: { requiresEmployee: true, requireApproval: true } },
+
+  { id: 'mo-ast-tools', option_group: 'ASSET_CATEGORY', code: 'TOOLS_TESTING_EQUIPMENT', label: 'Tools & Testing Equipment', metadata: {} },
+  { id: 'mo-ast-vehicles', option_group: 'ASSET_CATEGORY', code: 'VEHICLES_LOGISTICS', label: 'Vehicles & Logistics', metadata: {} },
+  { id: 'mo-ast-it', option_group: 'ASSET_CATEGORY', code: 'IT_COMPUTERS', label: 'IT & Computers', metadata: {} },
+  { id: 'mo-ast-machinery', option_group: 'ASSET_CATEGORY', code: 'MACHINERY_PLANT', label: 'Machinery & Plant', metadata: {} },
+  { id: 'mo-ast-furniture', option_group: 'ASSET_CATEGORY', code: 'OFFICE_FURNITURE_FIXTURES', label: 'Office Furniture & Fixtures', metadata: {} }
+];
+
+const createHttpError = (message: string, statusCode = 400): Error => {
+  const err: any = new Error(message);
+  err.statusCode = statusCode;
+  return err;
+};
+
 class AccountingService {
   private schemaReady = false;
 
@@ -659,7 +700,178 @@ class AccountingService {
        VALUES ('default', 4, '2026-27', 'INR', 10000.00)`
     );
 
+    // Master options registry (custom Account Types, Register Types, Expense Entry Types, Fixed Asset Categories)
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS \`solar_acc_master_options\` (
+        \`id\` VARCHAR(64) PRIMARY KEY,
+        \`option_group\` VARCHAR(48) NOT NULL,
+        \`code\` VARCHAR(64) NOT NULL,
+        \`label\` VARCHAR(128) NOT NULL,
+        \`metadata_json\` TEXT,
+        \`is_system\` TINYINT(1) NOT NULL DEFAULT 0,
+        \`is_active\` TINYINT(1) NOT NULL DEFAULT 1,
+        \`created_by\` VARCHAR(255) DEFAULT '',
+        \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        UNIQUE KEY \`uq_master_group_code\` (\`option_group\`, \`code\`),
+        INDEX \`idx_master_group_active\` (\`option_group\`, \`is_active\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    // Ensure target columns accommodate custom master option codes (64 chars)
+    await pool.query('ALTER TABLE `solar_acc_accounts` MODIFY COLUMN `account_type` VARCHAR(64) NOT NULL').catch(() => {});
+    await pool.query("ALTER TABLE `solar_acc_bank_accounts` MODIFY COLUMN `account_type` VARCHAR(64) NOT NULL DEFAULT 'BANK'").catch(() => {});
+    await pool.query("ALTER TABLE `solar_expenses` MODIFY COLUMN `expense_type` VARCHAR(64) DEFAULT 'DIRECT_EXPENSE'").catch(() => {});
+
+    for (const def of DEFAULT_MASTER_OPTIONS) {
+      await pool.query(
+        `INSERT IGNORE INTO \`solar_acc_master_options\`
+         (\`id\`, \`option_group\`, \`code\`, \`label\`, \`metadata_json\`, \`is_system\`, \`is_active\`, \`created_by\`)
+         VALUES (?, ?, ?, ?, ?, 1, 1, 'System')`,
+        [def.id, def.option_group, def.code, def.label, JSON.stringify(def.metadata)]
+      );
+    }
+
     this.schemaReady = true;
+  }
+
+  private mapMasterOptionRow(r: any): any {
+    let metadata: Record<string, any> = {};
+    try {
+      if (r.metadata_json) metadata = JSON.parse(r.metadata_json);
+    } catch {}
+    return {
+      id: r.id,
+      optionGroup: r.option_group,
+      code: r.code,
+      label: r.label,
+      metadata,
+      isSystem: Boolean(r.is_system),
+      isActive: r.is_active !== 0,
+      createdBy: r.created_by || '',
+      createdAt: r.created_at,
+      updatedAt: r.updated_at
+    };
+  }
+
+  public async getMasterOptions(pool: mysql.Pool, optionGroup?: string): Promise<any[]> {
+    await this.ensureAccountingSchema(pool);
+    const cleanGroup = String(optionGroup || '').trim().toUpperCase();
+    if (cleanGroup && !VALID_MASTER_GROUPS.includes(cleanGroup as FinanceMasterOptionGroup)) {
+      throw createHttpError('Invalid finance master option group.', 400);
+    }
+    const [rows]: any = cleanGroup
+      ? await pool.query(
+          'SELECT * FROM `solar_acc_master_options` WHERE `option_group` = ? AND `is_active` = 1 ORDER BY `is_system` DESC, `label` ASC',
+          [cleanGroup]
+        )
+      : await pool.query(
+          'SELECT * FROM `solar_acc_master_options` WHERE `is_active` = 1 ORDER BY `option_group` ASC, `is_system` DESC, `label` ASC'
+        );
+    return (rows || []).map((r: any) => this.mapMasterOptionRow(r));
+  }
+
+  public async createMasterOption(pool: mysql.Pool, data: any, actor: any): Promise<any> {
+    await this.ensureAccountingSchema(pool);
+    const optionGroup = String(data?.optionGroup || '').trim().toUpperCase() as FinanceMasterOptionGroup;
+    if (!VALID_MASTER_GROUPS.includes(optionGroup)) {
+      throw createHttpError('Invalid master option group requested.', 400);
+    }
+
+    const label = String(data?.label || '').trim().replace(/\s+/g, ' ');
+    if (!label || label.length < 2) {
+      throw createHttpError('Name / Label is required (at least 2 characters).', 400);
+    }
+    if (label.length > 100) {
+      throw createHttpError('Name / Label must be 100 characters or fewer.', 400);
+    }
+
+    const rawCodeInput = String(data?.code || label)
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 60);
+
+    if (!rawCodeInput || !/^[A-Z0-9][A-Z0-9_]*$/.test(rawCodeInput)) {
+      throw createHttpError('Code must contain alphanumeric characters.', 400);
+    }
+    if (rawCodeInput === '__CREATE_NEW__') {
+      throw createHttpError('Reserved code cannot be used.', 400);
+    }
+
+    const [existingRows]: any = await pool.query(
+      'SELECT `id`, `code`, `label` FROM `solar_acc_master_options` WHERE `option_group` = ?',
+      [optionGroup]
+    );
+    const lowerLabel = label.toLowerCase();
+    for (const ex of existingRows || []) {
+      if (String(ex.code || '').toUpperCase() === rawCodeInput) {
+        throw createHttpError(`Code "${rawCodeInput}" already exists in this list.`, 409);
+      }
+      if (String(ex.label || '').trim().toLowerCase() === lowerLabel) {
+        throw createHttpError(`"${label}" already exists in this list.`, 409);
+      }
+    }
+
+    // Also block duplicates against existing Fixed Asset category strings if creating ASSET_CATEGORY
+    if (optionGroup === 'ASSET_CATEGORY') {
+      const [assetCatRows]: any = await pool.query(
+        'SELECT DISTINCT `category` FROM `solar_acc_fixed_assets` WHERE LOWER(TRIM(`category`)) = ? LIMIT 1',
+        [lowerLabel]
+      );
+      if (assetCatRows?.length > 0) {
+        throw createHttpError(`Asset category "${label}" already exists.`, 409);
+      }
+    }
+
+    const rawMeta = data?.metadata && typeof data.metadata === 'object' ? data.metadata : {};
+    let metadata: Record<string, any> = {};
+
+    if (optionGroup === 'ACCOUNT_TYPE') {
+      const baseGroup = String(rawMeta.baseGroup || 'EXPENSE').trim().toUpperCase();
+      if (!['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'].includes(baseGroup)) {
+        throw createHttpError('Account classification group must be ASSET, LIABILITY, EQUITY, REVENUE, or EXPENSE.', 400);
+      }
+      const defaultNormal = (baseGroup === 'ASSET' || baseGroup === 'EXPENSE') ? 'DEBIT' : 'CREDIT';
+      const normalBalance = rawMeta.normalBalance === 'DEBIT' || rawMeta.normalBalance === 'CREDIT'
+        ? rawMeta.normalBalance
+        : defaultNormal;
+      metadata = { baseGroup, normalBalance };
+    } else if (optionGroup === 'REGISTER_TYPE') {
+      const baseBehavior = String(rawMeta.baseBehavior || 'BANK').trim().toUpperCase() === 'CASH' ? 'CASH' : 'BANK';
+      metadata = { baseBehavior };
+    } else if (optionGroup === 'ENTRY_TYPE') {
+      metadata = {
+        requiresEmployee: Boolean(rawMeta.requiresEmployee),
+        requireApproval: Boolean(rawMeta.requireApproval)
+      };
+    } else if (optionGroup === 'ASSET_CATEGORY') {
+      metadata = {
+        description: String(rawMeta.description || '').trim().slice(0, 200)
+      };
+    }
+
+    const id = `mo-${optionGroup.toLowerCase().slice(0, 4)}-${Date.now()}-${randHex(2).toLowerCase()}`;
+    await pool.query(
+      `INSERT INTO \`solar_acc_master_options\`
+       (\`id\`, \`option_group\`, \`code\`, \`label\`, \`metadata_json\`, \`is_system\`, \`is_active\`, \`created_by\`)
+       VALUES (?, ?, ?, ?, ?, 0, 1, ?)`,
+      [id, optionGroup, rawCodeInput, label, JSON.stringify(metadata), String(actor?.name || actor?.email || 'Admin')]
+    );
+
+    await this.logAudit(
+      pool,
+      actor,
+      'MASTER_OPTIONS',
+      `CREATE_${optionGroup}`,
+      id,
+      rawCodeInput,
+      `Created ${optionGroup.replace(/_/g, ' ').toLowerCase()}: ${label} (${rawCodeInput})`
+    );
+
+    const [createdRows]: any = await pool.query('SELECT * FROM `solar_acc_master_options` WHERE `id` = ? LIMIT 1', [id]);
+    return this.mapMasterOptionRow(createdRows[0]);
   }
 
   private async logAudit(
@@ -730,6 +942,34 @@ class AccountingService {
 
   public async recalculateAccountBalances(conn: mysql.Pool | mysql.PoolConnection): Promise<void> {
     const [accounts]: any = await conn.query('SELECT `id`, `account_type`, `opening_balance` FROM `solar_acc_accounts`');
+    const [optRows]: any = await conn.query(
+      "SELECT `code`, `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'ACCOUNT_TYPE'"
+    ).catch(() => [[]]);
+    const debitNormalMap = new Map<string, boolean>([
+      ['ASSET', true],
+      ['EXPENSE', true],
+      ['LIABILITY', false],
+      ['EQUITY', false],
+      ['REVENUE', false]
+    ]);
+    for (const opt of optRows || []) {
+      const code = String(opt.code || '').toUpperCase();
+      if (!code) continue;
+      let meta: any = {};
+      try {
+        if (opt.metadata_json) meta = JSON.parse(opt.metadata_json);
+      } catch {}
+      const normal = String(meta.normalBalance || '').toUpperCase();
+      const baseGroup = String(meta.baseGroup || '').toUpperCase();
+      if (normal === 'DEBIT' || normal === 'CREDIT') {
+        debitNormalMap.set(code, normal === 'DEBIT');
+      } else if (baseGroup === 'ASSET' || baseGroup === 'EXPENSE') {
+        debitNormalMap.set(code, true);
+      } else if (baseGroup === 'LIABILITY' || baseGroup === 'EQUITY' || baseGroup === 'REVENUE') {
+        debitNormalMap.set(code, false);
+      }
+    }
+
     const [sums]: any = await conn.query(`
       SELECT l.\`account_id\`, SUM(l.\`debit\`) AS sum_debit, SUM(l.\`credit\`) AS sum_credit
       FROM \`solar_acc_journal_lines\` l
@@ -747,7 +987,10 @@ class AccountingService {
     for (const acc of accounts || []) {
       const opening = Number(acc.opening_balance) || 0;
       const totals = sumMap.get(acc.id) || { debit: 0, credit: 0 };
-      const isDebitNormal = acc.account_type === 'ASSET' || acc.account_type === 'EXPENSE';
+      const accType = String(acc.account_type || '').toUpperCase();
+      const isDebitNormal = debitNormalMap.has(accType)
+        ? Boolean(debitNormalMap.get(accType))
+        : (accType === 'ASSET' || accType === 'EXPENSE');
       const balance = isDebitNormal
         ? round2(opening + totals.debit - totals.credit)
         : round2(opening + totals.credit - totals.debit);
@@ -895,7 +1138,8 @@ class AccountingService {
       [fixedAssets],
       [depLogs],
       [settingsRows],
-      [auditLogs]
+      [auditLogs],
+      [masterOptionsRows]
     ]: any = await Promise.all([
       pool.query('SELECT * FROM `solar_acc_accounts` ORDER BY `code` ASC'),
       pool.query('SELECT * FROM `solar_acc_journal_entries` ORDER BY `entry_date` DESC, `created_at` DESC'),
@@ -910,7 +1154,8 @@ class AccountingService {
       pool.query('SELECT * FROM `solar_acc_fixed_assets` ORDER BY `created_at` DESC'),
       pool.query('SELECT * FROM `solar_acc_asset_depreciation` ORDER BY `run_date` DESC, `created_at` DESC'),
       pool.query("SELECT * FROM `solar_acc_settings` WHERE `id` = 'default' LIMIT 1"),
-      pool.query('SELECT * FROM `solar_acc_audit_logs` ORDER BY `created_at` DESC LIMIT 200')
+      pool.query('SELECT * FROM `solar_acc_audit_logs` ORDER BY `created_at` DESC LIMIT 200'),
+      pool.query('SELECT * FROM `solar_acc_master_options` WHERE `is_active` = 1 ORDER BY `option_group` ASC, `is_system` DESC, `label` ASC')
     ]);
 
     const linesByJournal = new Map<string, any[]>();
@@ -1223,7 +1468,8 @@ class AccountingService {
           details,
           createdAt: l.created_at
         };
-      })
+      }),
+      masterOptions: (masterOptionsRows || []).map((r: any) => this.mapMasterOptionRow(r))
     };
   }
 
@@ -1231,15 +1477,26 @@ class AccountingService {
     await this.ensureAccountingSchema(pool);
     const code = String(data.code || '').trim();
     const name = String(data.name || '').trim();
-    const accountType = String(data.accountType || '').toUpperCase();
-    if (!code || !name || !['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'].includes(accountType)) {
-      throw new Error('Account code, name, and valid account type are required.');
+    const accountType = String(data.accountType || '').trim().toUpperCase();
+    if (!code || !name || !accountType) {
+      throw createHttpError('Account code, name, and valid account type are required.', 400);
+    }
+
+    const builtinTypes = ['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'];
+    if (!builtinTypes.includes(accountType)) {
+      const [optRows]: any = await pool.query(
+        "SELECT `id` FROM `solar_acc_master_options` WHERE `option_group` = 'ACCOUNT_TYPE' AND `code` = ? AND `is_active` = 1 LIMIT 1",
+        [accountType]
+      );
+      if (!optRows?.length) {
+        throw createHttpError(`Account type "${accountType}" is not registered or active.`, 400);
+      }
     }
 
     const id = data.id || `acc-${code}-${Date.now()}`;
     const [dup]: any = await pool.query('SELECT `id` FROM `solar_acc_accounts` WHERE `code` = ? AND `id` <> ? LIMIT 1', [code, id]);
     if (dup?.length > 0) {
-      throw new Error(`Account code "${code}" is already in use.`);
+      throw createHttpError(`Account code "${code}" is already in use.`, 409);
     }
 
     const opening = round2(data.openingBalance || 0);
@@ -2237,8 +2494,25 @@ class AccountingService {
     if (!accountName) throw new Error('Account name is required.');
 
     const opening = round2(data.openingBalance || 0);
-    const accountType = data.accountType === 'CASH' ? 'CASH' : 'BANK';
-    let coaAccountId = data.coaAccountId || (accountType === 'CASH' ? 'acc-1010' : 'acc-1020');
+    const rawRegType = String(data.accountType || 'BANK').trim().toUpperCase();
+    let accountType = rawRegType || 'BANK';
+    let baseBehavior: 'CASH' | 'BANK' = accountType === 'CASH' ? 'CASH' : 'BANK';
+
+    if (accountType !== 'CASH' && accountType !== 'BANK') {
+      const [regOptRows]: any = await pool.query(
+        "SELECT `code`, `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE' AND `code` = ? AND `is_active` = 1 LIMIT 1",
+        [accountType]
+      );
+      if (!regOptRows?.length) {
+        throw createHttpError(`Register type "${accountType}" is not registered or active.`, 400);
+      }
+      try {
+        const meta = regOptRows[0].metadata_json ? JSON.parse(regOptRows[0].metadata_json) : {};
+        baseBehavior = String(meta.baseBehavior || 'BANK').toUpperCase() === 'CASH' ? 'CASH' : 'BANK';
+      } catch {}
+    }
+
+    let coaAccountId = data.coaAccountId || (baseBehavior === 'CASH' ? 'acc-1010' : 'acc-1020');
 
     const [existingRows]: any = await pool.query('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1', [id]);
     const existing = existingRows?.[0];
@@ -2254,7 +2528,7 @@ class AccountingService {
         code,
         name: accountName,
         accountType: 'ASSET',
-        subType: accountType === 'CASH' ? 'Cash' : 'Bank',
+        subType: baseBehavior === 'CASH' ? 'Cash' : 'Bank',
         openingBalance: opening,
         isSystem: false,
         isActive: true
@@ -2508,15 +2782,33 @@ class AccountingService {
       const expNo = data.expenseNumber || existing?.expense_number || `EXP-${expDate.slice(0, 4)}-${randDigits(4)}`;
       const gstAmount = round2(data.gstAmount || 0);
       const itcEligible = Boolean(data.itcEligible && gstAmount > 0);
-      const expenseType = data.expenseType === 'REIMBURSEMENT' ? 'REIMBURSEMENT' : 'DIRECT_EXPENSE';
+      const rawEntryType = String(data.expenseType || 'DIRECT_EXPENSE').trim().toUpperCase();
+      let expenseType = rawEntryType || 'DIRECT_EXPENSE';
+      let requiresEmployee = expenseType === 'REIMBURSEMENT';
+      let customRequireApproval = expenseType === 'REIMBURSEMENT';
+
+      if (expenseType !== 'DIRECT_EXPENSE' && expenseType !== 'REIMBURSEMENT') {
+        const [entRows]: any = await conn.query(
+          "SELECT `code`, `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'ENTRY_TYPE' AND `code` = ? AND `is_active` = 1 LIMIT 1",
+          [expenseType]
+        );
+        if (!entRows?.length) {
+          throw createHttpError(`Entry type "${expenseType}" is not registered or active.`, 400);
+        }
+        try {
+          const meta = entRows[0].metadata_json ? JSON.parse(entRows[0].metadata_json) : {};
+          requiresEmployee = Boolean(meta.requiresEmployee);
+          customRequireApproval = Boolean(meta.requireApproval || meta.requiresEmployee);
+        } catch {}
+      }
 
       const needsApproval = Boolean(settings.require_expense_approval) && amount >= Number(settings.approval_threshold || 0);
       let status = data.status && data.status !== 'PAID' ? data.status : '';
       if (!status || (existing && existing.status === 'REJECTED')) {
-        status = (expenseType === 'REIMBURSEMENT' || needsApproval) ? 'PENDING_APPROVAL' : 'APPROVED';
+        status = (customRequireApproval || needsApproval) ? 'PENDING_APPROVAL' : 'APPROVED';
       }
 
-      const expenseAccountId = data.expenseAccountId || (expenseType === 'REIMBURSEMENT' ? 'acc-5040' : 'acc-5050');
+      const expenseAccountId = data.expenseAccountId || (requiresEmployee ? 'acc-5040' : 'acc-5050');
 
       await conn.query(
         `INSERT INTO \`solar_expenses\`
