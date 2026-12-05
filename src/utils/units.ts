@@ -191,7 +191,7 @@ export function getUnitConversionFactor(
     return 1;
   }
 
-  // Check product-specific conversions first
+  // Check product-specific conversions first (exact canonical/raw match, then intra-family scaled match)
   if (Array.isArray(customConversions)) {
     const directMatch = customConversions.find(c => {
       const cu = getUnitInfo(c.unit);
@@ -199,6 +199,16 @@ export function getUnitConversionFactor(
     });
     if (directMatch && Number(directMatch.factorToBase) > 0) {
       return Number(directMatch.factorToBase);
+    }
+    if (fromInfo.familyScaleToAnchor) {
+      for (const c of customConversions) {
+        const factorToBase = Number(c.factorToBase);
+        if (!Number.isFinite(factorToBase) || factorToBase <= 0) continue;
+        const cu = getUnitInfo(c.unit);
+        if (cu.family === fromInfo.family && cu.familyScaleToAnchor) {
+          return Number(((fromInfo.familyScaleToAnchor / cu.familyScaleToAnchor) * factorToBase).toFixed(8));
+        }
+      }
     }
   }
 
@@ -212,6 +222,21 @@ export function getUnitConversionFactor(
   }
 
   return null;
+}
+
+export function formatUnitIncompatibilityMessage(
+  productName: string,
+  chosenUnit: string,
+  baseUnit: string,
+  context: 'package' | 'sale' = 'package'
+): string {
+  const safeName = productName || 'Product';
+  const safeChosen = String(chosenUnit || '').trim().toUpperCase() || 'UNKNOWN';
+  const safeBase = String(baseUnit || '').trim().toUpperCase() || 'NOS';
+  if (context === 'package') {
+    return `Component "${safeName}": unit "${safeChosen}" has no conversion rule to product base unit "${safeBase}". Define a conversion factor (e.g., 1 ${safeChosen} = <factor> ${safeBase}) for "${safeName}", or align the product's Base Unit / component unit.`;
+  }
+  return `Product "${safeName}": unit "${safeChosen}" has no conversion rule to base unit "${safeBase}". Configure a conversion factor (1 ${safeChosen} = <factor> ${safeBase}) in Product Catalog, or select "${safeBase}".`;
 }
 
 export function getProductBaseUnit(product?: ProductUnitLike | null): string {
@@ -307,15 +332,25 @@ export function getAvailableUnitsForProduct(product?: ProductUnitLike | null): A
     }
   }
 
-  // Automatic metric companions when product uses Length, Weight, or Volume
-  if (baseInfo.family === 'LENGTH') {
+  // Automatic metric companions when product base unit OR custom conversions use Length, Weight, or Volume
+  const activeFamilies = new Set<string>([baseInfo.family]);
+  if (Array.isArray(product?.unitConversions)) {
+    for (const conv of product!.unitConversions) {
+      if (Number(conv.factorToBase) > 0) {
+        activeFamilies.add(getUnitInfo(conv.unit).family);
+      }
+    }
+  }
+  if (activeFamilies.has('LENGTH')) {
     addCandidate('METER');
     addCandidate('CENTIMETER');
     addCandidate('FEET');
-  } else if (baseInfo.family === 'WEIGHT') {
+  }
+  if (activeFamilies.has('WEIGHT')) {
     addCandidate('KG');
     addCandidate('GRAM');
-  } else if (baseInfo.family === 'VOLUME') {
+  }
+  if (activeFamilies.has('VOLUME')) {
     addCandidate('LITRE');
     addCandidate('MILLILITRE');
   }

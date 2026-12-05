@@ -8,7 +8,9 @@ import {
   STANDARD_UNIT_CATALOG,
   clampQuantityPrecision,
   formatStockQty,
-  getProductBaseUnit
+  getProductBaseUnit,
+  getUnitConversionFactor,
+  getUnitInfo
 } from '../../utils/units';
 import { ProductPackagesModal } from './ProductPackagesModal';
 import {
@@ -70,6 +72,9 @@ export const ProductCatalog: React.FC = () => {
   const [formLocation, setFormLocation] = useState('Warehouse A - Bay 1');
   const [formWarehouseId, setFormWarehouseId] = useState('');
   const [formVendorId, setFormVendorId] = useState('');
+  const [baseUnitChangeMode, setBaseUnitChangeMode] = useState<'CONVERT' | 'RELABEL'>('CONVERT');
+  const [baseUnitFactor, setBaseUnitFactor] = useState<number>(1);
+  const [confirmRelabelUnit, setConfirmRelabelUnit] = useState<boolean>(false);
 
   const products = useMemo(() => storageService.getProducts(), [refreshTrigger]);
   const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger]);
@@ -155,6 +160,9 @@ export const ProductCatalog: React.FC = () => {
     setFormLocation('Warehouse A - Bay 1');
     setFormWarehouseId(defaultWh?.id || warehouses[0]?.id || '');
     setFormVendorId(vendors[0]?.id || '');
+    setBaseUnitChangeMode('CONVERT');
+    setBaseUnitFactor(1);
+    setConfirmRelabelUnit(false);
     setIsModalOpen(true);
   };
 
@@ -206,6 +214,9 @@ export const ProductCatalog: React.FC = () => {
     setFormLocation(p.location);
     setFormWarehouseId(p.warehouseId || defaultWh?.id || warehouses[0]?.id || '');
     setFormVendorId(p.preferredVendorId || '');
+    setBaseUnitChangeMode('CONVERT');
+    setBaseUnitFactor(1);
+    setConfirmRelabelUnit(false);
     setIsModalOpen(true);
   };
 
@@ -274,9 +285,26 @@ export const ProductCatalog: React.FC = () => {
       }
     }
 
+    const originalBaseUnit = editingProduct ? getProductBaseUnit(editingProduct).toUpperCase() : '';
+    const isUnitChanging = Boolean(
+      editingProduct &&
+      resolvedUnit &&
+      getUnitInfo(originalBaseUnit).canonical !== getUnitInfo(resolvedUnit).canonical
+    );
+    const existingStockOnProduct = Number(editingProduct?.currentStock || 0);
+    if (isUnitChanging && existingStockOnProduct > 0) {
+      if (baseUnitChangeMode === 'CONVERT') {
+        if (!Number.isFinite(baseUnitFactor) || baseUnitFactor <= 0) {
+          errs.unit = `Enter a valid conversion factor (1 ${originalBaseUnit} = ? ${resolvedUnit}) > 0.`;
+        }
+      } else if (!confirmRelabelUnit) {
+        errs.unit = `Confirm relabeling Base Unit from ${originalBaseUnit} to ${resolvedUnit} or choose Convert Stock.`;
+      }
+    }
+
     if (Object.keys(errs).length > 0) {
       setFormErrors(errs);
-      showToast(errs.gstRate || 'Please complete all required fields', 'warning');
+      showToast(errs.unit || errs.gstRate || 'Please complete all required fields', 'warning');
       return;
     }
 
@@ -302,6 +330,8 @@ export const ProductCatalog: React.FC = () => {
       ])
     );
 
+    const useAtomicConvert = Boolean(isUnitChanging && existingStockOnProduct > 0 && baseUnitChangeMode === 'CONVERT');
+
     const productToSave: ProductItem = {
       id: editingProduct ? editingProduct.id : `prod-${Date.now()}`,
       sku: formSku.trim().toUpperCase(),
@@ -317,16 +347,29 @@ export const ProductCatalog: React.FC = () => {
       allowFractionalSale: formAllowFractional,
       hsnCode: formHsn.trim(),
       gstRate: resolvedGstRate,
-      unitPrice: Number(formUnitPrice) || 0,
-      sellingPrice: Number(formSellingPrice) || 0,
-      currentStock: Math.max(0, Number(formStock) || 0),
-      minStockThreshold: Math.max(0, Number(formMinThreshold) || 0),
+      unitPrice: useAtomicConvert ? Number(editingProduct!.unitPrice) : Number(formUnitPrice) || 0,
+      sellingPrice: useAtomicConvert ? Number(editingProduct!.sellingPrice) : Number(formSellingPrice) || 0,
+      currentStock: useAtomicConvert ? existingStockOnProduct : Math.max(0, Number(formStock) || 0),
+      minStockThreshold: useAtomicConvert
+        ? Number(editingProduct!.minStockThreshold || 0)
+        : Math.max(0, Number(formMinThreshold) || 0),
       location: formLocation.trim(),
       warehouseId,
       warehouseName,
-      warehouseStocks: Object.keys(nextWhStocks).length > 0 ? nextWhStocks : undefined,
+      warehouseStocks: useAtomicConvert
+        ? editingProduct?.warehouseStocks
+        : (Object.keys(nextWhStocks).length > 0 ? nextWhStocks : undefined),
       preferredVendorId: formVendorId || undefined,
       preferredVendorName: preferredVendor?.name || undefined,
+      ...(isUnitChanging && existingStockOnProduct > 0
+        ? {
+            baseUnitMigration:
+              baseUnitChangeMode === 'CONVERT'
+                ? { mode: 'CONVERT' as const, factorFromOldToNew: Number(baseUnitFactor) }
+                : { mode: 'RELABEL' as const, confirmRelabel: true },
+            confirmBaseUnitChange: baseUnitChangeMode === 'RELABEL' ? true : undefined
+          }
+        : {}),
       createdAt: editingProduct ? editingProduct.createdAt : new Date().toISOString(),
       updatedAt: new Date().toISOString()
     };
@@ -756,6 +799,18 @@ export const ProductCatalog: React.FC = () => {
                         if (!editingProduct) {
                           const meta = STANDARD_UNIT_CATALOG.find(u => u.unit === val);
                           if (meta) setFormAllowFractional(meta.defaultAllowFractional);
+                        } else {
+                          const oldU = getProductBaseUnit(editingProduct).toUpperCase();
+                          const direct = getUnitConversionFactor(oldU, val, formUnitConversions);
+                          const reverse = getUnitConversionFactor(val, oldU, formUnitConversions);
+                          if (direct && direct > 0) {
+                            setBaseUnitFactor(Number(direct.toFixed(6)));
+                          } else if (reverse && reverse > 0) {
+                            setBaseUnitFactor(Number((1 / reverse).toFixed(6)));
+                          } else {
+                            setBaseUnitFactor(1);
+                          }
+                          setConfirmRelabelUnit(false);
                         }
                       }
                       if (formErrors.unit) setFormErrors(prev => ({ ...prev, unit: '' }));
@@ -784,6 +839,121 @@ export const ProductCatalog: React.FC = () => {
                   )}
                 </div>
               </div>
+
+              {/* Base Unit Change Safeguard */}
+              {(() => {
+                if (!editingProduct) return null;
+                const oldU = getProductBaseUnit(editingProduct).toUpperCase();
+                const nextU = (useCustomUnit ? customUnit : formUnit).trim().toUpperCase();
+                if (!nextU || getUnitInfo(oldU).canonical === getUnitInfo(nextU).canonical) return null;
+                const st = Number(editingProduct.currentStock || 0);
+                if (st <= 0) {
+                  return (
+                    <div className="bg-blue-50 border border-blue-200 rounded-xl p-3 text-xs text-blue-800 flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-blue-600 shrink-0 mt-0.5" />
+                      <span>
+                        Base Unit will update from <strong>{oldU}</strong> to <strong>{nextU}</strong>. Current stock is 0, so no inventory quantities are altered and historical records remain intact.
+                      </span>
+                    </div>
+                  );
+                }
+                const factorValid = Number.isFinite(baseUnitFactor) && baseUnitFactor > 0;
+                const previewStock = factorValid ? formatStockQty(st * baseUnitFactor, 4) : '—';
+                const previewCost = factorValid
+                  ? (Number(editingProduct.unitPrice || 0) / baseUnitFactor).toLocaleString('en-IN', { maximumFractionDigits: 2 })
+                  : '—';
+                return (
+                  <div className="bg-amber-50 border border-amber-300 rounded-xl p-4 space-y-3 text-xs">
+                    <div className="flex items-start gap-2">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-bold text-amber-950">
+                          Safe Base Unit Change: {oldU} → {nextU} ({formatStockQty(st, 4)} {oldU} in stock)
+                        </p>
+                        <p className="text-[11px] text-amber-800 mt-0.5">
+                          Choose how to handle existing stock and prices without altering historical invoices or past movements.
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBaseUnitChangeMode('CONVERT');
+                          setFormErrors(prev => ({ ...prev, unit: '' }));
+                        }}
+                        className={`text-left p-2.5 rounded-lg border cursor-pointer ${
+                          baseUnitChangeMode === 'CONVERT'
+                            ? 'bg-white border-amber-500 ring-2 ring-amber-400/30'
+                            : 'bg-amber-100/40 border-amber-200 hover:bg-white'
+                        }`}
+                      >
+                        <div className="font-bold text-slate-900">Convert Stock &amp; Prices</div>
+                        <div className="text-[10px] text-slate-600 mt-0.5">
+                          Scale stock &amp; per-unit prices using a factor and preserve {oldU} compatibility.
+                        </div>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBaseUnitChangeMode('RELABEL');
+                          setFormErrors(prev => ({ ...prev, unit: '' }));
+                        }}
+                        className={`text-left p-2.5 rounded-lg border cursor-pointer ${
+                          baseUnitChangeMode === 'RELABEL'
+                            ? 'bg-white border-amber-500 ring-2 ring-amber-400/30'
+                            : 'bg-amber-100/40 border-amber-200 hover:bg-white'
+                        }`}
+                      >
+                        <div className="font-bold text-slate-900">Relabel Unit Only</div>
+                        <div className="text-[10px] text-slate-600 mt-0.5">
+                          Keep numeric stock ({formatStockQty(st, 4)}) as-is because it was already counted in {nextU}.
+                        </div>
+                      </button>
+                    </div>
+
+                    {baseUnitChangeMode === 'CONVERT' ? (
+                      <div className="bg-white border border-amber-200 rounded-lg p-3 space-y-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-slate-700">1 {oldU} =</span>
+                          <input
+                            type="number"
+                            min="0.0001"
+                            step="any"
+                            value={baseUnitFactor}
+                            onChange={e => {
+                              setBaseUnitFactor(Number(e.target.value));
+                              if (formErrors.unit) setFormErrors(prev => ({ ...prev, unit: '' }));
+                            }}
+                            className="w-28 px-2.5 py-1 text-xs font-mono font-bold bg-slate-50 border border-slate-300 rounded-lg"
+                          />
+                          <span className="font-mono font-bold text-slate-800">{nextU}</span>
+                        </div>
+                        <div className="text-[11px] text-slate-600">
+                          New Stock: <strong className="font-mono text-slate-900">{previewStock} {nextU}</strong> · New Cost Price: <strong className="font-mono text-slate-900">₹{previewCost}/{nextU}</strong>
+                        </div>
+                      </div>
+                    ) : (
+                      <label className="flex items-start gap-2 bg-white border border-amber-200 rounded-lg p-2.5 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={confirmRelabelUnit}
+                          onChange={e => {
+                            setConfirmRelabelUnit(e.target.checked);
+                            if (formErrors.unit) setFormErrors(prev => ({ ...prev, unit: '' }));
+                          }}
+                          className="mt-0.5 rounded border-slate-300 text-amber-600 focus:ring-amber-500"
+                        />
+                        <span className="text-[11px] text-slate-800">
+                          I confirm numeric stock (<strong>{formatStockQty(st, 4)}</strong>) and prices are already measured in <strong>{nextU}</strong> and should be relabeled without scaling.
+                        </span>
+                      </label>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Fractional Selling & Unit Conversion Configuration */}
               <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 space-y-3">

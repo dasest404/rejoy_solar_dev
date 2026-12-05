@@ -21,9 +21,12 @@ import {
 } from '../src/utils/gstTaxUtils';
 import {
   roundQty4,
+  getUnitInfo,
+  getUnitConversionFactor,
   parseUnitConversionsJson,
   parseAllowedUnitsJson,
-  convertToBaseQuantityServer
+  convertToBaseQuantityServer,
+  formatUnitIncompatibilityMessageServer
 } from './utils/units';
 
 export interface DbConfig {
@@ -5821,14 +5824,27 @@ class MySqlDatabaseManager {
       const specifications = String(item.specification ?? item.specifications ?? existing?.specifications ?? '').trim();
       const unit = String(item.unit ?? item.baseUnit ?? item.base_unit ?? existing?.unit ?? 'NOS').trim().toUpperCase() || 'NOS';
       const baseUnit = String(item.baseUnit ?? item.base_unit ?? item.unit ?? existing?.base_unit ?? unit).trim().toUpperCase() || unit;
-      const allowedSellingUnits = item.allowedSellingUnits !== undefined
+      let allowedSellingUnits = item.allowedSellingUnits !== undefined
         ? parseAllowedUnitsJson(item.allowedSellingUnits)
         : parseAllowedUnitsJson(existing?.allowed_selling_units_json);
-      const unitConversions = item.unitConversions !== undefined
+      let unitConversions = item.unitConversions !== undefined
         ? parseUnitConversionsJson(item.unitConversions)
         : parseUnitConversionsJson(existing?.unit_conversions_json);
-      const allowedSellingUnitsJson = JSON.stringify(allowedSellingUnits);
-      const unitConversionsJson = JSON.stringify(unitConversions);
+
+      if (item.unitConversions !== undefined && Array.isArray(item.unitConversions)) {
+        for (const rawConv of item.unitConversions) {
+          const cu = String(rawConv?.unit || '').trim();
+          const cf = Number(rawConv?.factorToBase ?? rawConv?.factor_to_base ?? 0);
+          if (cu && (!Number.isFinite(cf) || cf <= 0)) {
+            const err: any = new Error(`Conversion factor for unit "${cu.toUpperCase()}" must be greater than 0.`);
+            err.statusCode = 400;
+            err.code = 'VALIDATION_ERROR';
+            err.field = 'unitConversions';
+            throw err;
+          }
+        }
+      }
+
       const rawPrecision = item.quantityPrecision ?? item.quantity_precision ?? existing?.quantity_precision;
       const quantityPrecision = rawPrecision != null ? Math.max(0, Math.min(4, Math.floor(Number(rawPrecision) || 0))) : 3;
       const allowFractionalSale = (
@@ -5855,13 +5871,13 @@ class MySqlDatabaseManager {
       }
 
       const rawUnitPrice = item.unitPrice ?? item.unit_price ?? existing?.unit_price;
-      const unitPrice = rawUnitPrice != null ? Math.max(0, Number(rawUnitPrice) || 0) : 0;
+      let unitPrice = rawUnitPrice != null ? Math.max(0, Number(rawUnitPrice) || 0) : 0;
       const rawSellingPrice = item.sellingPrice ?? item.selling_price ?? existing?.selling_price;
-      const sellingPrice = rawSellingPrice != null ? Math.max(0, Number(rawSellingPrice) || 0) : unitPrice;
+      let sellingPrice = rawSellingPrice != null ? Math.max(0, Number(rawSellingPrice) || 0) : unitPrice;
       const rawCurrentStock = item.currentStock ?? item.current_stock ?? existing?.current_stock;
-      const currentStock = rawCurrentStock != null ? Math.max(0, roundQty4(Number(rawCurrentStock) || 0)) : 0;
+      let currentStock = rawCurrentStock != null ? Math.max(0, roundQty4(Number(rawCurrentStock) || 0)) : 0;
       const rawReorder = item.minStockThreshold ?? item.reorderLevel ?? item.minStockLevel ?? item.reorder_level ?? existing?.reorder_level;
-      const reorderLevel = rawReorder != null ? Math.max(0, roundQty4(Number(rawReorder) || 0)) : 10;
+      let reorderLevel = rawReorder != null ? Math.max(0, roundQty4(Number(rawReorder) || 0)) : 10;
       const warehouseId = String(item.warehouseId ?? item.warehouse_id ?? existing?.warehouse_id ?? '').trim();
       const warehouseName = String(item.warehouseName ?? item.warehouse_name ?? existing?.warehouse_name ?? '').trim();
       const location = String(item.location ?? existing?.location ?? warehouseName ?? '').trim();
@@ -5869,9 +5885,111 @@ class MySqlDatabaseManager {
       const preferredVendorName = String(item.preferredVendorName ?? item.preferred_vendor_name ?? existing?.preferred_vendor_name ?? '').trim();
       let existingStocks: Record<string, number> = {};
       try { if (existing?.warehouse_stocks_json) existingStocks = JSON.parse(existing.warehouse_stocks_json) || {}; } catch {}
-      const warehouseStocks = (item.warehouseStocks && typeof item.warehouseStocks === 'object') ? item.warehouseStocks : existingStocks;
-      const warehouseStocksJson = JSON.stringify(warehouseStocks);
+      let warehouseStocks: Record<string, number> = (item.warehouseStocks && typeof item.warehouseStocks === 'object') ? { ...item.warehouseStocks } : existingStocks;
       const status = item.status ?? existing?.status ?? 'ACTIVE';
+
+      let baseUnitAuditLog: {
+        mode: 'CONVERT' | 'RELABEL';
+        oldUnit: string;
+        oldStock: number;
+        newStock: number;
+        factor: number;
+      } | null = null;
+
+      if (existing) {
+        const existingBaseUnit = String(existing.base_unit || existing.unit || 'NOS').trim().toUpperCase() || 'NOS';
+        const existingStockNum = roundQty4(Math.max(0, Number(existing.current_stock || 0)));
+        const unitChanged = getUnitInfo(existingBaseUnit).canonical !== getUnitInfo(baseUnit).canonical;
+        if (unitChanged && existingStockNum > 0) {
+          const migration = item.baseUnitMigration && typeof item.baseUnitMigration === 'object'
+            ? item.baseUnitMigration
+            : null;
+          const explicitConfirm = Boolean(item.confirmBaseUnitChange || migration?.confirmRelabel);
+          const mode = migration?.mode === 'CONVERT'
+            ? 'CONVERT'
+            : (migration?.mode === 'RELABEL' || explicitConfirm ? 'RELABEL' : null);
+
+          if (!mode) {
+            const err: any = new Error(
+              `Cannot silently change Base Unit of "${name}" from "${existingBaseUnit}" to "${baseUnit}" while ${existingStockNum} ${existingBaseUnit} of stock exists. Choose Convert Stock (provide 1 ${existingBaseUnit} = ? ${baseUnit}) or Relabel Unit with confirmation.`
+            );
+            err.statusCode = 400;
+            err.code = 'BASE_UNIT_MIGRATION_REQUIRED';
+            err.field = 'unit';
+            throw err;
+          }
+
+          if (mode === 'CONVERT') {
+            let factorFromOldToNew = Number(migration?.factorFromOldToNew ?? 0);
+            if (!Number.isFinite(factorFromOldToNew) || factorFromOldToNew <= 0) {
+              const autoFactor = getUnitConversionFactor(existingBaseUnit, baseUnit, unitConversions);
+              if (autoFactor && autoFactor > 0) {
+                factorFromOldToNew = autoFactor;
+              }
+            }
+            if (!Number.isFinite(factorFromOldToNew) || factorFromOldToNew <= 0) {
+              const err: any = new Error(
+                `A valid positive conversion factor (1 ${existingBaseUnit} = <factor> ${baseUnit}) is required to convert existing stock safely.`
+              );
+              err.statusCode = 400;
+              err.code = 'VALIDATION_ERROR';
+              err.field = 'unit';
+              throw err;
+            }
+
+            currentStock = roundQty4(existingStockNum * factorFromOldToNew);
+            reorderLevel = roundQty4(Math.max(0, Number(existing.reorder_level ?? reorderLevel) || 0) * factorFromOldToNew);
+            const scaledStocks: Record<string, number> = {};
+            const sourceStocks = Object.keys(existingStocks).length > 0 ? existingStocks : warehouseStocks;
+            for (const [whKey, whQty] of Object.entries(sourceStocks)) {
+              scaledStocks[whKey] = roundQty4(Math.max(0, Number(whQty) || 0) * factorFromOldToNew);
+            }
+            warehouseStocks = scaledStocks;
+            unitPrice = roundCurrency((Number(existing.unit_price ?? unitPrice) || 0) / factorFromOldToNew);
+            sellingPrice = roundCurrency((Number(existing.selling_price ?? sellingPrice) || 0) / factorFromOldToNew);
+
+            const oldInfo = getUnitInfo(existingBaseUnit);
+            const hasOldConv = unitConversions.some(c => getUnitInfo(c.unit).canonical === oldInfo.canonical);
+            if (!hasOldConv) {
+              unitConversions = [...unitConversions, { unit: existingBaseUnit, factorToBase: Number(factorFromOldToNew.toFixed(6)) }];
+            }
+            if (!allowedSellingUnits.includes(existingBaseUnit)) {
+              allowedSellingUnits = [...allowedSellingUnits, existingBaseUnit];
+            }
+            baseUnitAuditLog = {
+              mode: 'CONVERT',
+              oldUnit: existingBaseUnit,
+              oldStock: existingStockNum,
+              newStock: currentStock,
+              factor: Number(factorFromOldToNew.toFixed(6))
+            };
+          } else {
+            if (!explicitConfirm) {
+              const err: any = new Error(
+                `Please confirm relabeling Base Unit of "${name}" from "${existingBaseUnit}" to "${baseUnit}" without altering stock quantities.`
+              );
+              err.statusCode = 400;
+              err.code = 'BASE_UNIT_RELABEL_CONFIRM_REQUIRED';
+              err.field = 'unit';
+              throw err;
+            }
+            baseUnitAuditLog = {
+              mode: 'RELABEL',
+              oldUnit: existingBaseUnit,
+              oldStock: existingStockNum,
+              newStock: currentStock,
+              factor: 1
+            };
+          }
+        }
+      }
+
+      if (!allowedSellingUnits.includes(baseUnit)) {
+        allowedSellingUnits = [baseUnit, ...allowedSellingUnits];
+      }
+      const allowedSellingUnitsJson = JSON.stringify(Array.from(new Set(allowedSellingUnits)));
+      const unitConversionsJson = JSON.stringify(unitConversions);
+      const warehouseStocksJson = JSON.stringify(warehouseStocks);
 
       // Duplicate validation inside transaction
       const normSku = sku.replace(/\s+/g, '');
@@ -5937,6 +6055,32 @@ class MySqlDatabaseManager {
         location, warehouseId, warehouseName, warehouseStocksJson,
         preferredVendorId, preferredVendorName, status
       ]);
+
+      if (baseUnitAuditLog) {
+        const smId = `sm-unit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const deltaQty = baseUnitAuditLog.mode === 'CONVERT'
+          ? roundQty4(baseUnitAuditLog.newStock - baseUnitAuditLog.oldStock)
+          : 0;
+        const auditNote = baseUnitAuditLog.mode === 'CONVERT'
+          ? `Base unit converted: ${baseUnitAuditLog.oldStock} ${baseUnitAuditLog.oldUnit} -> ${baseUnitAuditLog.newStock} ${baseUnit} (factor ${baseUnitAuditLog.factor}). Historical documents unchanged.`
+          : `Base unit relabeled from ${baseUnitAuditLog.oldUnit} to ${baseUnit} (explicit confirmation). Stock count (${baseUnitAuditLog.newStock} ${baseUnit}) & historical documents preserved.`;
+        await conn.query(
+          `INSERT INTO \`solar_stock_movements\` (
+            \`id\`, \`product_id\`, \`product_name\`, \`sku\`, \`movement_type\`,
+            \`quantity\`, \`unit\`, \`entered_quantity\`, \`entered_unit\`, \`conversion_factor\`,
+            \`package_id\`, \`package_name\`,
+            \`balance_after\`, \`reference_number\`, \`reference_id\`,
+            \`warehouse_id\`, \`warehouse_name\`, \`target_warehouse_id\`, \`target_warehouse_name\`,
+            \`notes\`, \`timestamp\`, \`performed_by\`
+          ) VALUES (?, ?, ?, ?, 'ADJUSTMENT', ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, '', '', ?, NOW(), ?)`,
+          [
+            smId, id, name, sku,
+            deltaQty, baseUnit, baseUnitAuditLog.oldStock, baseUnitAuditLog.oldUnit, baseUnitAuditLog.factor,
+            baseUnitAuditLog.newStock, `UNIT-MIGRATION-${sku}`, id,
+            warehouseId, warehouseName, auditNote, String(item.updatedBy || 'Admin')
+          ]
+        );
+      }
 
       await conn.commit();
 
@@ -7154,16 +7298,27 @@ class MySqlDatabaseManager {
       let baseQty = r.base_quantity != null ? roundQty4(Number(r.base_quantity) || 0) : qty;
       let convFactor = r.conversion_factor != null ? Number(r.conversion_factor) || 1 : 1;
       let baseUnit = r.base_unit || r.unit || 'NOS';
+      let unitCompatible = true;
+      let unitError: string | undefined;
       if (prod) {
-        const conv = convertToBaseQuantityServer(qty, r.unit || prod.base_unit || prod.unit, prod);
+        const chosenUnit = String(r.unit || prod.base_unit || prod.unit || 'NOS').trim() || 'NOS';
+        const conv = convertToBaseQuantityServer(qty, chosenUnit, prod);
+        baseUnit = conv.baseUnit;
+        unitCompatible = conv.isCompatible;
         if (conv.isCompatible) {
           baseQty = conv.baseQty;
           convFactor = conv.conversionFactor;
-          baseUnit = conv.baseUnit;
+        } else {
+          unitError = formatUnitIncompatibilityMessageServer(prod.name, chosenUnit, conv.baseUnit, 'package');
         }
       }
-      const liveUnitCost = prod ? roundCurrency((Number(prod.unit_price) || 0) * convFactor) : roundCurrency(Number(r.unit_cost) || 0);
-      const liveLineCost = roundCurrency(qty * liveUnitCost);
+      const baseUnitPrice = prod ? Number(prod.unit_price || 0) : 0;
+      const liveLineCost = prod
+        ? roundCurrency(baseQty * baseUnitPrice)
+        : roundCurrency(Number(r.line_cost) || qty * (Number(r.unit_cost) || 0));
+      const liveUnitCost = prod
+        ? (qty > 0 ? roundCurrency(liveLineCost / qty) : roundCurrency(baseUnitPrice * convFactor))
+        : roundCurrency(Number(r.unit_cost) || 0);
       const availStock = prod ? roundQty4(Number(prod.current_stock ?? 0)) : 0;
       const entry = {
         id: r.id,
@@ -7179,7 +7334,9 @@ class MySqlDatabaseManager {
         unitCost: liveUnitCost,
         lineCost: liveLineCost,
         availableStock: availStock,
-        availableBaseStock: availStock
+        availableBaseStock: availStock,
+        unitCompatible,
+        unitError
       };
       const list = itemsByPkg.get(String(r.package_id)) || [];
       list.push(entry);
@@ -7352,12 +7509,14 @@ class MySqlDatabaseManager {
         const chosenUnit = String(li?.unit || prod.base_unit || prod.unit || 'NOS').trim() || 'NOS';
         const conv = convertToBaseQuantityServer(qty, chosenUnit, prod);
         if (!conv.isCompatible) {
-          const err: any = new Error(`Component "${prod.name}": unit "${chosenUnit}" is incompatible with base unit "${conv.baseUnit}".`);
+          const err: any = new Error(formatUnitIncompatibilityMessageServer(prod.name, chosenUnit, conv.baseUnit, 'package'));
           err.statusCode = 400;
+          err.code = 'UNIT_INCOMPATIBLE';
           throw err;
         }
-        const unitCost = roundCurrency((Number(prod.unit_price) || 0) * conv.conversionFactor);
-        const lineCost = roundCurrency(qty * unitCost);
+        const baseUnitPrice = Number(prod.unit_price) || 0;
+        const lineCost = roundCurrency(conv.baseQty * baseUnitPrice);
+        const unitCost = qty > 0 ? roundCurrency(lineCost / qty) : roundCurrency(baseUnitPrice * conv.conversionFactor);
         computedCost = roundCurrency(computedCost + lineCost);
         resolvedItems.push({
           id: String(li?.id || '').trim() || `pkgi-${id}-${idx}-${Date.now().toString(36)}`,
@@ -7660,8 +7819,9 @@ class MySqlDatabaseManager {
           const compQty = roundQty4(Number(comp?.quantity) || 0);
           const conv = convertToBaseQuantityServer(compQty, compUnit, prod);
           if (!conv.isCompatible) {
-            const err: any = new Error(`Package component "${prod.name}": incompatible unit "${compUnit}".`);
+            const err: any = new Error(formatUnitIncompatibilityMessageServer(prod.name, compUnit, conv.baseUnit, 'package'));
             err.statusCode = 400;
+            err.code = 'UNIT_INCOMPATIBLE';
             throw err;
           }
           const deductBaseQty = roundQty4(conv.baseQty * qty);
@@ -7714,8 +7874,9 @@ class MySqlDatabaseManager {
           const chosenUnit = String(li?.unit || prod.base_unit || prod.unit || 'NOS').trim() || 'NOS';
           const conv = convertToBaseQuantityServer(qty, chosenUnit, prod);
           if (!conv.isCompatible) {
-            const err: any = new Error(`Unit "${chosenUnit}" is not compatible with "${prod.name}" base unit "${conv.baseUnit}".`);
+            const err: any = new Error(formatUnitIncompatibilityMessageServer(prod.name, chosenUnit, conv.baseUnit, 'sale'));
             err.statusCode = 400;
+            err.code = 'UNIT_INCOMPATIBLE';
             throw err;
           }
           requiredByProduct.set(pid, roundQty4((requiredByProduct.get(pid) || 0) + conv.baseQty));

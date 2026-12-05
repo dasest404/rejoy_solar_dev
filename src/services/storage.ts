@@ -2893,7 +2893,7 @@ class StorageService {
       unit: baseUnit as ProductItem['unit'],
       baseUnit,
       allowedSellingUnits,
-      unitConversions: unitConversions && unitConversions.length > 0 ? unitConversions : undefined,
+      unitConversions: Array.isArray(product.unitConversions) ? unitConversions : (unitConversions && unitConversions.length > 0 ? unitConversions : undefined),
       quantityPrecision: Math.max(0, Math.min(4, Math.round(Number(product.quantityPrecision ?? existingProd?.quantityPrecision ?? 3)))),
       allowFractionalSale: product.allowFractionalSale !== undefined ? Boolean(product.allowFractionalSale) : (existingProd?.allowFractionalSale ?? true),
       currentStock: roundedStock,

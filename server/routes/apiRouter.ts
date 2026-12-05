@@ -2141,7 +2141,7 @@ apiRouter.post('/products', async (req: Request, res: Response) => {
     if (!String(req.body.sku || req.body.itemCode || '').trim()) {
       return res.status(400).json({ success: false, field: 'sku', message: 'Product SKU / code is required.' });
     }
-    const prod = { ...req.body, id: req.body.id || `prod-${Date.now()}` };
+    const prod = { ...req.body, id: req.body.id || `prod-${Date.now()}`, updatedBy: user?.name || user?.email || req.body?.updatedBy || 'Admin' };
     const saved = await dbManager.saveProduct(prod);
     res.status(201).json({ success: true, data: saved });
   } catch (err: any) {
@@ -2188,7 +2188,7 @@ apiRouter.put('/products/:id', async (req: Request, res: Response) => {
       return res.status(403).json({ success: false, message: 'Forbidden: Insufficient permissions to update products.' });
     }
     const { id } = req.params;
-    const saved = await dbManager.saveProduct({ ...req.body, id });
+    const saved = await dbManager.saveProduct({ ...req.body, id, updatedBy: user?.name || user?.email || req.body?.updatedBy || 'Admin' });
     res.json({ success: true, data: saved });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to update product');

@@ -6,6 +6,7 @@ import { ProductItem, ProductPackage, ProductPackageItem } from '../../types/sol
 import {
   convertToBaseQuantity,
   formatStockQty,
+  formatUnitIncompatibilityMessage,
   getAvailableUnitsForProduct,
   getProductBaseUnit,
   roundStockInternal
@@ -82,6 +83,9 @@ export const ProductPackagesModal: React.FC<ProductPackagesModalProps> = ({
   const [pickProductId, setPickProductId] = useState('');
   const [pickUnit, setPickUnit] = useState('');
   const [pickQty, setPickQty] = useState<number>(1);
+  const [quickFixRowIdx, setQuickFixRowIdx] = useState<number | null>(null);
+  const [quickFixFactor, setQuickFixFactor] = useState<number>(1);
+  const [isSavingQuickFix, setIsSavingQuickFix] = useState(false);
 
   const products = useMemo(() => storageService.getProducts(), [refreshTrigger, syncTick]);
 
@@ -120,18 +124,29 @@ export const ProductPackagesModal: React.FC<ProductPackagesModalProps> = ({
   const computeLivePackageStats = (pkgItems: ProductPackageItem[]) => {
     let computedCost = 0;
     let maxBuildableQty = pkgItems.length > 0 ? Number.POSITIVE_INFINITY : 0;
+    let hasIncompatibleUnit = false;
 
     const enriched = pkgItems.map(item => {
       const prod = products.find(p => p.id === item.productId);
       const baseUnit = prod ? getProductBaseUnit(prod) : item.baseUnit || item.unit || 'NOS';
-      const conv = convertToBaseQuantity(Number(item.quantity || 0), item.unit || baseUnit, prod);
+      const chosenUnit = (item.unit || baseUnit).trim();
+      const conv = convertToBaseQuantity(Number(item.quantity || 0), chosenUnit, prod);
+      const unitCompatible = prod ? conv.isCompatible : true;
+      const unitError =
+        prod && !conv.isCompatible
+          ? formatUnitIncompatibilityMessage(prod.name, chosenUnit, conv.baseUnit, 'package')
+          : undefined;
+      if (!unitCompatible) {
+        hasIncompatibleUnit = true;
+      }
+
       const baseQuantity = roundStockInternal(conv.baseQty);
       const unitCost = prod ? Number(prod.unitPrice || 0) : Number(item.unitCost || 0);
-      const lineCost = round2(baseQuantity * unitCost);
+      const lineCost = unitCompatible ? round2(baseQuantity * unitCost) : 0;
       const availableStock = prod ? Number(prod.currentStock || 0) : Number(item.availableStock || 0);
       computedCost = round2(computedCost + lineCost);
 
-      if (baseQuantity > 0) {
+      if (unitCompatible && baseQuantity > 0) {
         const canBuild = Math.floor((availableStock + 1e-9) / baseQuantity);
         if (canBuild < maxBuildableQty) maxBuildableQty = canBuild;
       }
@@ -145,12 +160,14 @@ export const ProductPackagesModal: React.FC<ProductPackagesModalProps> = ({
         conversionFactor: conv.conversionFactor,
         unitCost,
         lineCost,
-        availableStock
+        availableStock,
+        unitCompatible,
+        unitError
       };
     });
 
-    if (!Number.isFinite(maxBuildableQty)) maxBuildableQty = 0;
-    return { items: enriched, computedCost, maxBuildableQty: Math.max(0, maxBuildableQty) };
+    if (hasIncompatibleUnit || !Number.isFinite(maxBuildableQty)) maxBuildableQty = 0;
+    return { items: enriched, computedCost, maxBuildableQty: Math.max(0, maxBuildableQty), hasIncompatibleUnit };
   };
 
   const liveFormStats = useMemo(() => computeLivePackageStats(formItems), [formItems, products]);
@@ -232,6 +249,8 @@ export const ProductPackagesModal: React.FC<ProductPackagesModalProps> = ({
     setPickProductId('');
     setPickUnit('');
     setPickQty(1);
+    setQuickFixRowIdx(null);
+    setQuickFixFactor(1);
     setEditorMode('FORM');
   };
 
@@ -264,7 +283,7 @@ export const ProductPackagesModal: React.FC<ProductPackagesModalProps> = ({
     const chosenUnit = (pickUnit || getProductBaseUnit(selectedPickProduct)).trim().toUpperCase();
     const conv = convertToBaseQuantity(pickQty, chosenUnit, selectedPickProduct);
     if (!conv.isCompatible || conv.baseQty <= 0) {
-      setFormError(`Unit "${chosenUnit}" is incompatible with ${selectedPickProduct.name}'s base unit (${conv.baseUnit}).`);
+      setFormError(formatUnitIncompatibilityMessage(selectedPickProduct.name, chosenUnit, conv.baseUnit, 'package'));
       return;
     }
     const unitCost = Number(selectedPickProduct.unitPrice || 0);
@@ -347,6 +366,20 @@ export const ProductPackagesModal: React.FC<ProductPackagesModalProps> = ({
     }
     if (formItems.length === 0) {
       setFormError('Add at least one component product to this package.');
+      return;
+    }
+    const incompatibleComp = liveFormStats.items.find(it => it.unitCompatible === false);
+    if (incompatibleComp) {
+      const msg =
+        incompatibleComp.unitError ||
+        formatUnitIncompatibilityMessage(
+          incompatibleComp.productName,
+          incompatibleComp.unit,
+          incompatibleComp.baseUnit || 'NOS',
+          'package'
+        );
+      setFormError(msg);
+      showToast(msg, 'error');
       return;
     }
     if (!Number.isFinite(formSellingPrice) || formSellingPrice < 0) {
@@ -596,9 +629,18 @@ export const ProductPackagesModal: React.FC<ProductPackagesModalProps> = ({
                                 </strong>{' '}
                                 × {it.productName}
                               </span>
-                              <span className="font-mono text-[10px] text-slate-500">
-                                ({formatStockQty(it.baseQuantity, 4)} {it.baseUnit} • Avl: {formatStockQty(it.availableStock || 0, 4)})
-                              </span>
+                              {it.unitCompatible === false ? (
+                                <span
+                                  className="font-semibold text-[10px] text-rose-700 bg-rose-50 border border-rose-200 px-1.5 py-0.5 rounded"
+                                  title={it.unitError}
+                                >
+                                  Needs {it.unit} → {it.baseUnit} rule
+                                </span>
+                              ) : (
+                                <span className="font-mono text-[10px] text-slate-500">
+                                  ({formatStockQty(it.baseQuantity, 4)} {it.baseUnit} • Avl: {formatStockQty(it.availableStock || 0, 4)})
+                                </span>
+                              )}
                             </div>
                           ))}
                         </div>
@@ -956,74 +998,195 @@ export const ProductPackagesModal: React.FC<ProductPackagesModalProps> = ({
                     {liveFormStats.items.map((it, idx) => {
                       const prod = products.find(p => p.id === it.productId);
                       const unitOpts = getAvailableUnitsForProduct(prod);
+                      const isIncompatible = it.unitCompatible === false;
                       const maxByItem =
-                        it.baseQuantity > 0
+                        !isIncompatible && it.baseQuantity > 0
                           ? Math.floor(((it.availableStock || 0) + 1e-9) / it.baseQuantity)
                           : 0;
+                      const isEditingQuickFix = quickFixRowIdx === idx;
                       return (
-                        <tr key={`${it.productId}-${idx}`}>
-                          <td className="p-2.5">
-                            <div className="font-semibold text-slate-800">{it.productName}</div>
-                            <span className="text-[10px] font-mono text-slate-400">{it.sku}</span>
-                          </td>
-                          <td className="p-2.5">
-                            <input
-                              type="number"
-                              min="0.0001"
-                              step="any"
-                              value={it.quantity}
-                              onChange={e =>
-                                handleUpdateComponent(idx, Number(e.target.value), it.unit)
-                              }
-                              className="w-20 px-2 py-1 text-center font-mono font-bold border border-slate-300 rounded-lg"
-                            />
-                          </td>
-                          <td className="p-2.5">
-                            <select
-                              value={it.unit}
-                              onChange={e =>
-                                handleUpdateComponent(idx, it.quantity, e.target.value)
-                              }
-                              className="w-full px-2 py-1 text-xs border border-slate-300 rounded-lg bg-white"
-                            >
-                              {!unitOpts.some(u => u.unit.toUpperCase() === it.unit.toUpperCase()) && (
-                                <option value={it.unit}>{it.unit}</option>
+                        <React.Fragment key={`${it.productId}-${idx}`}>
+                          <tr className={isIncompatible ? 'bg-rose-50/70' : undefined}>
+                            <td className="p-2.5">
+                              <div className="font-semibold text-slate-800">{it.productName}</div>
+                              <span className="text-[10px] font-mono text-slate-400">{it.sku}</span>
+                            </td>
+                            <td className="p-2.5">
+                              <input
+                                type="number"
+                                min="0.0001"
+                                step="any"
+                                value={it.quantity}
+                                onChange={e =>
+                                  handleUpdateComponent(idx, Number(e.target.value), it.unit)
+                                }
+                                className="w-20 px-2 py-1 text-center font-mono font-bold border border-slate-300 rounded-lg bg-white"
+                              />
+                            </td>
+                            <td className="p-2.5">
+                              <select
+                                value={it.unit}
+                                onChange={e =>
+                                  handleUpdateComponent(idx, it.quantity, e.target.value)
+                                }
+                                className={`w-full px-2 py-1 text-xs border rounded-lg bg-white ${
+                                  isIncompatible ? 'border-rose-400 text-rose-800 font-semibold' : 'border-slate-300'
+                                }`}
+                              >
+                                {!unitOpts.some(u => u.unit.toUpperCase() === it.unit.toUpperCase()) && (
+                                  <option value={it.unit}>{it.unit} (No rule → {it.baseUnit})</option>
+                                )}
+                                {unitOpts.map(u => (
+                                  <option key={u.unit} value={u.unit}>
+                                    {u.unit}
+                                  </option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="p-2.5 text-right font-mono text-slate-700">
+                              {isIncompatible ? (
+                                <span className="text-[11px] font-sans font-semibold text-rose-700">
+                                  Conversion needed
+                                </span>
+                              ) : (
+                                <>
+                                  {formatStockQty(it.baseQuantity, 4)} {it.baseUnit}
+                                </>
                               )}
-                              {unitOpts.map(u => (
-                                <option key={u.unit} value={u.unit}>
-                                  {u.unit}
-                                </option>
-                              ))}
-                            </select>
-                          </td>
-                          <td className="p-2.5 text-right font-mono text-slate-700">
-                            {formatStockQty(it.baseQuantity, 4)} {it.baseUnit}
-                          </td>
-                          <td className="p-2.5 text-right font-mono">
-                            <div className="text-slate-700">
-                              {formatStockQty(it.availableStock || 0, 4)} {it.baseUnit}
-                            </div>
-                            <span
-                              className={`text-[10px] font-bold ${
-                                maxByItem > 0 ? 'text-emerald-700' : 'text-rose-600'
-                              }`}
-                            >
-                              Builds {maxByItem}
-                            </span>
-                          </td>
-                          <td className="p-2.5 text-right font-mono font-semibold text-slate-800">
-                            ₹{it.lineCost.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                          </td>
-                          <td className="p-2.5 text-center">
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveComponent(idx)}
-                              className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          </td>
-                        </tr>
+                            </td>
+                            <td className="p-2.5 text-right font-mono">
+                              <div className="text-slate-700">
+                                {formatStockQty(it.availableStock || 0, 4)} {it.baseUnit}
+                              </div>
+                              <span
+                                className={`text-[10px] font-bold ${
+                                  maxByItem > 0 ? 'text-emerald-700' : 'text-rose-600'
+                                }`}
+                              >
+                                Builds {maxByItem}
+                              </span>
+                            </td>
+                            <td className="p-2.5 text-right font-mono font-semibold text-slate-800">
+                              ₹{it.lineCost.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                            </td>
+                            <td className="p-2.5 text-center">
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveComponent(idx)}
+                                className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                          {isIncompatible && prod && (
+                            <tr className="bg-rose-50/90 border-t border-rose-200/70">
+                              <td colSpan={7} className="px-3 py-2 text-[11px] text-rose-900">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-start gap-1.5">
+                                    <AlertTriangle className="w-3.5 h-3.5 text-rose-600 shrink-0 mt-0.5" />
+                                    <span>
+                                      Unit <strong>{it.unit}</strong> has no conversion rule to base unit{' '}
+                                      <strong>{it.baseUnit}</strong> for <strong>{prod.name}</strong>. Switch to a compatible unit above or add a product conversion rule:
+                                    </span>
+                                  </div>
+                                  {!isEditingQuickFix && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setQuickFixRowIdx(idx);
+                                        setQuickFixFactor(1);
+                                      }}
+                                      className="px-2.5 py-1 rounded-lg bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-bold cursor-pointer shrink-0"
+                                    >
+                                      Define 1 {it.unit} = ? {it.baseUnit}
+                                    </button>
+                                  )}
+                                </div>
+                                {isEditingQuickFix && (
+                                  <div className="mt-2 flex flex-wrap items-center gap-2 bg-white border border-rose-200 rounded-lg p-2">
+                                    <span className="font-mono font-bold text-slate-800">
+                                      1 {it.unit} =
+                                    </span>
+                                    <input
+                                      type="number"
+                                      min="0.0001"
+                                      step="any"
+                                      value={quickFixFactor}
+                                      onChange={e => setQuickFixFactor(Number(e.target.value))}
+                                      className="w-24 px-2 py-1 text-xs font-mono font-bold border border-slate-300 rounded-lg"
+                                    />
+                                    <span className="font-mono font-bold text-slate-800">
+                                      {it.baseUnit}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      disabled={isSavingQuickFix}
+                                      onClick={async () => {
+                                        const f = Number(quickFixFactor);
+                                        if (!Number.isFinite(f) || f <= 0) {
+                                          setFormError('Conversion factor must be greater than 0.');
+                                          return;
+                                        }
+                                        setIsSavingQuickFix(true);
+                                        setFormError('');
+                                        try {
+                                          const cleanUnit = it.unit.trim().toUpperCase();
+                                          const existingConvs = Array.isArray(prod.unitConversions)
+                                            ? prod.unitConversions.filter(
+                                                c => c.unit.trim().toUpperCase() !== cleanUnit
+                                              )
+                                            : [];
+                                          const existingAllowed = Array.isArray(prod.allowedSellingUnits)
+                                            ? prod.allowedSellingUnits
+                                            : [getProductBaseUnit(prod)];
+                                          const updatedProd: ProductItem = {
+                                            ...prod,
+                                            unitConversions: [
+                                              ...existingConvs,
+                                              { unit: cleanUnit, factorToBase: f }
+                                            ],
+                                            allowedSellingUnits: Array.from(
+                                              new Set([...existingAllowed, cleanUnit])
+                                            )
+                                          };
+                                          await storageService.saveProductAsync(updatedProd);
+                                          setSyncTick(t => t + 1);
+                                          triggerRefresh();
+                                          setQuickFixRowIdx(null);
+                                          showToast(
+                                            `Saved conversion rule: 1 ${cleanUnit} = ${f} ${it.baseUnit} on "${prod.name}".`,
+                                            'success'
+                                          );
+                                        } catch (err: unknown) {
+                                          const msg =
+                                            err instanceof Error
+                                              ? err.message
+                                              : 'Failed to save conversion rule.';
+                                          setFormError(msg);
+                                          showToast(msg, 'error');
+                                        } finally {
+                                          setIsSavingQuickFix(false);
+                                        }
+                                      }}
+                                      className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                                    >
+                                      {isSavingQuickFix ? 'Saving...' : 'Save Rule'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={isSavingQuickFix}
+                                      onClick={() => setQuickFixRowIdx(null)}
+                                      className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold cursor-pointer"
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
                       );
                     })}
                     {liveFormStats.items.length === 0 && (

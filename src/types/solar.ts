@@ -957,6 +957,12 @@ export interface ProductItem {
   preferredVendorId?: string;
   preferredVendorName?: string;
   status?: string;
+  baseUnitMigration?: {
+    mode: 'CONVERT' | 'RELABEL';
+    factorFromOldToNew?: number;
+    confirmRelabel?: boolean;
+  };
+  confirmBaseUnitChange?: boolean;
   createdAt: string;
   updatedAt: string;
 }
@@ -976,6 +982,8 @@ export interface ProductPackageItem {
   unitCost: number;
   lineCost: number;
   availableStock?: number;
+  unitCompatible?: boolean;
+  unitError?: string;
 }
 
 export interface ProductPackage {

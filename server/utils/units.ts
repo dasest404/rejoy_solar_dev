@@ -153,6 +153,16 @@ export function getUnitConversionFactor(
     if (match && Number(match.factorToBase) > 0) {
       return Number(match.factorToBase);
     }
+    if (fromInfo.familyScaleToAnchor) {
+      for (const c of customConversions) {
+        const factorToBase = Number(c.factorToBase);
+        if (!Number.isFinite(factorToBase) || factorToBase <= 0) continue;
+        const cu = getUnitInfo(c.unit);
+        if (cu.family === fromInfo.family && cu.familyScaleToAnchor) {
+          return Number(((fromInfo.familyScaleToAnchor / cu.familyScaleToAnchor) * factorToBase).toFixed(8));
+        }
+      }
+    }
   }
 
   if (
@@ -164,6 +174,21 @@ export function getUnitConversionFactor(
   }
 
   return null;
+}
+
+export function formatUnitIncompatibilityMessageServer(
+  productName: string,
+  chosenUnit: string,
+  baseUnit: string,
+  context: 'package' | 'sale' = 'package'
+): string {
+  const safeName = productName || 'Product';
+  const safeChosen = String(chosenUnit || '').trim().toUpperCase() || 'UNKNOWN';
+  const safeBase = String(baseUnit || '').trim().toUpperCase() || 'NOS';
+  if (context === 'package') {
+    return `Component "${safeName}": unit "${safeChosen}" has no conversion rule to product base unit "${safeBase}". Define a conversion factor (e.g., 1 ${safeChosen} = <factor> ${safeBase}) for "${safeName}", or align the product's Base Unit / component unit.`;
+  }
+  return `Product "${safeName}": unit "${safeChosen}" has no conversion rule to base unit "${safeBase}". Configure a conversion factor (1 ${safeChosen} = <factor> ${safeBase}) in Product Catalog, or select "${safeBase}".`;
 }
 
 export function convertToBaseQuantityServer(

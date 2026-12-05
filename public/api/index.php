@@ -2847,12 +2847,32 @@ function spGetUnitConversionFactorPhp($fromUnit, $baseUnit, $customConversions =
                 if ($factor > 0) return $factor;
             }
         }
+        if ($fromInfo['scale'] !== null) {
+            foreach ($customConversions as $c) {
+                $factor = floatval($c['factorToBase'] ?? 0);
+                if (!is_finite($factor) || $factor <= 0) continue;
+                $cu = spGetUnitInfoPhp($c['unit'] ?? '');
+                if ($cu['family'] === $fromInfo['family'] && $cu['scale'] !== null && $cu['scale'] > 0) {
+                    return round(($fromInfo['scale'] / $cu['scale']) * $factor, 8);
+                }
+            }
+        }
     }
 
     if ($fromInfo['family'] === $baseInfo['family'] && $fromInfo['scale'] !== null && $baseInfo['scale'] !== null) {
         return round($fromInfo['scale'] / $baseInfo['scale'], 8);
     }
     return null;
+}
+
+function spFormatUnitIncompatibilityPhp($productName, $chosenUnit, $baseUnit, $context = 'package') {
+    $safeName = trim((string)$productName) ?: 'Product';
+    $safeChosen = strtoupper(trim((string)$chosenUnit)) ?: 'UNKNOWN';
+    $safeBase = strtoupper(trim((string)$baseUnit)) ?: 'NOS';
+    if ($context === 'package') {
+        return "Component \"{$safeName}\": unit \"{$safeChosen}\" has no conversion rule to product base unit \"{$safeBase}\". Define a conversion factor (e.g., 1 {$safeChosen} = <factor> {$safeBase}) for \"{$safeName}\", or align the product's Base Unit / component unit.";
+    }
+    return "Product \"{$safeName}\": unit \"{$safeChosen}\" has no conversion rule to base unit \"{$safeBase}\". Configure a conversion factor (1 {$safeChosen} = <factor> {$safeBase}) in Product Catalog, or select \"{$safeBase}\".";
 }
 
 function spConvertToBaseQuantityPhp($quantity, $fromUnit, $prodRow) {
@@ -2962,8 +2982,19 @@ function saveProductToDb($pdo, $item) {
         $unitConversions = array_key_exists('unitConversions', $item)
             ? spParseUnitConversionsPhp($item['unitConversions'])
             : spParseUnitConversionsPhp($ex['unit_conversions_json'] ?? null);
-        $allowedSellingUnitsJson = json_encode($allowedSellingUnits);
-        $unitConversionsJson = json_encode($unitConversions);
+
+        if (array_key_exists('unitConversions', $item) && is_array($item['unitConversions'])) {
+            foreach ($item['unitConversions'] as $rawConv) {
+                if (!is_array($rawConv)) continue;
+                $cu = trim((string)($rawConv['unit'] ?? ''));
+                $cf = floatval($rawConv['factorToBase'] ?? ($rawConv['factor_to_base'] ?? 0));
+                if ($cu !== '' && (!is_finite($cf) || $cf <= 0)) {
+                    $cuUpper = strtoupper($cu);
+                    throw new Exception("Conversion factor for unit \"{$cuUpper}\" must be greater than 0.", 400);
+                }
+            }
+        }
+
         $rawPrec = $item['quantityPrecision'] ?? $item['quantity_precision'] ?? ($ex['quantity_precision'] ?? null);
         $quantityPrecision = $rawPrec !== null ? max(0, min(4, intval($rawPrec))) : 3;
         $allowFractionalSale = (
@@ -3001,8 +3032,102 @@ function saveProductToDb($pdo, $item) {
         $prefVendorName = trim((string)($item['preferredVendorName'] ?? $item['preferred_vendor_name'] ?? ($ex['preferred_vendor_name'] ?? '')));
         $exStocks = !empty($ex['warehouse_stocks_json']) ? (json_decode($ex['warehouse_stocks_json'], true) ?: []) : [];
         $warehouseStocks = (isset($item['warehouseStocks']) && is_array($item['warehouseStocks'])) ? $item['warehouseStocks'] : $exStocks;
-        $warehouseStocksJson = json_encode(empty($warehouseStocks) ? new stdClass() : $warehouseStocks);
         $status = $item['status'] ?? ($ex['status'] ?? 'ACTIVE');
+
+        $baseUnitAuditLog = null;
+        if ($ex) {
+            $existingBaseUnit = strtoupper(trim((string)($ex['base_unit'] ?? ($ex['unit'] ?? 'NOS')))) ?: 'NOS';
+            $existingStockNum = spRoundQty4Php(max(0.0, floatval($ex['current_stock'] ?? 0)));
+            $exInfo = spGetUnitInfoPhp($existingBaseUnit);
+            $newInfo = spGetUnitInfoPhp($baseUnit);
+            if ($exInfo['canonical'] !== $newInfo['canonical'] && $existingStockNum > 0) {
+                $migration = (isset($item['baseUnitMigration']) && is_array($item['baseUnitMigration'])) ? $item['baseUnitMigration'] : null;
+                $explicitConfirm = !empty($item['confirmBaseUnitChange']) || !empty($migration['confirmRelabel']);
+                $mode = null;
+                if ($migration && ($migration['mode'] ?? '') === 'CONVERT') {
+                    $mode = 'CONVERT';
+                } elseif (($migration && ($migration['mode'] ?? '') === 'RELABEL') || $explicitConfirm) {
+                    $mode = 'RELABEL';
+                }
+
+                if (!$mode) {
+                    throw new Exception(
+                        "Cannot silently change Base Unit of \"{$name}\" from \"{$existingBaseUnit}\" to \"{$baseUnit}\" while {$existingStockNum} {$existingBaseUnit} of stock exists. Choose Convert Stock (provide 1 {$existingBaseUnit} = ? {$baseUnit}) or Relabel Unit with confirmation.",
+                        400
+                    );
+                }
+
+                if ($mode === 'CONVERT') {
+                    $factorFromOldToNew = floatval($migration['factorFromOldToNew'] ?? 0);
+                    if (!is_finite($factorFromOldToNew) || $factorFromOldToNew <= 0) {
+                        $autoFactor = spGetUnitConversionFactorPhp($existingBaseUnit, $baseUnit, $unitConversions);
+                        if ($autoFactor !== null && $autoFactor > 0) {
+                            $factorFromOldToNew = $autoFactor;
+                        }
+                    }
+                    if (!is_finite($factorFromOldToNew) || $factorFromOldToNew <= 0) {
+                        throw new Exception(
+                            "A valid positive conversion factor (1 {$existingBaseUnit} = <factor> {$baseUnit}) is required to convert existing stock safely.",
+                            400
+                        );
+                    }
+
+                    $currentStock = spRoundQty4Php($existingStockNum * $factorFromOldToNew);
+                    $reorderLevel = spRoundQty4Php(max(0.0, floatval($ex['reorder_level'] ?? $reorderLevel)) * $factorFromOldToNew);
+                    $scaledStocks = [];
+                    $sourceStocks = !empty($exStocks) ? $exStocks : $warehouseStocks;
+                    foreach ($sourceStocks as $whKey => $whQty) {
+                        $scaledStocks[$whKey] = spRoundQty4Php(max(0.0, floatval($whQty)) * $factorFromOldToNew);
+                    }
+                    $warehouseStocks = $scaledStocks;
+                    $unitPrice = round(floatval($ex['unit_price'] ?? $unitPrice) / $factorFromOldToNew, 2);
+                    $sellingPrice = round(floatval($ex['selling_price'] ?? $sellingPrice) / $factorFromOldToNew, 2);
+
+                    $hasOldConv = false;
+                    foreach ($unitConversions as $uc) {
+                        if (spGetUnitInfoPhp($uc['unit'])['canonical'] === $exInfo['canonical']) {
+                            $hasOldConv = true;
+                            break;
+                        }
+                    }
+                    if (!$hasOldConv) {
+                        $unitConversions[] = ['unit' => $existingBaseUnit, 'factorToBase' => round($factorFromOldToNew, 6)];
+                    }
+                    if (!in_array($existingBaseUnit, $allowedSellingUnits, true)) {
+                        $allowedSellingUnits[] = $existingBaseUnit;
+                    }
+                    $baseUnitAuditLog = [
+                        'mode' => 'CONVERT',
+                        'oldUnit' => $existingBaseUnit,
+                        'oldStock' => $existingStockNum,
+                        'newStock' => $currentStock,
+                        'factor' => round($factorFromOldToNew, 6)
+                    ];
+                } else {
+                    if (!$explicitConfirm) {
+                        throw new Exception(
+                            "Please confirm relabeling Base Unit of \"{$name}\" from \"{$existingBaseUnit}\" to \"{$baseUnit}\" without altering stock quantities.",
+                            400
+                        );
+                    }
+                    $baseUnitAuditLog = [
+                        'mode' => 'RELABEL',
+                        'oldUnit' => $existingBaseUnit,
+                        'oldStock' => $existingStockNum,
+                        'newStock' => $currentStock,
+                        'factor' => 1.0
+                    ];
+                }
+            }
+        }
+
+        if (!in_array($baseUnit, $allowedSellingUnits, true)) {
+            array_unshift($allowedSellingUnits, $baseUnit);
+        }
+        $allowedSellingUnits = array_values(array_unique($allowedSellingUnits));
+        $allowedSellingUnitsJson = json_encode($allowedSellingUnits);
+        $unitConversionsJson = json_encode($unitConversions);
+        $warehouseStocksJson = json_encode(empty($warehouseStocks) ? new stdClass() : $warehouseStocks);
 
         // Duplicate validation inside transaction
         $normSku = preg_replace('/\s+/', '', $sku);
@@ -3068,6 +3193,32 @@ function saveProductToDb($pdo, $item) {
             $location, $warehouseId, $warehouseName, $warehouseStocksJson,
             $prefVendorId, $prefVendorName, $status
         ]);
+
+        if ($baseUnitAuditLog !== null) {
+            $smId = 'sm-unit-' . round(microtime(true) * 1000) . '-' . mt_rand(100, 999);
+            $deltaQty = $baseUnitAuditLog['mode'] === 'CONVERT'
+                ? spRoundQty4Php($baseUnitAuditLog['newStock'] - $baseUnitAuditLog['oldStock'])
+                : 0.0;
+            $auditNote = $baseUnitAuditLog['mode'] === 'CONVERT'
+                ? "Base unit converted: {$baseUnitAuditLog['oldStock']} {$baseUnitAuditLog['oldUnit']} -> {$baseUnitAuditLog['newStock']} {$baseUnit} (factor {$baseUnitAuditLog['factor']}). Historical documents unchanged."
+                : "Base unit relabeled from {$baseUnitAuditLog['oldUnit']} to {$baseUnit} (explicit confirmation). Stock count ({$baseUnitAuditLog['newStock']} {$baseUnit}) & historical documents preserved.";
+            $auditStmt = $pdo->prepare("
+                INSERT INTO `solar_stock_movements` (
+                    `id`, `product_id`, `product_name`, `sku`, `movement_type`,
+                    `quantity`, `unit`, `entered_quantity`, `entered_unit`, `conversion_factor`,
+                    `package_id`, `package_name`,
+                    `balance_after`, `reference_number`, `reference_id`,
+                    `warehouse_id`, `warehouse_name`, `target_warehouse_id`, `target_warehouse_name`,
+                    `notes`, `timestamp`, `performed_by`
+                ) VALUES (?, ?, ?, ?, 'ADJUSTMENT', ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, '', '', ?, NOW(), ?)
+            ");
+            $auditStmt->execute([
+                $smId, $id, $name, $sku,
+                $deltaQty, $baseUnit, $baseUnitAuditLog['oldStock'], $baseUnitAuditLog['oldUnit'], $baseUnitAuditLog['factor'],
+                $baseUnitAuditLog['newStock'], "UNIT-MIGRATION-{$sku}", $id,
+                $warehouseId, $warehouseName, $auditNote, trim((string)($item['updatedBy'] ?? 'Admin')) ?: 'Admin'
+            ]);
+        }
 
         if ($startedTx && $pdo->inTransaction()) {
             $pdo->commit();
@@ -3148,19 +3299,29 @@ function getProductPackagesPhp($pdo) {
         $baseQty = isset($r['base_quantity']) && $r['base_quantity'] !== null ? spRoundQty4Php($r['base_quantity']) : $qty;
         $convFactor = isset($r['conversion_factor']) && $r['conversion_factor'] !== null ? (floatval($r['conversion_factor']) ?: 1.0) : 1.0;
         $baseUnit = $r['base_unit'] ?? ($r['unit'] ?? 'NOS');
-        $chosenUnit = $r['unit'] ?? ($prod ? ($prod['base_unit'] ?? ($prod['unit'] ?? 'NOS')) : 'NOS');
+        $chosenUnit = trim((string)($r['unit'] ?? ($prod ? ($prod['base_unit'] ?? ($prod['unit'] ?? 'NOS')) : 'NOS'))) ?: 'NOS';
+        $unitCompatible = true;
+        $unitError = null;
         if ($prod) {
             $conv = spConvertToBaseQuantityPhp($qty, $chosenUnit, $prod);
+            $baseUnit = $conv['baseUnit'];
+            $unitCompatible = (bool)$conv['isCompatible'];
             if ($conv['isCompatible']) {
                 $baseQty = $conv['baseQty'];
                 $convFactor = $conv['conversionFactor'];
-                $baseUnit = $conv['baseUnit'];
+            } else {
+                $unitError = spFormatUnitIncompatibilityPhp($prod['name'], $chosenUnit, $conv['baseUnit'], 'package');
             }
         }
-        $liveUnitCost = $prod ? round(floatval($prod['unit_price'] ?? 0) * $convFactor, 2) : round(floatval($r['unit_cost'] ?? 0), 2);
-        $liveLineCost = round($qty * $liveUnitCost, 2);
+        $baseUnitPrice = $prod ? floatval($prod['unit_price'] ?? 0) : 0.0;
+        $liveLineCost = $prod
+            ? round($baseQty * $baseUnitPrice, 2)
+            : round(floatval($r['line_cost'] ?? ($qty * floatval($r['unit_cost'] ?? 0))), 2);
+        $liveUnitCost = $prod
+            ? ($qty > 0 ? round($liveLineCost / $qty, 2) : round($baseUnitPrice * $convFactor, 2))
+            : round(floatval($r['unit_cost'] ?? 0), 2);
         $availStock = $prod ? spRoundQty4Php($prod['current_stock'] ?? 0) : 0.0;
-        $itemsByPkg[(string)$r['package_id']][] = [
+        $entryItem = [
             'id' => $r['id'],
             'packageId' => $r['package_id'],
             'productId' => $pid,
@@ -3174,8 +3335,13 @@ function getProductPackagesPhp($pdo) {
             'unitCost' => $liveUnitCost,
             'lineCost' => $liveLineCost,
             'availableStock' => $availStock,
-            'availableBaseStock' => $availStock
+            'availableBaseStock' => $availStock,
+            'unitCompatible' => $unitCompatible
         ];
+        if ($unitError !== null) {
+            $entryItem['unitError'] = $unitError;
+        }
+        $itemsByPkg[(string)$r['package_id']][] = $entryItem;
     }
 
     return array_map(function ($p) use ($itemsByPkg) {
@@ -3300,10 +3466,11 @@ function saveProductPackagePhp($pdo, $item, $actor = null) {
             $chosenUnit = trim((string)($li['unit'] ?? ($prod['base_unit'] ?? ($prod['unit'] ?? 'NOS')))) ?: 'NOS';
             $conv = spConvertToBaseQuantityPhp($qty, $chosenUnit, $prod);
             if (!$conv['isCompatible']) {
-                throw new Exception("Component \"{$prod['name']}\": unit \"{$chosenUnit}\" is incompatible with base unit \"{$conv['baseUnit']}\".", 400);
+                throw new Exception(spFormatUnitIncompatibilityPhp($prod['name'], $chosenUnit, $conv['baseUnit'], 'package'), 400);
             }
-            $unitCost = round(floatval($prod['unit_price'] ?? 0) * $conv['conversionFactor'], 2);
-            $lineCost = round($qty * $unitCost, 2);
+            $baseUnitPrice = floatval($prod['unit_price'] ?? 0);
+            $lineCost = round($conv['baseQty'] * $baseUnitPrice, 2);
+            $unitCost = $qty > 0 ? round($lineCost / $qty, 2) : round($baseUnitPrice * $conv['conversionFactor'], 2);
             $computedCost = round($computedCost + $lineCost, 2);
             $resolvedItems[] = [
                 'id' => trim((string)($li['id'] ?? '')) ?: ('pkgi-' . $id . '-' . $idx . '-' . base_convert((string)round(microtime(true) * 1000), 10, 36)),
@@ -3574,7 +3741,7 @@ function resolveAndApplyInvoiceStockTxPhp($pdo, $opts) {
                 $compQty = spRoundQty4Php($comp['quantity'] ?? 0);
                 $conv = spConvertToBaseQuantityPhp($compQty, $compUnit, $prod);
                 if (!$conv['isCompatible']) {
-                    throw new Exception("Package component \"{$prod['name']}\": incompatible unit \"{$compUnit}\".", 400);
+                    throw new Exception(spFormatUnitIncompatibilityPhp($prod['name'], $compUnit, $conv['baseUnit'], 'package'), 400);
                 }
                 $deductBaseQty = spRoundQty4Php($conv['baseQty'] * $qty);
                 $enteredQty = spRoundQty4Php($compQty * $qty);
@@ -3621,7 +3788,7 @@ function resolveAndApplyInvoiceStockTxPhp($pdo, $opts) {
                 $chosenUnit = trim((string)($li['unit'] ?? ($prod['base_unit'] ?? ($prod['unit'] ?? 'NOS')))) ?: 'NOS';
                 $conv = spConvertToBaseQuantityPhp($qty, $chosenUnit, $prod);
                 if (!$conv['isCompatible']) {
-                    throw new Exception("Unit \"{$chosenUnit}\" is not compatible with \"{$prod['name']}\" base unit \"{$conv['baseUnit']}\".", 400);
+                    throw new Exception(spFormatUnitIncompatibilityPhp($prod['name'], $chosenUnit, $conv['baseUnit'], 'sale'), 400);
                 }
                 $requiredByProduct[$pid] = spRoundQty4Php(($requiredByProduct[$pid] ?? 0.0) + $conv['baseQty']);
                 $movementPlans[] = [
