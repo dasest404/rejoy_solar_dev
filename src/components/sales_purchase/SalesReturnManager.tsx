@@ -32,6 +32,7 @@ import {
   Package,
   Calculator
 } from 'lucide-react';
+import { SearchableInvoiceSelect } from '../common/SearchableInvoiceSelect';
 
 const round2 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
 const formatINR = (n: number) =>
@@ -94,6 +95,7 @@ export const SalesReturnManager: React.FC = () => {
   const [targetType, setTargetType] = useState<SalesReturnTargetType>('CUSTOMER_INVOICE');
   const [returnMode, setReturnMode] = useState<SalesReturnMode>('PRODUCT_ONLY');
   const [selectedInvoiceId, setSelectedInvoiceId] = useState('');
+  const [selectedInvoiceRecord, setSelectedInvoiceRecord] = useState<SalesInvoice | VendorSalesInvoice | null>(null);
   const [returnDate, setReturnDate] = useState(today);
   const [reasonCategory, setReasonCategory] = useState('Damaged / Defective Material');
   const [reason, setReason] = useState('Damaged / Defective Material');
@@ -146,31 +148,16 @@ export const SalesReturnManager: React.FC = () => {
     return () => window.removeEventListener('solarpulse_storage_updated', onUpdated);
   }, []);
 
-  // Eligible source invoices
-  const eligibleInvoices = useMemo(() => {
-    if (targetType === 'CUSTOMER_INVOICE') {
-      return customerInvoices.filter(inv => {
-        const st = String(inv.status || 'ISSUED').toUpperCase();
-        if (st === 'DRAFT' || st === 'CANCELLED') return false;
-        const remainingReturnableValue = round2(Math.max(0, Number(inv.totalAmount || 0) - Number(inv.returnedAmount || 0)));
-        return remainingReturnableValue > 0.01;
-      });
-    }
-    return vendorInvoices.filter(inv => {
-      const st = String(inv.status || 'ISSUED').toUpperCase();
-      if (st === 'DRAFT' || st === 'CANCELLED') return false;
-      const remainingReturnableValue = round2(Math.max(0, Number(inv.totalAmount || 0) - Number(inv.returnedAmount || 0)));
-      return remainingReturnableValue > 0.01;
-    });
-  }, [targetType, customerInvoices, vendorInvoices]);
-
   const selectedInvoice = useMemo(() => {
     if (!selectedInvoiceId) return null;
+    if (selectedInvoiceRecord && selectedInvoiceRecord.id === selectedInvoiceId) {
+      return selectedInvoiceRecord;
+    }
     if (targetType === 'CUSTOMER_INVOICE') {
       return customerInvoices.find(i => i.id === selectedInvoiceId) || null;
     }
     return vendorInvoices.find(i => i.id === selectedInvoiceId) || null;
-  }, [targetType, selectedInvoiceId, customerInvoices, vendorInvoices]);
+  }, [targetType, selectedInvoiceId, selectedInvoiceRecord, customerInvoices, vendorInvoices]);
 
   const invoiceMeta = useMemo(() => {
     if (!selectedInvoice) {
@@ -202,15 +189,21 @@ export const SalesReturnManager: React.FC = () => {
 
   // Populate line items when source invoice changes
   const buildDraftLinesForInvoice = useCallback(
-    (type: SalesReturnTargetType, invId: string) => {
+    (
+      type: SalesReturnTargetType,
+      invId: string,
+      invOverride?: SalesInvoice | VendorSalesInvoice | null
+    ) => {
       if (!invId) {
         setDraftLines([]);
         return;
       }
       const inv =
-        type === 'CUSTOMER_INVOICE'
+        invOverride ||
+        (selectedInvoiceRecord?.id === invId ? selectedInvoiceRecord : undefined) ||
+        (type === 'CUSTOMER_INVOICE'
           ? customerInvoices.find(i => i.id === invId)
-          : vendorInvoices.find(i => i.id === invId);
+          : vendorInvoices.find(i => i.id === invId));
       if (!inv) {
         setDraftLines([]);
         return;
@@ -269,7 +262,7 @@ export const SalesReturnManager: React.FC = () => {
       });
       setDraftLines(lines);
     },
-    [customerInvoices, vendorInvoices, returnsList]
+    [customerInvoices, vendorInvoices, returnsList, selectedInvoiceRecord]
   );
 
   const handleOpenCreate = () => {
@@ -290,23 +283,27 @@ export const SalesReturnManager: React.FC = () => {
     if (primaryBank) setBankAccountId(primaryBank.id);
     setTargetType('CUSTOMER_INVOICE');
     setSelectedInvoiceId('');
+    setSelectedInvoiceRecord(null);
     setDraftLines([]);
     setIsCreateOpen(true);
   };
 
-  const handleInvoiceChange = (invId: string) => {
+  const handleInvoiceChange = (inv: SalesInvoice | VendorSalesInvoice | null) => {
+    const invId = inv?.id || '';
     setSelectedInvoiceId(invId);
+    setSelectedInvoiceRecord(inv);
     setFormError('');
     setSettlementMode('CREDIT_NOTE');
     setRefundAmount(0);
     setAdjustmentSubtotal(0);
     setAdjustmentGstRate(0);
-    buildDraftLinesForInvoice(targetType, invId);
+    buildDraftLinesForInvoice(targetType, invId, inv);
   };
 
   const handleTargetTypeChange = (nextType: SalesReturnTargetType) => {
     setTargetType(nextType);
     setSelectedInvoiceId('');
+    setSelectedInvoiceRecord(null);
     setDraftLines([]);
     setSettlementMode('CREDIT_NOTE');
     setRefundAmount(0);
@@ -905,19 +902,14 @@ export const SalesReturnManager: React.FC = () => {
 
                 <div className="md:col-span-2">
                   <label className="block text-xs font-bold text-slate-700 mb-1">Source Invoice *</label>
-                  <select
-                    required
+                  <SearchableInvoiceSelect
+                    id="sales-return-source-invoice"
+                    targetType={targetType}
                     value={selectedInvoiceId}
-                    onChange={e => handleInvoiceChange(e.target.value)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
-                  >
-                    <option value="">-- Select Eligible Invoice --</option>
-                    {eligibleInvoices.map((inv: any) => (
-                      <option key={inv.id} value={inv.id}>
-                        {inv.invoiceNumber} — {targetType === 'VENDOR_INVOICE' ? inv.vendorName : inv.customerName} (Total: {formatINR(inv.totalAmount)}, Net Paid: {formatINR(Math.max(0, Number(inv.paidAmount || 0) - Number(inv.refundedAmount || 0)))})
-                      </option>
-                    ))}
-                  </select>
+                    selectedInvoice={selectedInvoiceRecord}
+                    invoices={targetType === 'VENDOR_INVOICE' ? vendorInvoices : customerInvoices}
+                    onChange={handleInvoiceChange}
+                  />
                 </div>
               </div>
 

@@ -5271,6 +5271,105 @@ function getVendorSalesInvoicesPhp($pdo) {
     }, $invoiceRows);
 }
 
+function getVendorSalesInvoicesPaginatedPhp($pdo, $params = []) {
+    $requestedPage = max(1, intval($params['page'] ?? 1));
+    $limit = min(100, max(1, intval($params['limit'] ?? 20)));
+
+    $whereClauses = [];
+    $queryParams = [];
+
+    $rawQ = strtolower(trim((string)($params['q'] ?? '')));
+    if ($rawQ !== '') {
+        $likeTerm = '%' . $rawQ . '%';
+        $whereClauses[] = "(LOWER(COALESCE(`invoice_number`, '')) LIKE ? OR LOWER(COALESCE(`vendor_name`, '')) LIKE ? OR LOWER(COALESCE(`vendor_code`, '')) LIKE ? OR LOWER(COALESCE(`vendor_gst`, '')) LIKE ? OR LOWER(COALESCE(`notes`, '')) LIKE ? OR LOWER(COALESCE(`id`, '')) LIKE ?)";
+        $queryParams[] = $likeTerm;
+        $queryParams[] = $likeTerm;
+        $queryParams[] = $likeTerm;
+        $queryParams[] = $likeTerm;
+        $queryParams[] = $likeTerm;
+        $queryParams[] = $likeTerm;
+    }
+
+    if (!empty($params['eligibleForReturn'])) {
+        $whereClauses[] = "NOT (UPPER(COALESCE(`status`, 'ISSUED')) = 'DRAFT' AND COALESCE(`paid_amount`, 0) <= 0 AND COALESCE(`returned_amount`, 0) <= 0) AND UPPER(COALESCE(`status`, 'ISSUED')) <> 'CANCELLED' AND ROUND(GREATEST(0, COALESCE(`total_amount`, 0) - COALESCE(`returned_amount`, 0)), 2) > 0.01";
+    }
+
+    $whereSql = count($whereClauses) > 0 ? ('WHERE ' . implode(' AND ', $whereClauses)) : '';
+
+    $cntStmt = $pdo->prepare("SELECT COUNT(*) FROM `solar_vendor_sales_invoices` $whereSql");
+    $cntStmt->execute($queryParams);
+    $total = intval($cntStmt->fetchColumn() ?: 0);
+    $totalPages = max(1, (int)ceil($total / $limit));
+    $safePage = min($requestedPage, $totalPages);
+    $offset = ($safePage - 1) * $limit;
+
+    $invStmt = $pdo->prepare("SELECT * FROM `solar_vendor_sales_invoices` $whereSql ORDER BY `invoice_date` DESC, `created_at` DESC, `id` DESC LIMIT $limit OFFSET $offset");
+    $invStmt->execute($queryParams);
+    $invoiceRows = $invStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    if (empty($invoiceRows)) {
+        return [
+            'data' => [],
+            'pagination' => [
+                'page' => $safePage,
+                'limit' => $limit,
+                'total' => $total,
+                'totalPages' => $totalPages,
+                'hasMore' => false
+            ]
+        ];
+    }
+
+    $invIds = array_map(function ($r) {
+        return (string)$r['id'];
+    }, $invoiceRows);
+    $placeholders = implode(',', array_fill(0, count($invIds), '?'));
+
+    $itemStmt = $pdo->prepare("SELECT * FROM `solar_vendor_sales_invoice_items` WHERE `invoice_id` IN ($placeholders) ORDER BY `line_order` ASC, `created_at` ASC");
+    $itemStmt->execute($invIds);
+    $itemRows = $itemStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+    $payStmt = $pdo->prepare("SELECT * FROM `solar_vendor_sales_payments` WHERE `invoice_id` IN ($placeholders) ORDER BY `payment_date` DESC, `created_at` DESC");
+    $payStmt->execute($invIds);
+    $paymentRows = $payStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+    $bankMap = getBankAccountNameMapPhp($pdo);
+
+    $itemsByInv = [];
+    foreach ($itemRows as $r) {
+        $k = (string)$r['invoice_id'];
+        if (!isset($itemsByInv[$k])) $itemsByInv[$k] = [];
+        $itemsByInv[$k][] = mapVendorSalesItemRowPhp($r);
+    }
+
+    $paymentsByInv = [];
+    foreach ($paymentRows as $r) {
+        $k = (string)$r['invoice_id'];
+        if (!isset($paymentsByInv[$k])) $paymentsByInv[$k] = [];
+        $paymentsByInv[$k][] = mapVendorSalesPaymentRowPhp($r, $bankMap);
+    }
+
+    $data = array_map(function ($row) use ($itemsByInv, $paymentsByInv, $bankMap) {
+        $id = (string)$row['id'];
+        return mapVendorSalesInvoiceRowPhp(
+            $row,
+            $itemsByInv[$id] ?? [],
+            $paymentsByInv[$id] ?? [],
+            $bankMap
+        );
+    }, $invoiceRows);
+
+    return [
+        'data' => $data,
+        'pagination' => [
+            'page' => $safePage,
+            'limit' => $limit,
+            'total' => $total,
+            'totalPages' => $totalPages,
+            'hasMore' => ($offset + count($data)) < $total
+        ]
+    ];
+}
+
 function getVendorSalesInvoiceByIdPhp($pdo, $id) {
     $stmt = $pdo->prepare('SELECT * FROM `solar_vendor_sales_invoices` WHERE `id` = ? LIMIT 1');
     $stmt->execute([$id]);
@@ -14176,6 +14275,23 @@ if (in_array($cleanPath, ['/vendor-sales-invoices', '/vendor-sales-invoices/'], 
     $actor = requireAdminUserPhp($pdo);
 
     if ($method === 'GET') {
+        $isPaginated = isset($_GET['page']) || isset($_GET['limit']) || (($_GET['paginated'] ?? '') === '1') || (($_GET['eligibleForReturn'] ?? '') === '1') || isset($_GET['q']);
+        if ($isPaginated) {
+            $result = getVendorSalesInvoicesPaginatedPhp($pdo, [
+                'page' => $_GET['page'] ?? 1,
+                'limit' => $_GET['limit'] ?? 20,
+                'q' => $_GET['q'] ?? '',
+                'eligibleForReturn' => (($_GET['eligibleForReturn'] ?? '') === '1' || ($_GET['eligibleForReturn'] ?? '') === 'true')
+            ]);
+            http_response_code(200);
+            echo json_encode([
+                'success' => true,
+                'count' => count($result['data']),
+                'data' => $result['data'],
+                'pagination' => $result['pagination']
+            ]);
+            exit;
+        }
         $items = getVendorSalesInvoicesPhp($pdo);
         http_response_code(200);
         echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
@@ -15980,7 +16096,7 @@ if (in_array($cleanPath, ['/purchase-orders', '/purchase-orders/'], true)) {
             ];
         };
 
-        $isPaginated = isset($_GET['page']) || isset($_GET['limit']) || (($_GET['paginated'] ?? '') === '1') || (($_GET['export'] ?? '') === '1');
+        $isPaginated = isset($_GET['page']) || isset($_GET['limit']) || (($_GET['paginated'] ?? '') === '1') || (($_GET['export'] ?? '') === '1') || (($_GET['eligibleForReturn'] ?? '') === '1');
         if ($isPaginated) {
             $actor = requireAuthUserPhp($pdo);
             if (isCustomerUserPhp($actor)) {
@@ -16000,12 +16116,18 @@ if (in_array($cleanPath, ['/purchase-orders', '/purchase-orders/'], true)) {
             $rawQ = strtolower(trim((string)($_GET['q'] ?? '')));
             if ($rawQ !== '') {
                 $likeTerm = '%' . $rawQ . '%';
-                $whereClauses[] = "(LOWER(COALESCE(`po_number`, '')) LIKE ? OR LOWER(COALESCE(`vendor_name`, '')) LIKE ? OR LOWER(COALESCE(`invoice_reference`, '')) LIKE ? OR LOWER(COALESCE(`warehouse_name`, '')) LIKE ? OR LOWER(COALESCE(`notes`, '')) LIKE ?)";
+                $whereClauses[] = "(LOWER(COALESCE(`po_number`, '')) LIKE ? OR LOWER(COALESCE(`vendor_name`, '')) LIKE ? OR LOWER(COALESCE(`invoice_reference`, '')) LIKE ? OR LOWER(COALESCE(`warehouse_name`, '')) LIKE ? OR LOWER(COALESCE(`notes`, '')) LIKE ? OR LOWER(COALESCE(`id`, '')) LIKE ?)";
                 $params[] = $likeTerm;
                 $params[] = $likeTerm;
                 $params[] = $likeTerm;
                 $params[] = $likeTerm;
                 $params[] = $likeTerm;
+                $params[] = $likeTerm;
+            }
+
+            $eligibleForReturn = (($_GET['eligibleForReturn'] ?? '') === '1' || ($_GET['eligibleForReturn'] ?? '') === 'true');
+            if ($eligibleForReturn) {
+                $whereClauses[] = "UPPER(COALESCE(`status`, '')) NOT IN ('DRAFT', 'CANCELLED') AND ROUND(GREATEST(0, COALESCE(`total_amount`, 0) - COALESCE(`returned_amount`, 0)), 2) > 0.01";
             }
 
             $rawStatus = strtoupper(trim((string)($_GET['status'] ?? '')));
@@ -16524,9 +16646,7 @@ if (in_array($cleanPath, ['/sales-invoices', '/sales-invoices/'], true)) {
 
     if ($method === 'GET') {
         $bankMap = getBankAccountNameMapPhp($pdo);
-        $stmt = $pdo->query('SELECT * FROM `solar_sales_invoices` ORDER BY `created_at` DESC');
-        $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
-        $items = array_map(function ($r) use ($bankMap) {
+        $mapSalesInvoiceRow = function ($r) use ($bankMap) {
             $status = $r['payment_status'] ?? 'ISSUED';
             $gst = floatval($r['gst_amount'] ?? 0);
             $total = floatval($r['total_amount'] ?? 0);
@@ -16590,7 +16710,71 @@ if (in_array($cleanPath, ['/sales-invoices', '/sales-invoices/'], true)) {
                 'createdAt' => $r['created_at'],
                 'updatedAt' => $r['updated_at'] ?? $r['created_at']
             ];
-        }, $rows);
+        };
+
+        $isPaginated = isset($_GET['page']) || isset($_GET['limit']) || (($_GET['paginated'] ?? '') === '1') || (($_GET['eligibleForReturn'] ?? '') === '1') || isset($_GET['q']);
+        if ($isPaginated) {
+            $actor = requireAuthUserPhp($pdo);
+            if (isCustomerUserPhp($actor)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot access internal sales invoice search.']);
+                exit;
+            }
+
+            $requestedPage = max(1, intval($_GET['page'] ?? 1));
+            $limit = min(100, max(1, intval($_GET['limit'] ?? 20)));
+            $whereClauses = [];
+            $params = [];
+
+            $rawQ = strtolower(trim((string)($_GET['q'] ?? '')));
+            if ($rawQ !== '') {
+                $likeTerm = '%' . $rawQ . '%';
+                $whereClauses[] = "(LOWER(COALESCE(`invoice_number`, '')) LIKE ? OR LOWER(COALESCE(`customer_name`, '')) LIKE ? OR LOWER(COALESCE(`customer_gst`, '')) LIKE ? OR LOWER(COALESCE(`project_title`, '')) LIKE ? OR LOWER(COALESCE(`notes`, '')) LIKE ? OR LOWER(COALESCE(`id`, '')) LIKE ?)";
+                $params[] = $likeTerm;
+                $params[] = $likeTerm;
+                $params[] = $likeTerm;
+                $params[] = $likeTerm;
+                $params[] = $likeTerm;
+                $params[] = $likeTerm;
+            }
+
+            $eligibleForReturn = (($_GET['eligibleForReturn'] ?? '') === '1' || ($_GET['eligibleForReturn'] ?? '') === 'true');
+            if ($eligibleForReturn) {
+                $whereClauses[] = "UPPER(COALESCE(`payment_status`, 'ISSUED')) NOT IN ('DRAFT', 'CANCELLED') AND ROUND(GREATEST(0, COALESCE(`total_amount`, 0) - COALESCE(`returned_amount`, 0)), 2) > 0.01";
+            }
+
+            $whereSql = count($whereClauses) > 0 ? ('WHERE ' . implode(' AND ', $whereClauses)) : '';
+            $cntStmt = $pdo->prepare("SELECT COUNT(*) FROM `solar_sales_invoices` $whereSql");
+            $cntStmt->execute($params);
+            $total = intval($cntStmt->fetchColumn() ?: 0);
+            $totalPages = max(1, (int)ceil($total / $limit));
+            $safePage = min($requestedPage, $totalPages);
+            $offset = ($safePage - 1) * $limit;
+
+            $dataStmt = $pdo->prepare("SELECT * FROM `solar_sales_invoices` $whereSql ORDER BY `invoice_date` DESC, `created_at` DESC, `id` DESC LIMIT $limit OFFSET $offset");
+            $dataStmt->execute($params);
+            $rows = $dataStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            $data = array_map($mapSalesInvoiceRow, $rows);
+
+            http_response_code(200);
+            echo json_encode([
+                'success' => true,
+                'count' => count($data),
+                'data' => $data,
+                'pagination' => [
+                    'page' => $safePage,
+                    'limit' => $limit,
+                    'total' => $total,
+                    'totalPages' => $totalPages,
+                    'hasMore' => ($offset + count($data)) < $total
+                ]
+            ]);
+            exit;
+        }
+
+        $stmt = $pdo->query('SELECT * FROM `solar_sales_invoices` ORDER BY `created_at` DESC');
+        $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+        $items = array_map($mapSalesInvoiceRow, $rows);
         http_response_code(200);
         echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
         exit;

@@ -3334,6 +3334,7 @@ class StorageService {
     sortBy?: string;
     sortDir?: 'ASC' | 'DESC';
     forExport?: boolean;
+    eligibleForReturn?: boolean;
   } = {}) {
     const res = await apiClient.getPurchaseOrdersPaginated(params);
     return {
@@ -4094,6 +4095,18 @@ class StorageService {
     return this.get<SalesInvoice[]>(STORAGE_KEYS.SALES_INVOICES, initialSalesInvoices);
   }
 
+  async fetchSalesInvoicesPageAsync(params: {
+    page?: number;
+    limit?: number;
+    q?: string;
+    eligibleForReturn?: boolean;
+  } = {}): Promise<{
+    data: SalesInvoice[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    return await apiClient.getSalesInvoicesPaginated(params);
+  }
+
   async lookupCustomerInvoiceBomAsync(params: {
     customerId?: string;
     customerName?: string;
@@ -4283,6 +4296,18 @@ class StorageService {
     this.memStore.set(STORAGE_KEYS.VENDOR_SALES_INVOICES, cleaned);
     this.notifyStorageUpdated();
     return cleaned;
+  }
+
+  async fetchVendorSalesInvoicesPageAsync(params: {
+    page?: number;
+    limit?: number;
+    q?: string;
+    eligibleForReturn?: boolean;
+  } = {}): Promise<{
+    data: VendorSalesInvoice[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    return await apiClient.getVendorSalesInvoicesPaginated(params);
   }
 
   async getNextVendorSalesInvoiceNumberAsync(): Promise<string> {

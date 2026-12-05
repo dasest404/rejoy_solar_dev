@@ -2398,7 +2398,8 @@ apiRouter.get(['/purchase-orders', '/purchase-orders/'], async (req: Request, re
       req.query.page !== undefined ||
       req.query.limit !== undefined ||
       req.query.paginated === '1' ||
-      req.query.export === '1';
+      req.query.export === '1' ||
+      req.query.eligibleForReturn === '1';
 
     if (isPaginated) {
       const actor = (req as any).user;
@@ -2418,7 +2419,8 @@ apiRouter.get(['/purchase-orders', '/purchase-orders/'], async (req: Request, re
         warehouseId: typeof req.query.warehouseId === 'string' ? req.query.warehouseId : 'ALL',
         sortBy: typeof req.query.sortBy === 'string' ? req.query.sortBy : 'createdAt',
         sortDir: typeof req.query.sortDir === 'string' ? req.query.sortDir : 'DESC',
-        forExport: req.query.export === '1'
+        forExport: req.query.export === '1',
+        eligibleForReturn: req.query.eligibleForReturn === '1' || req.query.eligibleForReturn === 'true'
       });
       return res.json({
         success: true,
@@ -2685,8 +2687,37 @@ apiRouter.get('/sales-invoices/bom-lookup', async (req: Request, res: Response) 
   }
 });
 
-apiRouter.get('/sales-invoices', async (_req: Request, res: Response) => {
+apiRouter.get('/sales-invoices', async (req: Request, res: Response) => {
   try {
+    const isPaginated =
+      req.query.page !== undefined ||
+      req.query.limit !== undefined ||
+      req.query.paginated === '1' ||
+      req.query.eligibleForReturn === '1' ||
+      req.query.q !== undefined;
+
+    if (isPaginated) {
+      const actor = (req as any).user;
+      if (!actor) {
+        return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
+      }
+      if (isCustomerUser(actor)) {
+        return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot access internal sales invoice search.' });
+      }
+      const result = await dbManager.getSalesInvoicesPaginated({
+        page: req.query.page !== undefined ? Number(req.query.page) : 1,
+        limit: req.query.limit !== undefined ? Number(req.query.limit) : 20,
+        q: typeof req.query.q === 'string' ? req.query.q : '',
+        eligibleForReturn: req.query.eligibleForReturn === '1' || req.query.eligibleForReturn === 'true'
+      });
+      return res.json({
+        success: true,
+        count: result.data.length,
+        data: result.data,
+        pagination: result.pagination
+      });
+    }
+
     const items = await dbManager.getSalesInvoices();
     res.json({ success: true, count: items.length, data: items });
   } catch (err: any) {
@@ -2842,8 +2873,30 @@ apiRouter.delete(['/purchase-returns/:id', '/purchase-returns/:id/'], async (req
 });
 
 // Vendor Sales Invoices (Strict Admin-Only APIs)
-apiRouter.get(['/vendor-sales-invoices', '/vendor-sales-invoices/'], requireVendorSalesInvoiceAdmin, async (_req: Request, res: Response) => {
+apiRouter.get(['/vendor-sales-invoices', '/vendor-sales-invoices/'], requireVendorSalesInvoiceAdmin, async (req: Request, res: Response) => {
   try {
+    const isPaginated =
+      req.query.page !== undefined ||
+      req.query.limit !== undefined ||
+      req.query.paginated === '1' ||
+      req.query.eligibleForReturn === '1' ||
+      req.query.q !== undefined;
+
+    if (isPaginated) {
+      const result = await dbManager.getVendorSalesInvoicesPaginated({
+        page: req.query.page !== undefined ? Number(req.query.page) : 1,
+        limit: req.query.limit !== undefined ? Number(req.query.limit) : 20,
+        q: typeof req.query.q === 'string' ? req.query.q : '',
+        eligibleForReturn: req.query.eligibleForReturn === '1' || req.query.eligibleForReturn === 'true'
+      });
+      return res.json({
+        success: true,
+        count: result.data.length,
+        data: result.data,
+        pagination: result.pagination
+      });
+    }
+
     const items = await dbManager.getVendorSalesInvoices();
     res.json({ success: true, count: items.length, data: items });
   } catch (err: any) {

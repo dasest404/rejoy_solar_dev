@@ -1066,6 +1066,7 @@ class ApiClient {
     sortBy?: string;
     sortDir?: 'ASC' | 'DESC';
     forExport?: boolean;
+    eligibleForReturn?: boolean;
   } = {}): Promise<{
     data: any[];
     pagination: {
@@ -1100,6 +1101,7 @@ class ApiClient {
     if (params.sortBy) qs.set('sortBy', params.sortBy);
     if (params.sortDir) qs.set('sortDir', params.sortDir);
     if (params.forExport) qs.set('export', '1');
+    if (params.eligibleForReturn) qs.set('eligibleForReturn', '1');
 
     const res = await this.request(`${this.baseUrl}/purchase-orders?${qs.toString()}`, {
       headers: this.getAuthHeaders()
@@ -1187,6 +1189,54 @@ class ApiClient {
     return (await this.handleResponse(res)) || [];
   }
 
+  async getSalesInvoicesPaginated(params: {
+    page?: number;
+    limit?: number;
+    q?: string;
+    eligibleForReturn?: boolean;
+  } = {}): Promise<{
+    data: any[];
+    pagination: {
+      page: number;
+      limit: number;
+      total: number;
+      totalPages: number;
+      hasMore: boolean;
+    };
+  }> {
+    const qs = new URLSearchParams();
+    qs.set('paginated', '1');
+    qs.set('page', String(params.page ?? 1));
+    qs.set('limit', String(params.limit ?? 20));
+    if (params.q !== undefined && params.q.trim() !== '') qs.set('q', params.q.trim());
+    if (params.eligibleForReturn) qs.set('eligibleForReturn', '1');
+
+    const res = await this.request(`${this.baseUrl}/sales-invoices?${qs.toString()}`, {
+      headers: this.getAuthHeaders()
+    });
+    const text = await res.text().catch(() => '');
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    if (!res.ok || json?.success === false) {
+      const err = new Error(json?.error || json?.message || `Failed to search sales invoices (HTTP ${res.status})`);
+      (err as any).status = res.status;
+      throw err;
+    }
+    const rows = Array.isArray(json?.data) ? json.data : [];
+    const pagination = json?.pagination || {
+      page: Number(params.page || 1),
+      limit: Number(params.limit || 20),
+      total: rows.length,
+      totalPages: 1,
+      hasMore: false
+    };
+    return { data: rows, pagination };
+  }
+
   async lookupCustomerInvoiceBom(params: {
     customerId?: string;
     customerName?: string;
@@ -1234,6 +1284,54 @@ class ApiClient {
       headers: this.getAuthHeaders()
     });
     return (await this.handleResponse(res)) || [];
+  }
+
+  async getVendorSalesInvoicesPaginated(params: {
+    page?: number;
+    limit?: number;
+    q?: string;
+    eligibleForReturn?: boolean;
+  } = {}): Promise<{
+    data: any[];
+    pagination: {
+      page: number;
+      limit: number;
+      total: number;
+      totalPages: number;
+      hasMore: boolean;
+    };
+  }> {
+    const qs = new URLSearchParams();
+    qs.set('paginated', '1');
+    qs.set('page', String(params.page ?? 1));
+    qs.set('limit', String(params.limit ?? 20));
+    if (params.q !== undefined && params.q.trim() !== '') qs.set('q', params.q.trim());
+    if (params.eligibleForReturn) qs.set('eligibleForReturn', '1');
+
+    const res = await this.request(`${this.baseUrl}/vendor-sales-invoices?${qs.toString()}`, {
+      headers: this.getAuthHeaders()
+    });
+    const text = await res.text().catch(() => '');
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    if (!res.ok || json?.success === false) {
+      const err = new Error(json?.error || json?.message || `Failed to search vendor sales invoices (HTTP ${res.status})`);
+      (err as any).status = res.status;
+      throw err;
+    }
+    const rows = Array.isArray(json?.data) ? json.data : [];
+    const pagination = json?.pagination || {
+      page: Number(params.page || 1),
+      limit: Number(params.limit || 20),
+      total: rows.length,
+      totalPages: 1,
+      hasMore: false
+    };
+    return { data: rows, pagination };
   }
 
   async getNextVendorSalesInvoiceNumber(): Promise<string> {

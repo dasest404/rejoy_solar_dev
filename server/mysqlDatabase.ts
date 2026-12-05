@@ -6390,6 +6390,7 @@ class MySqlDatabaseManager {
     sortBy?: string;
     sortDir?: string;
     forExport?: boolean;
+    eligibleForReturn?: boolean;
   } = {}): Promise<{
     data: any[];
     pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
@@ -6418,9 +6419,15 @@ class MySqlDatabaseManager {
     if (rawQ) {
       const likeTerm = `%${rawQ}%`;
       whereClauses.push(
-        "(LOWER(COALESCE(`po_number`, '')) LIKE ? OR LOWER(COALESCE(`vendor_name`, '')) LIKE ? OR LOWER(COALESCE(`invoice_reference`, '')) LIKE ? OR LOWER(COALESCE(`warehouse_name`, '')) LIKE ? OR LOWER(COALESCE(`notes`, '')) LIKE ?)"
+        "(LOWER(COALESCE(`po_number`, '')) LIKE ? OR LOWER(COALESCE(`vendor_name`, '')) LIKE ? OR LOWER(COALESCE(`invoice_reference`, '')) LIKE ? OR LOWER(COALESCE(`warehouse_name`, '')) LIKE ? OR LOWER(COALESCE(`notes`, '')) LIKE ? OR LOWER(COALESCE(`id`, '')) LIKE ?)"
       );
-      queryParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
+      queryParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
+    }
+
+    if (params?.eligibleForReturn) {
+      whereClauses.push(
+        "UPPER(COALESCE(`status`, '')) NOT IN ('DRAFT', 'CANCELLED') AND ROUND(GREATEST(0, COALESCE(`total_amount`, 0) - COALESCE(`returned_amount`, 0)), 2) > 0.01"
+      );
     }
 
     const rawStatus = String(params?.status || '').trim().toUpperCase();
@@ -7988,83 +7995,146 @@ class MySqlDatabaseManager {
   // ==========================================================
   // CRUD: SALES INVOICES
   // ==========================================================
+  private mapSalesInvoiceRow(r: any, bankMap: Map<string, string>): any {
+    const invDate = this.toSqlDate(r.invoice_date) || '';
+    const dueDate = this.toSqlDate(r.due_date) || '';
+    let ewayBillDetails: any = undefined;
+    try { if (r.eway_bill_details_json) ewayBillDetails = JSON.parse(r.eway_bill_details_json); } catch {}
+    const totalAmount = Number(r.total_amount) || 0;
+    const paidAmount = Number(r.paid_amount) || 0;
+    const returnedAmount = Number(r.returned_amount) || 0;
+    const refundedAmount = Number(r.refunded_amount) || 0;
+    const balanceAmount = Number(r.balance_amount) || 0;
+    const rawGstPercent = r.gst_percent;
+    const gstPercent =
+      rawGstPercent !== null && rawGstPercent !== undefined && rawGstPercent !== ''
+        ? Number(rawGstPercent)
+        : null;
+    return {
+      id: r.id,
+      invoiceNumber: r.invoice_number,
+      invoiceType: r.invoice_type || 'TAX_INVOICE',
+      projectId: r.project_id || '',
+      projectTitle: r.project_title || '',
+      bomId: r.bom_id || '',
+      quotationId: r.quotation_id || '',
+      customerId: r.customer_id,
+      customerName: r.customer_name,
+      customerGst: r.customer_gst || '',
+      customerAddress: r.customer_address || '',
+      customerState: r.customer_state || '',
+      customerElectricityConsumerNo: r.customer_electricity_consumer_no || '',
+      customerSanctionedLoadKw: Number(r.customer_sanctioned_load_kw) || 0,
+      supplyType: r.supply_type || 'INTRA_STATE',
+      invoiceDate: invDate,
+      dueDate,
+      paymentTerms: r.payment_terms || '15 Days Net',
+      subtotal: Number(r.subtotal) || 0,
+      gstPercent: Number.isFinite(gstPercent as number) ? gstPercent : null,
+      gstAmount: Number(r.gst_amount) || 0,
+      taxAmount: Number(r.gst_amount) || 0,
+      installationCharge: Number(r.installation_charge) || 0,
+      totalAmount,
+      grandTotal: totalAmount,
+      paymentStatus: r.payment_status || 'ISSUED',
+      status: r.payment_status || 'ISSUED',
+      paidAmount,
+      amountPaid: paidAmount,
+      returnedAmount,
+      refundedAmount,
+      balanceAmount,
+      balanceDue: balanceAmount,
+      bankAccountId: r.bank_account_id || '',
+      bankAccountName: r.bank_account_id ? (bankMap.get(r.bank_account_id) || '') : '',
+      ewayBillNumber: r.eway_bill_number || '',
+      ewayBillDetails,
+      cgstAmount: Number(r.cgst_amount) || 0,
+      sgstAmount: Number(r.sgst_amount) || 0,
+      igstAmount: Number(r.igst_amount) || 0,
+      einvoiceIrn: r.einvoice_irn || '',
+      einvoiceAckNo: r.einvoice_ack_no || '',
+      einvoiceAckDate: r.einvoice_ack_date || '',
+      einvoiceStatus: r.einvoice_status || 'NOT_GENERATED',
+      warehouseId: r.warehouse_id || '',
+      deductStock: r.deduct_stock != null ? Boolean(r.deduct_stock) : true,
+      stockDeducted: Boolean(r.stock_deducted),
+      notes: r.notes || '',
+      items: r.items_json ? JSON.parse(r.items_json) : [],
+      createdAt: r.created_at,
+      updatedAt: r.updated_at || r.created_at
+    };
+  }
+
   public async getSalesInvoices(): Promise<any[]> {
     if (!this.isConnected) return this.getFallbackItems('sales_invoices');
     this.assertDbConnected();
     const [rows] = await this.pool!.query('SELECT * FROM `solar_sales_invoices` ORDER BY `created_at` DESC');
     const [bankRows]: any = await this.pool!.query('SELECT `id`, `account_name` FROM `solar_acc_bank_accounts`').catch(() => [[]]);
     const bankMap = new Map<string, string>((bankRows || []).map((b: any) => [b.id, b.account_name]));
-    const mapped = (rows as any[]).map(r => {
-      const invDate = this.toSqlDate(r.invoice_date) || '';
-      const dueDate = this.toSqlDate(r.due_date) || '';
-      let ewayBillDetails: any = undefined;
-      try { if (r.eway_bill_details_json) ewayBillDetails = JSON.parse(r.eway_bill_details_json); } catch {}
-      const totalAmount = Number(r.total_amount) || 0;
-      const paidAmount = Number(r.paid_amount) || 0;
-      const returnedAmount = Number(r.returned_amount) || 0;
-      const refundedAmount = Number(r.refunded_amount) || 0;
-      const balanceAmount = Number(r.balance_amount) || 0;
-      const rawGstPercent = r.gst_percent;
-      const gstPercent =
-        rawGstPercent !== null && rawGstPercent !== undefined && rawGstPercent !== ''
-          ? Number(rawGstPercent)
-          : null;
-      return {
-        id: r.id,
-        invoiceNumber: r.invoice_number,
-        invoiceType: r.invoice_type || 'TAX_INVOICE',
-        projectId: r.project_id || '',
-        projectTitle: r.project_title || '',
-        bomId: r.bom_id || '',
-        quotationId: r.quotation_id || '',
-        customerId: r.customer_id,
-        customerName: r.customer_name,
-        customerGst: r.customer_gst || '',
-        customerAddress: r.customer_address || '',
-        customerState: r.customer_state || '',
-        customerElectricityConsumerNo: r.customer_electricity_consumer_no || '',
-        customerSanctionedLoadKw: Number(r.customer_sanctioned_load_kw) || 0,
-        supplyType: r.supply_type || 'INTRA_STATE',
-        invoiceDate: invDate,
-        dueDate,
-        paymentTerms: r.payment_terms || '15 Days Net',
-        subtotal: Number(r.subtotal) || 0,
-        gstPercent: Number.isFinite(gstPercent as number) ? gstPercent : null,
-        gstAmount: Number(r.gst_amount) || 0,
-        taxAmount: Number(r.gst_amount) || 0,
-        installationCharge: Number(r.installation_charge) || 0,
-        totalAmount,
-        grandTotal: totalAmount,
-        paymentStatus: r.payment_status || 'ISSUED',
-        status: r.payment_status || 'ISSUED',
-        paidAmount,
-        amountPaid: paidAmount,
-        returnedAmount,
-        refundedAmount,
-        balanceAmount,
-        balanceDue: balanceAmount,
-        bankAccountId: r.bank_account_id || '',
-        bankAccountName: r.bank_account_id ? (bankMap.get(r.bank_account_id) || '') : '',
-        ewayBillNumber: r.eway_bill_number || '',
-        ewayBillDetails,
-        cgstAmount: Number(r.cgst_amount) || 0,
-        sgstAmount: Number(r.sgst_amount) || 0,
-        igstAmount: Number(r.igst_amount) || 0,
-        einvoiceIrn: r.einvoice_irn || '',
-        einvoiceAckNo: r.einvoice_ack_no || '',
-        einvoiceAckDate: r.einvoice_ack_date || '',
-        einvoiceStatus: r.einvoice_status || 'NOT_GENERATED',
-        warehouseId: r.warehouse_id || '',
-        deductStock: r.deduct_stock != null ? Boolean(r.deduct_stock) : true,
-        stockDeducted: Boolean(r.stock_deducted),
-        notes: r.notes || '',
-        items: r.items_json ? JSON.parse(r.items_json) : [],
-        createdAt: r.created_at,
-        updatedAt: r.updated_at || r.created_at
-      };
-    });
+    const mapped = (rows as any[]).map(r => this.mapSalesInvoiceRow(r, bankMap));
     this.setFallbackItems('sales_invoices', mapped);
     return mapped;
+  }
+
+  public async getSalesInvoicesPaginated(params: {
+    page?: number;
+    limit?: number;
+    q?: string;
+    eligibleForReturn?: boolean;
+  } = {}): Promise<{
+    data: any[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    this.assertDbConnected();
+    const requestedPage = Math.max(1, Math.floor(Number(params?.page) || 1));
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(params?.limit) || 20)));
+
+    const whereClauses: string[] = [];
+    const queryParams: any[] = [];
+
+    const rawQ = String(params?.q || '').trim().toLowerCase();
+    if (rawQ) {
+      const likeTerm = `%${rawQ}%`;
+      whereClauses.push(
+        "(LOWER(COALESCE(`invoice_number`, '')) LIKE ? OR LOWER(COALESCE(`customer_name`, '')) LIKE ? OR LOWER(COALESCE(`customer_gst`, '')) LIKE ? OR LOWER(COALESCE(`project_title`, '')) LIKE ? OR LOWER(COALESCE(`notes`, '')) LIKE ? OR LOWER(COALESCE(`id`, '')) LIKE ?)"
+      );
+      queryParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
+    }
+
+    if (params?.eligibleForReturn) {
+      whereClauses.push(
+        "UPPER(COALESCE(`payment_status`, 'ISSUED')) NOT IN ('DRAFT', 'CANCELLED') AND ROUND(GREATEST(0, COALESCE(`total_amount`, 0) - COALESCE(`returned_amount`, 0)), 2) > 0.01"
+      );
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+    const [countRows]: any = await this.pool!.query(
+      `SELECT COUNT(*) AS total FROM \`solar_sales_invoices\` ${whereSql}`,
+      queryParams
+    );
+    const total = Number(countRows?.[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(requestedPage, totalPages);
+    const offset = (safePage - 1) * limit;
+
+    const [rows]: any = await this.pool!.query(
+      `SELECT * FROM \`solar_sales_invoices\` ${whereSql} ORDER BY \`invoice_date\` DESC, \`created_at\` DESC, \`id\` DESC LIMIT ? OFFSET ?`,
+      [...queryParams, limit, offset]
+    );
+    const [bankRows]: any = await this.pool!.query('SELECT `id`, `account_name` FROM `solar_acc_bank_accounts`').catch(() => [[]]);
+    const bankMap = new Map<string, string>((bankRows || []).map((b: any) => [b.id, b.account_name]));
+    const data = ((rows as any[]) || []).map(r => this.mapSalesInvoiceRow(r, bankMap));
+
+    return {
+      data,
+      pagination: {
+        page: safePage,
+        limit,
+        total,
+        totalPages,
+        hasMore: offset + data.length < total
+      }
+    };
   }
 
   public async saveSalesInvoice(item: any, actor?: any): Promise<any> {
@@ -8638,6 +8708,108 @@ class MySqlDatabaseManager {
         bankMap
       )
     );
+  }
+
+  public async getVendorSalesInvoicesPaginated(params: {
+    page?: number;
+    limit?: number;
+    q?: string;
+    eligibleForReturn?: boolean;
+  } = {}): Promise<{
+    data: any[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    this.assertDbConnected();
+    const requestedPage = Math.max(1, Math.floor(Number(params?.page) || 1));
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(params?.limit) || 20)));
+
+    const whereClauses: string[] = [];
+    const queryParams: any[] = [];
+
+    const rawQ = String(params?.q || '').trim().toLowerCase();
+    if (rawQ) {
+      const likeTerm = `%${rawQ}%`;
+      whereClauses.push(
+        "(LOWER(COALESCE(`invoice_number`, '')) LIKE ? OR LOWER(COALESCE(`vendor_name`, '')) LIKE ? OR LOWER(COALESCE(`vendor_code`, '')) LIKE ? OR LOWER(COALESCE(`vendor_gst`, '')) LIKE ? OR LOWER(COALESCE(`notes`, '')) LIKE ? OR LOWER(COALESCE(`id`, '')) LIKE ?)"
+      );
+      queryParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
+    }
+
+    if (params?.eligibleForReturn) {
+      whereClauses.push(
+        "NOT (UPPER(COALESCE(`status`, 'ISSUED')) = 'DRAFT' AND COALESCE(`paid_amount`, 0) <= 0 AND COALESCE(`returned_amount`, 0) <= 0) AND UPPER(COALESCE(`status`, 'ISSUED')) <> 'CANCELLED' AND ROUND(GREATEST(0, COALESCE(`total_amount`, 0) - COALESCE(`returned_amount`, 0)), 2) > 0.01"
+      );
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+    const [countRows]: any = await this.pool!.query(
+      `SELECT COUNT(*) AS total FROM \`solar_vendor_sales_invoices\` ${whereSql}`,
+      queryParams
+    );
+    const total = Number(countRows?.[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(requestedPage, totalPages);
+    const offset = (safePage - 1) * limit;
+
+    const [invoiceRows]: any = await this.pool!.query(
+      `SELECT * FROM \`solar_vendor_sales_invoices\` ${whereSql} ORDER BY \`invoice_date\` DESC, \`created_at\` DESC, \`id\` DESC LIMIT ? OFFSET ?`,
+      [...queryParams, limit, offset]
+    );
+
+    if (!Array.isArray(invoiceRows) || invoiceRows.length === 0) {
+      return {
+        data: [],
+        pagination: { page: safePage, limit, total, totalPages, hasMore: false }
+      };
+    }
+
+    const invIds = invoiceRows.map((r: any) => r.id);
+    const placeholders = invIds.map(() => '?').join(',');
+
+    const [itemRows]: any = await this.pool!.query(
+      `SELECT * FROM \`solar_vendor_sales_invoice_items\` WHERE \`invoice_id\` IN (${placeholders}) ORDER BY \`line_order\` ASC, \`created_at\` ASC`,
+      invIds
+    );
+    const [paymentRows]: any = await this.pool!.query(
+      `SELECT * FROM \`solar_vendor_sales_payments\` WHERE \`invoice_id\` IN (${placeholders}) ORDER BY \`payment_date\` DESC, \`created_at\` DESC`,
+      invIds
+    );
+    const [bankRows]: any = await this.pool!.query('SELECT `id`, `account_name` FROM `solar_acc_bank_accounts`').catch(() => [[]]);
+    const bankMap = new Map<string, string>((bankRows || []).map((b: any) => [b.id, b.account_name]));
+
+    const itemsByInv = new Map<string, any[]>();
+    for (const r of (itemRows || []) as any[]) {
+      const list = itemsByInv.get(r.invoice_id) || [];
+      list.push(this.mapVendorSalesItemRow(r));
+      itemsByInv.set(r.invoice_id, list);
+    }
+
+    const paymentsByInv = new Map<string, any[]>();
+    for (const r of (paymentRows || []) as any[]) {
+      const list = paymentsByInv.get(r.invoice_id) || [];
+      list.push(this.mapVendorSalesPaymentRow(r, bankMap));
+      paymentsByInv.set(r.invoice_id, list);
+    }
+
+    const data = invoiceRows.map((row: any) =>
+      this.mapVendorSalesInvoiceRow(
+        row,
+        itemsByInv.get(row.id) || [],
+        paymentsByInv.get(row.id) || [],
+        bankMap
+      )
+    );
+
+    return {
+      data,
+      pagination: {
+        page: safePage,
+        limit,
+        total,
+        totalPages,
+        hasMore: offset + data.length < total
+      }
+    };
   }
 
   public async getVendorSalesInvoiceById(id: string): Promise<any | null> {

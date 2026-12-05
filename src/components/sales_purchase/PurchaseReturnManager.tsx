@@ -23,6 +23,7 @@ import {
   Printer,
   Loader2
 } from 'lucide-react';
+import { SearchablePurchaseOrderSelect } from '../common/SearchablePurchaseOrderSelect';
 
 const round2 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
 const round3 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 1000) / 1000;
@@ -67,6 +68,7 @@ export const PurchaseReturnManager: React.FC = () => {
   // Form state
   const today = new Date().toISOString().slice(0, 10);
   const [selectedPoId, setSelectedPoId] = useState('');
+  const [selectedPoRecord, setSelectedPoRecord] = useState<PurchaseOrder | null>(null);
   const [returnDate, setReturnDate] = useState(today);
   const [reason, setReason] = useState('Damaged / Defective Supply');
   const [warehouseId, setWarehouseId] = useState('');
@@ -115,18 +117,14 @@ export const PurchaseReturnManager: React.FC = () => {
     return () => window.removeEventListener('solarpulse_storage_updated', onUpdated);
   }, []);
 
-  const eligiblePOs = useMemo(() => {
-    return purchaseOrders.filter(po => {
-      const st = String(po.status || '').toUpperCase();
-      if (st === 'DRAFT' || st === 'CANCELLED') return false;
-      const remainingReturnableValue = round2(Math.max(0, Number(po.totalAmount || 0) - Number(po.returnedAmount || 0)));
-      return remainingReturnableValue > 0.01;
-    });
-  }, [purchaseOrders]);
-
   const selectedPO = useMemo<PurchaseOrder | null>(
-    () => (selectedPoId ? purchaseOrders.find(p => p.id === selectedPoId) || null : null),
-    [selectedPoId, purchaseOrders]
+    () =>
+      selectedPoId
+        ? (selectedPoRecord?.id === selectedPoId
+            ? selectedPoRecord
+            : purchaseOrders.find(p => p.id === selectedPoId) || null)
+        : null,
+    [selectedPoId, selectedPoRecord, purchaseOrders]
   );
 
   const poMeta = useMemo(() => {
@@ -144,8 +142,11 @@ export const PurchaseReturnManager: React.FC = () => {
   }, [selectedPO]);
 
   const buildDraftLinesForPO = useCallback(
-    (poId: string) => {
-      const po = purchaseOrders.find(p => p.id === poId);
+    (poId: string, poOverride?: PurchaseOrder | null) => {
+      const po =
+        poOverride ||
+        (selectedPoRecord?.id === poId ? selectedPoRecord : undefined) ||
+        purchaseOrders.find(p => p.id === poId);
       if (!po) {
         setDraftLines([]);
         return;
@@ -200,7 +201,7 @@ export const PurchaseReturnManager: React.FC = () => {
       });
       setDraftLines(lines);
     },
-    [purchaseOrders, returnsList]
+    [purchaseOrders, returnsList, selectedPoRecord]
   );
 
   const handleOpenCreate = () => {
@@ -216,20 +217,22 @@ export const PurchaseReturnManager: React.FC = () => {
     const primaryBank = bankAccounts.find(b => b.isPrimary) || bankAccounts[0];
     if (primaryBank) setBankAccountId(primaryBank.id);
     setSelectedPoId('');
+    setSelectedPoRecord(null);
     setDraftLines([]);
     setIsCreateOpen(true);
   };
 
-  const handlePoChange = (poId: string) => {
+  const handlePoChange = (po: PurchaseOrder | null) => {
+    const poId = po?.id || '';
     setSelectedPoId(poId);
+    setSelectedPoRecord(po);
     setFormError('');
     setSettlementMode('DEBIT_NOTE');
     setRefundAmount(0);
-    const po = purchaseOrders.find(p => p.id === poId);
     if (po?.bankAccountId && bankAccounts.some(b => b.id === po.bankAccountId)) {
       setBankAccountId(po.bankAccountId);
     }
-    buildDraftLinesForPO(poId);
+    buildDraftLinesForPO(poId, po);
   };
 
   const computedSummary = useMemo(() => {
@@ -619,19 +622,13 @@ export const PurchaseReturnManager: React.FC = () => {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-bold text-slate-700 mb-1">Source Purchase Order *</label>
-                  <select
-                    required
+                  <SearchablePurchaseOrderSelect
+                    id="purchase-return-source-po"
                     value={selectedPoId}
-                    onChange={e => handlePoChange(e.target.value)}
-                    className="w-full px-3 py-2 text-xs bg-white border border-slate-300 rounded-xl"
-                  >
-                    <option value="">-- Select Eligible Purchase Order --</option>
-                    {eligiblePOs.map(po => (
-                      <option key={po.id} value={po.id}>
-                        {po.purchaseNumber} — {po.vendorName} (Total: {formatINR(po.totalAmount)}, Net Paid: {formatINR(Math.max(0, Number(po.paidAmount || 0) - Number(po.refundedAmount || 0)))})
-                      </option>
-                    ))}
-                  </select>
+                    selectedOrder={selectedPoRecord}
+                    orders={purchaseOrders}
+                    onChange={handlePoChange}
+                  />
                 </div>
 
                 <div>
