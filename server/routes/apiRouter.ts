@@ -2392,8 +2392,43 @@ apiRouter.delete('/vendors/:id', async (req: Request, res: Response) => {
 });
 
 // Purchase Orders
-apiRouter.get('/purchase-orders', async (_req: Request, res: Response) => {
+apiRouter.get(['/purchase-orders', '/purchase-orders/'], async (req: Request, res: Response) => {
   try {
+    const isPaginated =
+      req.query.page !== undefined ||
+      req.query.limit !== undefined ||
+      req.query.paginated === '1' ||
+      req.query.export === '1';
+
+    if (isPaginated) {
+      const actor = (req as any).user;
+      if (!actor) {
+        return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
+      }
+      if (isCustomerUser(actor)) {
+        return res.status(403).json({ success: false, error: 'Forbidden: Customers cannot access purchase orders.' });
+      }
+      const result = await dbManager.getPurchaseOrdersPaginated({
+        page: req.query.page !== undefined ? Number(req.query.page) : 1,
+        limit: req.query.limit !== undefined ? Number(req.query.limit) : 10,
+        q: typeof req.query.q === 'string' ? req.query.q : '',
+        status: typeof req.query.status === 'string' ? req.query.status : 'ALL',
+        fromDate: typeof req.query.fromDate === 'string' ? req.query.fromDate : '',
+        toDate: typeof req.query.toDate === 'string' ? req.query.toDate : '',
+        warehouseId: typeof req.query.warehouseId === 'string' ? req.query.warehouseId : 'ALL',
+        sortBy: typeof req.query.sortBy === 'string' ? req.query.sortBy : 'createdAt',
+        sortDir: typeof req.query.sortDir === 'string' ? req.query.sortDir : 'DESC',
+        forExport: req.query.export === '1'
+      });
+      return res.json({
+        success: true,
+        count: result.data.length,
+        data: result.data,
+        pagination: result.pagination,
+        summary: result.summary
+      });
+    }
+
     const items = await dbManager.getPurchaseOrders();
     res.json({ success: true, count: items.length, data: items });
   } catch (err: any) {

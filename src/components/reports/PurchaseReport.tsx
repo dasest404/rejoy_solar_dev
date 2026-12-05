@@ -1,11 +1,23 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState, useEffect } from 'react';
 import { PurchaseOrder } from '../../types/solar';
 import { ReportFilterState, ReportCategoryMeta } from '../../types/reports';
 import { exportToCSV } from '../../services/exportImport';
 import { storageService } from '../../services/storage';
 import { useApp } from '../../context/AppContext';
 import { ReportFilterBar } from './ReportFilterBar';
-import { ShoppingCart, PackageCheck, Clock, Percent, Building2, Warehouse as WarehouseIcon } from 'lucide-react';
+import { DataTablePagination } from '../common/DataTablePagination';
+import {
+  ShoppingCart,
+  PackageCheck,
+  Clock,
+  Percent,
+  Building2,
+  Warehouse as WarehouseIcon,
+  Loader2,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown
+} from 'lucide-react';
 import {
   ResponsiveContainer,
   PieChart,
@@ -29,7 +41,7 @@ const CHART_COLORS = [
 ];
 
 interface PurchaseReportProps {
-  orders: PurchaseOrder[];
+  orders?: PurchaseOrder[];
   filters: ReportFilterState;
   onFilterChange: (updated: Partial<ReportFilterState>) => void;
   onFilterReset: () => void;
@@ -38,7 +50,6 @@ interface PurchaseReportProps {
 }
 
 export const PurchaseReport: React.FC<PurchaseReportProps> = ({
-  orders,
   filters,
   onFilterChange,
   onFilterReset,
@@ -48,86 +59,172 @@ export const PurchaseReport: React.FC<PurchaseReportProps> = ({
   const { refreshTrigger } = useApp();
   const warehouses = useMemo(() => storageService.getWarehouses(), [refreshTrigger]);
 
-  const filteredOrders = useMemo(() => {
-    return orders.filter(po => {
-      // Date filter
-      if (filters.fromDate && po.purchaseDate < filters.fromDate) return false;
-      if (filters.toDate && po.purchaseDate > filters.toDate) return false;
+  const [page, setPage] = useState<number>(1);
+  const [limit, setLimit] = useState<number>(10);
+  const [debouncedName, setDebouncedName] = useState<string>(filters.name || '');
+  const [sortBy, setSortBy] = useState<'createdAt' | 'poNumber' | 'vendorName' | 'purchaseDate' | 'totalAmount' | 'status'>('purchaseDate');
+  const [sortDir, setSortDir] = useState<'ASC' | 'DESC'>('DESC');
 
-      // Name filter
-      if (filters.name.trim()) {
-        const query = filters.name.toLowerCase();
-        const matchesVendor = po.vendorName.toLowerCase().includes(query);
-        const matchesNumber = po.purchaseNumber.toLowerCase().includes(query);
-        const matchesProject = (po.projectTitle || '').toLowerCase().includes(query);
-        const matchesWarehouse = (po.warehouseName || '').toLowerCase().includes(query);
-        if (!matchesVendor && !matchesNumber && !matchesProject && !matchesWarehouse) return false;
-      }
+  const [pageOrders, setPageOrders] = useState<PurchaseOrder[]>([]);
+  const [pagination, setPagination] = useState({
+    page: 1,
+    limit: 10,
+    total: 0,
+    totalPages: 1,
+    hasMore: false
+  });
+  const [summary, setSummary] = useState({
+    overallTotal: 0,
+    filteredTotalPurchases: 0,
+    totalTaxAmount: 0,
+    receivedOrders: 0,
+    pendingInbound: 0,
+    vendorSpendShare: [] as { name: string; value: number }[]
+  });
+  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [loadError, setLoadError] = useState<string>('');
+  const [reloadTick, setReloadTick] = useState<number>(0);
 
-      // Warehouse facility filter
-      if (filters.warehouseId && filters.warehouseId !== 'ALL') {
-        if (po.warehouseId !== filters.warehouseId) return false;
-      }
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedName(filters.name || '');
+    }, 250);
+    return () => clearTimeout(t);
+  }, [filters.name]);
 
-      // Status filter
-      if (filters.status && filters.status !== 'ALL') {
-        if (po.status !== filters.status && po.paymentStatus !== filters.status) return false;
-      }
+  // Reset to page 1 whenever filters change
+  useEffect(() => {
+    setPage(1);
+  }, [filters.fromDate, filters.toDate, debouncedName, filters.status, filters.warehouseId]);
 
-      return true;
-    });
-  }, [orders, filters]);
+  useEffect(() => {
+    let cancelled = false;
+    setIsLoading(true);
+    setLoadError('');
 
-  // Aggregate KPIs
-  const totalPurchaseValue = filteredOrders.reduce((sum, po) => sum + (po.totalAmount || 0), 0);
-  const totalInputTaxCredit = filteredOrders.reduce((sum, po) => sum + (po.taxAmount || 0), 0);
-  const receivedOrders = filteredOrders.filter(po => po.status === 'RECEIVED').length;
-  const pendingDelivery = filteredOrders.filter(po => po.status === 'ORDERED' || po.status === 'PARTIALLY_RECEIVED' || po.status === 'DRAFT').length;
+    storageService
+      .fetchPurchaseOrdersPageAsync({
+        page,
+        limit,
+        q: debouncedName,
+        status: filters.status || 'ALL',
+        fromDate: filters.fromDate || '',
+        toDate: filters.toDate || '',
+        warehouseId: filters.warehouseId || 'ALL',
+        sortBy,
+        sortDir
+      })
+      .then(res => {
+        if (cancelled) return;
+        setPageOrders(res.data || []);
+        setPagination(res.pagination);
+        if (res.pagination?.page && res.pagination.page !== page) {
+          setPage(res.pagination.page);
+        }
+        setSummary({
+          overallTotal: Number(res.summary?.overallTotal || 0),
+          filteredTotalPurchases: Number(res.summary?.filteredTotalPurchases || 0),
+          totalTaxAmount: Number(res.summary?.totalTaxAmount || 0),
+          receivedOrders: Number(res.summary?.receivedOrders || 0),
+          pendingInbound: Number(res.summary?.pendingInbound || 0),
+          vendorSpendShare: Array.isArray(res.summary?.vendorSpendShare) ? res.summary.vendorSpendShare : []
+        });
+      })
+      .catch(err => {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : 'Failed to load purchase orders report.';
+        setLoadError(msg);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoading(false);
+      });
 
-  // Chart data by Vendor: Vendor Spend Share
-  const vendorSpendShare = useMemo(() => {
-    const map: Record<string, number> = {};
-    filteredOrders.forEach(po => {
-      const v = po.vendorName || 'General Vendor';
-      map[v] = (map[v] || 0) + (po.totalAmount || 0);
-    });
-    return Object.entries(map)
-      .map(([name, value]) => ({ name, value }))
-      .filter(d => d.value > 0)
-      .sort((a, b) => b.value - a.value);
-  }, [filteredOrders]);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    page,
+    limit,
+    debouncedName,
+    filters.status,
+    filters.fromDate,
+    filters.toDate,
+    filters.warehouseId,
+    sortBy,
+    sortDir,
+    refreshTrigger,
+    reloadTick
+  ]);
 
-  const handleExportCSV = () => {
-    const headers = [
-      'PO Number',
-      'Order Date',
-      'Vendor Name',
-      'Destination Warehouse',
-      'Linked Project',
-      'Item Count',
-      'Subtotal (INR)',
-      'GST Tax (INR)',
-      'Total Amount (INR)',
-      'PO Status',
-      'Payment Status',
-      'Delivery Date'
-    ];
-    const rows = filteredOrders.map(po => [
-      po.purchaseNumber,
-      po.purchaseDate,
-      po.vendorName,
-      po.warehouseName || 'Central Solar Logistics Hub',
-      po.projectTitle || 'General Inventory',
-      po.items ? po.items.length : 0,
-      po.subtotal,
-      po.taxAmount,
-      po.totalAmount,
-      po.status,
-      po.paymentStatus,
-      po.expectedDeliveryDate || po.receivedDate || 'N/A'
-    ]);
-    exportToCSV(`SolarPulse_Purchase_Report_${new Date().toISOString().slice(0, 10)}`, headers, rows);
-    showToast('Purchase report exported to CSV', 'success');
+  const handleSort = (col: 'poNumber' | 'vendorName' | 'purchaseDate' | 'totalAmount' | 'status') => {
+    setPage(1);
+    if (sortBy === col) {
+      setSortDir(prev => (prev === 'ASC' ? 'DESC' : 'ASC'));
+    } else {
+      setSortBy(col);
+      setSortDir(col === 'vendorName' || col === 'poNumber' ? 'ASC' : 'DESC');
+    }
+  };
+
+  const renderSortIcon = (col: 'poNumber' | 'vendorName' | 'purchaseDate' | 'totalAmount' | 'status') => {
+    if (sortBy !== col) return <ArrowUpDown className="w-3 h-3 text-slate-400 opacity-70" />;
+    return sortDir === 'ASC'
+      ? <ArrowUp className="w-3 h-3 text-amber-600" />
+      : <ArrowDown className="w-3 h-3 text-amber-600" />;
+  };
+
+  const handleExportCSV = async () => {
+    if (isExporting) return;
+    setIsExporting(true);
+    try {
+      const exportRes = await storageService.fetchPurchaseOrdersPageAsync({
+        page: 1,
+        limit: 5000,
+        q: debouncedName,
+        status: filters.status || 'ALL',
+        fromDate: filters.fromDate || '',
+        toDate: filters.toDate || '',
+        warehouseId: filters.warehouseId || 'ALL',
+        sortBy,
+        sortDir,
+        forExport: true
+      });
+      const exportRows = exportRes.data || [];
+      const headers = [
+        'PO Number',
+        'Order Date',
+        'Vendor Name',
+        'Destination Warehouse',
+        'Item Count',
+        'Subtotal (INR)',
+        'GST Tax (INR)',
+        'Total Amount (INR)',
+        'PO Status',
+        'Payment Status',
+        'Delivery Date'
+      ];
+      const rows = exportRows.map(po => [
+        po.purchaseNumber,
+        po.purchaseDate,
+        po.vendorName,
+        po.warehouseName || 'Central Solar Logistics Hub',
+        po.items ? po.items.length : 0,
+        po.subtotal,
+        po.taxAmount,
+        po.totalAmount,
+        po.status,
+        po.paymentStatus,
+        po.expectedDeliveryDate || po.receivedDate || 'N/A'
+      ]);
+      exportToCSV(`SolarPulse_Purchase_Report_${new Date().toISOString().slice(0, 10)}`, headers, rows);
+      showToast(`Exported ${exportRows.length} purchase orders to CSV`, 'success');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to export purchase report';
+      showToast(msg, 'error');
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   const getStatusBadge = (status: PurchaseOrder['status']) => {
@@ -156,8 +253,8 @@ export const PurchaseReport: React.FC<PurchaseReportProps> = ({
         onExportCSV={handleExportCSV}
         onPrint={() => window.print()}
         categoryMeta={meta}
-        totalCount={orders.length}
-        filteredCount={filteredOrders.length}
+        totalCount={summary.overallTotal}
+        filteredCount={pagination.total}
         showWarehouseFilter={true}
         warehouses={warehouses}
       />
@@ -172,9 +269,9 @@ export const PurchaseReport: React.FC<PurchaseReportProps> = ({
             </span>
           </div>
           <div className="text-2xl font-black text-slate-900 mt-2">
-            ₹{totalPurchaseValue.toLocaleString('en-IN')}
+            ₹{summary.filteredTotalPurchases.toLocaleString('en-IN')}
           </div>
-          <p className="text-[11px] text-slate-500 mt-0.5">Across {filteredOrders.length} purchase orders</p>
+          <p className="text-[11px] text-slate-500 mt-0.5">Across {pagination.total} purchase orders</p>
         </div>
 
         <div className="bg-white p-5 rounded-2xl border border-slate-200/80 shadow-2xs">
@@ -185,7 +282,7 @@ export const PurchaseReport: React.FC<PurchaseReportProps> = ({
             </span>
           </div>
           <div className="text-2xl font-black text-emerald-700 mt-2">
-            {receivedOrders} Orders
+            {summary.receivedOrders} Orders
           </div>
           <p className="text-[11px] text-slate-500 mt-0.5">Stock successfully added to warehouse</p>
         </div>
@@ -198,7 +295,7 @@ export const PurchaseReport: React.FC<PurchaseReportProps> = ({
             </span>
           </div>
           <div className="text-2xl font-black text-blue-700 mt-2">
-            {pendingDelivery} Orders
+            {summary.pendingInbound} Orders
           </div>
           <p className="text-[11px] text-slate-500 mt-0.5">Drafted or issued to manufacturers</p>
         </div>
@@ -211,14 +308,14 @@ export const PurchaseReport: React.FC<PurchaseReportProps> = ({
             </span>
           </div>
           <div className="text-2xl font-black text-purple-700 mt-2">
-            ₹{totalInputTaxCredit.toLocaleString('en-IN')}
+            ₹{summary.totalTaxAmount.toLocaleString('en-IN')}
           </div>
           <p className="text-[11px] text-slate-500 mt-0.5">Eligible for GST portal set-off</p>
         </div>
       </div>
 
       {/* Donut Chart: Vendor Spend Share */}
-      {vendorSpendShare.length > 0 && (
+      {summary.vendorSpendShare.length > 0 && (
         <div className="bg-white rounded-2xl p-5 border border-slate-200/80 shadow-2xs">
           <h3 className="text-sm font-bold text-slate-900 mb-1">Vendor Procurement Spend Share</h3>
           <p className="text-xs text-slate-500 mb-4">Proportion of procurement spend allocated across equipment and service vendors</p>
@@ -226,7 +323,7 @@ export const PurchaseReport: React.FC<PurchaseReportProps> = ({
             <ResponsiveContainer width="100%" height="100%">
               <PieChart>
                 <Pie
-                  data={vendorSpendShare}
+                  data={summary.vendorSpendShare}
                   cx="50%"
                   cy="50%"
                   innerRadius={60}
@@ -234,7 +331,7 @@ export const PurchaseReport: React.FC<PurchaseReportProps> = ({
                   paddingAngle={3}
                   dataKey="value"
                 >
-                  {vendorSpendShare.map((_, index) => (
+                  {summary.vendorSpendShare.map((_, index) => (
                     <Cell key={`cell-${index}`} fill={CHART_COLORS[index % CHART_COLORS.length]} />
                   ))}
                 </Pie>
@@ -251,34 +348,99 @@ export const PurchaseReport: React.FC<PurchaseReportProps> = ({
 
       {/* PO Table */}
       <div className="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-slate-100 flex items-center justify-between">
+        <div className="p-4 sm:p-5 border-b border-slate-100 flex items-center justify-between gap-3">
           <div>
             <h3 className="text-sm font-bold text-slate-900">Purchase Orders Register</h3>
             <p className="text-xs text-slate-500 mt-0.5">Procurement transactions with manufacturers & suppliers</p>
           </div>
-          <span className="text-xs font-semibold px-2.5 py-1 bg-slate-100 text-slate-700 rounded-lg">
-            {filteredOrders.length} Orders
+          <span className="text-xs font-semibold px-2.5 py-1 bg-slate-100 text-slate-700 rounded-lg whitespace-nowrap">
+            {pagination.total} Orders
           </span>
         </div>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse">
+        {loadError && (
+          <div className="px-4 py-2.5 bg-rose-50 border-b border-rose-200 text-xs text-rose-700 flex items-center justify-between gap-2">
+            <span>{loadError}</span>
+            <button
+              type="button"
+              onClick={() => setReloadTick(t => t + 1)}
+              className="font-bold underline cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        <div className="overflow-x-auto lg:overflow-x-visible">
+          <table className="w-full table-auto text-left border-collapse">
             <thead>
-              <tr className="bg-slate-50/80 text-[11px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200/60">
-                <th className="py-3 px-4">PO #</th>
-                <th className="py-3 px-4">Date</th>
-                <th className="py-3 px-4">Vendor Name</th>
-                <th className="py-3 px-4">Destination Facility</th>
-                <th className="py-3 px-4 text-center">Items</th>
-                <th className="py-3 px-4 text-right">Subtotal</th>
-                <th className="py-3 px-4 text-right">GST (Tax)</th>
-                <th className="py-3 px-4 text-right">Total Amount</th>
-                <th className="py-3 px-4 text-center">Order Status</th>
-                <th className="py-3 px-4 text-center">Payment</th>
+              <tr className="bg-slate-50/80 text-[10px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200/60">
+                <th className="py-2.5 px-2 w-[11%]">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('poNumber')}
+                    className="inline-flex items-center gap-1 hover:text-slate-800 cursor-pointer"
+                  >
+                    <span>PO #</span>
+                    {renderSortIcon('poNumber')}
+                  </button>
+                </th>
+                <th className="py-2.5 px-2 w-[10%] whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('purchaseDate')}
+                    className="inline-flex items-center gap-1 hover:text-slate-800 cursor-pointer"
+                  >
+                    <span>Date</span>
+                    {renderSortIcon('purchaseDate')}
+                  </button>
+                </th>
+                <th className="py-2.5 px-2 w-[16%]">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('vendorName')}
+                    className="inline-flex items-center gap-1 hover:text-slate-800 cursor-pointer"
+                  >
+                    <span>Vendor Name</span>
+                    {renderSortIcon('vendorName')}
+                  </button>
+                </th>
+                <th className="py-2.5 px-2 w-[15%]">Facility</th>
+                <th className="py-2.5 px-1.5 w-[5%] text-center">Items</th>
+                <th className="py-2.5 px-2 w-[9%] text-right">Subtotal</th>
+                <th className="py-2.5 px-2 w-[8%] text-right">GST</th>
+                <th className="py-2.5 px-2 w-[10%] text-right">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('totalAmount')}
+                    className="inline-flex items-center justify-end gap-1 hover:text-slate-800 cursor-pointer ml-auto"
+                  >
+                    <span>Total</span>
+                    {renderSortIcon('totalAmount')}
+                  </button>
+                </th>
+                <th className="py-2.5 px-1.5 w-[9%] text-center">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('status')}
+                    className="inline-flex items-center justify-center gap-1 hover:text-slate-800 cursor-pointer"
+                  >
+                    <span>Status</span>
+                    {renderSortIcon('status')}
+                  </button>
+                </th>
+                <th className="py-2.5 px-2 w-[7%] text-center">Payment</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 text-xs text-slate-700">
-              {filteredOrders.length === 0 ? (
+            <tbody className="divide-y divide-slate-100 text-[11px] text-slate-700">
+              {isLoading && pageOrders.length === 0 ? (
+                <tr>
+                  <td colSpan={10} className="py-12 text-center text-slate-400">
+                    <Loader2 className="w-6 h-6 animate-spin text-amber-500 mx-auto mb-2" />
+                    <p className="font-semibold text-slate-600">Loading purchase orders...</p>
+                  </td>
+                </tr>
+              ) : pageOrders.length === 0 ? (
                 <tr>
                   <td colSpan={10} className="py-12 text-center text-slate-400">
                     <Building2 className="w-8 h-8 mx-auto mb-2 text-slate-300" />
@@ -287,48 +449,43 @@ export const PurchaseReport: React.FC<PurchaseReportProps> = ({
                   </td>
                 </tr>
               ) : (
-                filteredOrders.map(po => (
-                  <tr key={po.id} className="hover:bg-slate-50/60 transition-colors">
-                    <td className="py-3.5 px-4 font-bold text-slate-900 whitespace-nowrap">
+                pageOrders.map(po => (
+                  <tr key={po.id} className="hover:bg-slate-50/60 transition-colors align-top">
+                    <td className="py-2.5 px-2 font-bold text-slate-900 whitespace-nowrap font-mono">
                       {po.purchaseNumber}
                     </td>
-                    <td className="py-3.5 px-4 whitespace-nowrap text-slate-600">{po.purchaseDate}</td>
-                    <td className="py-3.5 px-4 font-medium text-slate-900">{po.vendorName}</td>
-                    <td className="py-3.5 px-4 text-slate-700">
-                      <div className="flex items-center gap-1.5 font-medium text-slate-800">
-                        <WarehouseIcon className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                    <td className="py-2.5 px-2 whitespace-nowrap text-slate-600 font-mono">{po.purchaseDate}</td>
+                    <td className="py-2.5 px-2 font-medium text-slate-900 break-words leading-snug">{po.vendorName}</td>
+                    <td className="py-2.5 px-2 text-slate-700 break-words leading-snug">
+                      <div className="flex items-start gap-1 font-medium text-slate-800">
+                        <WarehouseIcon className="w-3 h-3 text-amber-600 shrink-0 mt-0.5" />
                         <span>{po.warehouseName || 'Central Solar Logistics Hub'}</span>
                       </div>
-                      {po.projectTitle && (
-                        <span className="block text-[10px] text-slate-400 truncate max-w-[160px]">
-                          Proj: {po.projectTitle}
-                        </span>
-                      )}
                     </td>
-                    <td className="py-3.5 px-4 text-center font-semibold text-slate-700">
+                    <td className="py-2.5 px-1.5 text-center font-semibold text-slate-700 tabular-nums">
                       {po.items ? po.items.length : 0}
                     </td>
-                    <td className="py-3.5 px-4 text-right font-mono text-slate-600">
+                    <td className="py-2.5 px-2 text-right font-mono text-slate-600 tabular-nums whitespace-nowrap">
                       ₹{po.subtotal.toLocaleString('en-IN')}
                     </td>
-                    <td className="py-3.5 px-4 text-right font-mono text-slate-500">
+                    <td className="py-2.5 px-2 text-right font-mono text-slate-500 tabular-nums whitespace-nowrap">
                       ₹{po.taxAmount.toLocaleString('en-IN')}
                     </td>
-                    <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                    <td className="py-2.5 px-2 text-right font-mono font-bold text-slate-900 tabular-nums whitespace-nowrap">
                       ₹{po.totalAmount.toLocaleString('en-IN')}
                     </td>
-                    <td className="py-3.5 px-4 text-center">
+                    <td className="py-2.5 px-1.5 text-center">
                       <span
-                        className={`inline-block px-2.5 py-1 rounded-md text-[10px] font-bold border ${getStatusBadge(
+                        className={`inline-block px-1.5 py-0.5 rounded-md text-[10px] font-bold border leading-tight ${getStatusBadge(
                           po.status
                         )}`}
                       >
-                        {po.status}
+                        {po.status === 'PARTIALLY_RECEIVED' ? 'PARTIAL' : po.status}
                       </span>
                     </td>
-                    <td className="py-3.5 px-4 text-center">
+                    <td className="py-2.5 px-2 text-center">
                       <span
-                        className={`inline-block px-2 py-0.5 rounded-sm text-[9px] font-bold uppercase tracking-wider ${
+                        className={`inline-block px-1.5 py-0.5 rounded-sm text-[9px] font-bold uppercase tracking-wider leading-tight ${
                           po.paymentStatus === 'PAID'
                             ? 'bg-emerald-100 text-emerald-800'
                             : po.paymentStatus === 'PARTIALLY_PAID'
@@ -336,7 +493,7 @@ export const PurchaseReport: React.FC<PurchaseReportProps> = ({
                             : 'bg-rose-100 text-rose-800'
                         }`}
                       >
-                        {po.paymentStatus.replace('_', ' ')}
+                        {(po.paymentStatus || 'UNPAID').replace(/_/g, ' ')}
                       </span>
                     </td>
                   </tr>
@@ -345,7 +502,22 @@ export const PurchaseReport: React.FC<PurchaseReportProps> = ({
             </tbody>
           </table>
         </div>
+
+        <DataTablePagination
+          page={pagination.page}
+          limit={limit}
+          total={pagination.total}
+          totalPages={pagination.totalPages}
+          loading={isLoading}
+          itemLabel="purchase orders"
+          onPageChange={nextPage => setPage(nextPage)}
+          onLimitChange={nextLimit => {
+            setLimit(nextLimit);
+            setPage(1);
+          }}
+        />
       </div>
     </div>
   );
 };
+

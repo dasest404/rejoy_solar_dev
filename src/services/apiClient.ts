@@ -1055,6 +1055,91 @@ class ApiClient {
     return (await this.handleResponse(res)) || [];
   }
 
+  async getPurchaseOrdersPaginated(params: {
+    page?: number;
+    limit?: number;
+    q?: string;
+    status?: string;
+    fromDate?: string;
+    toDate?: string;
+    warehouseId?: string;
+    sortBy?: string;
+    sortDir?: 'ASC' | 'DESC';
+    forExport?: boolean;
+  } = {}): Promise<{
+    data: any[];
+    pagination: {
+      page: number;
+      limit: number;
+      total: number;
+      totalPages: number;
+      hasMore: boolean;
+    };
+    summary: {
+      overallTotal: number;
+      totalPurchases: number;
+      filteredTotalPurchases: number;
+      totalTaxAmount: number;
+      pendingDeliveries: number;
+      partialDeliveries: number;
+      receivedOrders: number;
+      pendingInbound: number;
+      totalPendingPayment: number;
+      vendorSpendShare: { name: string; value: number }[];
+    };
+  }> {
+    const qs = new URLSearchParams();
+    qs.set('paginated', '1');
+    qs.set('page', String(params.page ?? 1));
+    qs.set('limit', String(params.limit ?? 10));
+    if (params.q !== undefined && params.q.trim() !== '') qs.set('q', params.q.trim());
+    if (params.status && params.status !== 'ALL') qs.set('status', params.status);
+    if (params.fromDate) qs.set('fromDate', params.fromDate);
+    if (params.toDate) qs.set('toDate', params.toDate);
+    if (params.warehouseId && params.warehouseId !== 'ALL') qs.set('warehouseId', params.warehouseId);
+    if (params.sortBy) qs.set('sortBy', params.sortBy);
+    if (params.sortDir) qs.set('sortDir', params.sortDir);
+    if (params.forExport) qs.set('export', '1');
+
+    const res = await this.request(`${this.baseUrl}/purchase-orders?${qs.toString()}`, {
+      headers: this.getAuthHeaders()
+    });
+    const text = await res.text().catch(() => '');
+    let json: any = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      json = null;
+    }
+    if (!res.ok || json?.success === false) {
+      const err = new Error(json?.error || json?.message || `Failed to load purchase orders (HTTP ${res.status})`);
+      (err as any).status = res.status;
+      throw err;
+    }
+
+    const rows = Array.isArray(json?.data) ? json.data : [];
+    const pg = json?.pagination || {
+      page: Number(params.page || 1),
+      limit: Number(params.limit || 10),
+      total: rows.length,
+      totalPages: 1,
+      hasMore: false
+    };
+    const summary = json?.summary || {
+      overallTotal: pg.total,
+      totalPurchases: 0,
+      filteredTotalPurchases: 0,
+      totalTaxAmount: 0,
+      pendingDeliveries: 0,
+      partialDeliveries: 0,
+      receivedOrders: 0,
+      pendingInbound: 0,
+      totalPendingPayment: 0,
+      vendorSpendShare: []
+    };
+    return { data: rows, pagination: pg, summary };
+  }
+
   async savePurchaseOrder(item: any): Promise<any> {
     const res = await this.request(`${this.baseUrl}/purchase-orders`, {
       method: 'POST',

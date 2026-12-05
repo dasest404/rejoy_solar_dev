@@ -6305,76 +6305,269 @@ class MySqlDatabaseManager {
     };
   }
 
+  private mapPurchaseOrderRow(r: any, bankMap: Map<string, string>): any {
+    const poDate = this.toSqlDate(r.po_date) || '';
+    const expDate = this.toSqlDate(r.expected_delivery_date) || '';
+    const payDue = this.toSqlDate(r.payment_due_date) || undefined;
+    const recDate = this.toSqlDate(r.received_date) || undefined;
+    const receipts = r.receipts_json ? JSON.parse(r.receipts_json) : [];
+    const totalAmount = roundCurrency(Number(r.total_amount) || 0);
+    const paidAmount = roundCurrency(Number(r.paid_amount) || 0);
+    const returnedAmount = roundCurrency(Number(r.returned_amount) || 0);
+    const refundedAmount = roundCurrency(Number(r.refunded_amount) || 0);
+    const netPaid = roundCurrency(Math.max(0, paidAmount - refundedAmount));
+    const balanceAmount = roundCurrency(
+      r.balance_amount !== undefined && r.balance_amount !== null && (paidAmount > 0 || returnedAmount > 0 || Number(r.balance_amount) > 0)
+        ? Math.max(0, Number(r.balance_amount))
+        : (String(r.payment_status || '').toUpperCase() === 'PAID' ? 0 : Math.max(0, totalAmount - returnedAmount - netPaid))
+    );
+    const billMeta = this.mapVendorBillsFromRow(r);
+    return {
+      id: r.id,
+      purchaseNumber: r.po_number,
+      poNumber: r.po_number,
+      vendorId: r.vendor_id,
+      vendorName: r.vendor_name,
+      projectId: r.project_id || '',
+      projectTitle: r.project_title || '',
+      warehouseId: r.warehouse_id || '',
+      warehouseName: r.warehouse_name || '',
+      purchaseDate: poDate,
+      orderDate: poDate,
+      poDate,
+      expectedDeliveryDate: expDate,
+      paymentDueDate: payDue,
+      invoiceReference: r.invoice_reference || '',
+      stockUpdated: Boolean(r.stock_updated),
+      receivedDate: recDate,
+      subtotal: Number(r.subtotal) || 0,
+      gstAmount: Number(r.gst_amount) || 0,
+      taxAmount: Number(r.gst_amount) || 0,
+      totalAmount,
+      grandTotal: totalAmount,
+      paidAmount,
+      returnedAmount,
+      refundedAmount,
+      balanceAmount,
+      bankAccountId: r.bank_account_id || '',
+      bankAccountName: r.bank_account_id ? (bankMap.get(r.bank_account_id) || '') : '',
+      status: r.status || 'ISSUED',
+      paymentStatus: r.payment_status || 'PENDING',
+      items: r.items_json ? JSON.parse(r.items_json) : [],
+      deliveryReceipts: receipts,
+      receipts,
+      vendorBills: billMeta.vendorBills,
+      vendorBillUrl: billMeta.vendorBillUrl,
+      vendorBillName: billMeta.vendorBillName,
+      vendorBillMimeType: billMeta.vendorBillMimeType,
+      vendorBillSize: billMeta.vendorBillSize,
+      vendorBillUploadedAt: billMeta.vendorBillUploadedAt,
+      notes: r.notes || '',
+      createdAt: r.created_at,
+      updatedAt: r.updated_at || r.created_at
+    };
+  }
+
   public async getPurchaseOrders(): Promise<any[]> {
     if (!this.isConnected) return this.getFallbackItems('purchase_orders');
     this.assertDbConnected();
     const [rows] = await this.pool!.query('SELECT * FROM `solar_purchase_orders` ORDER BY `created_at` DESC');
     const [bankRows]: any = await this.pool!.query('SELECT `id`, `account_name` FROM `solar_acc_bank_accounts`').catch(() => [[]]);
     const bankMap = new Map<string, string>((bankRows || []).map((b: any) => [b.id, b.account_name]));
-    const mapped = (rows as any[]).map(r => {
-      const poDate = this.toSqlDate(r.po_date) || '';
-      const expDate = this.toSqlDate(r.expected_delivery_date) || '';
-      const payDue = this.toSqlDate(r.payment_due_date) || undefined;
-      const recDate = this.toSqlDate(r.received_date) || undefined;
-      const receipts = r.receipts_json ? JSON.parse(r.receipts_json) : [];
-      const totalAmount = roundCurrency(Number(r.total_amount) || 0);
-      const paidAmount = roundCurrency(Number(r.paid_amount) || 0);
-      const returnedAmount = roundCurrency(Number(r.returned_amount) || 0);
-      const refundedAmount = roundCurrency(Number(r.refunded_amount) || 0);
-      const netPaid = roundCurrency(Math.max(0, paidAmount - refundedAmount));
-      const balanceAmount = roundCurrency(
-        r.balance_amount !== undefined && r.balance_amount !== null && (paidAmount > 0 || returnedAmount > 0 || Number(r.balance_amount) > 0)
-          ? Math.max(0, Number(r.balance_amount))
-          : (String(r.payment_status || '').toUpperCase() === 'PAID' ? 0 : Math.max(0, totalAmount - returnedAmount - netPaid))
-      );
-      const billMeta = this.mapVendorBillsFromRow(r);
-      return {
-        id: r.id,
-        purchaseNumber: r.po_number,
-        poNumber: r.po_number,
-        vendorId: r.vendor_id,
-        vendorName: r.vendor_name,
-        projectId: r.project_id || '',
-        projectTitle: r.project_title || '',
-        warehouseId: r.warehouse_id || '',
-        warehouseName: r.warehouse_name || '',
-        purchaseDate: poDate,
-        orderDate: poDate,
-        poDate,
-        expectedDeliveryDate: expDate,
-        paymentDueDate: payDue,
-        invoiceReference: r.invoice_reference || '',
-        stockUpdated: Boolean(r.stock_updated),
-        receivedDate: recDate,
-        subtotal: Number(r.subtotal) || 0,
-        gstAmount: Number(r.gst_amount) || 0,
-        taxAmount: Number(r.gst_amount) || 0,
-        totalAmount,
-        grandTotal: totalAmount,
-        paidAmount,
-        returnedAmount,
-        refundedAmount,
-        balanceAmount,
-        bankAccountId: r.bank_account_id || '',
-        bankAccountName: r.bank_account_id ? (bankMap.get(r.bank_account_id) || '') : '',
-        status: r.status || 'ISSUED',
-        paymentStatus: r.payment_status || 'PENDING',
-        items: r.items_json ? JSON.parse(r.items_json) : [],
-        deliveryReceipts: receipts,
-        receipts,
-        vendorBills: billMeta.vendorBills,
-        vendorBillUrl: billMeta.vendorBillUrl,
-        vendorBillName: billMeta.vendorBillName,
-        vendorBillMimeType: billMeta.vendorBillMimeType,
-        vendorBillSize: billMeta.vendorBillSize,
-        vendorBillUploadedAt: billMeta.vendorBillUploadedAt,
-        notes: r.notes || '',
-        createdAt: r.created_at,
-        updatedAt: r.updated_at || r.created_at
-      };
-    });
+    const mapped = (rows as any[]).map(r => this.mapPurchaseOrderRow(r, bankMap));
     this.setFallbackItems('purchase_orders', mapped);
     return mapped;
+  }
+
+  public async getPurchaseOrdersPaginated(params: {
+    page?: number;
+    limit?: number;
+    q?: string;
+    status?: string;
+    fromDate?: string;
+    toDate?: string;
+    warehouseId?: string;
+    sortBy?: string;
+    sortDir?: string;
+    forExport?: boolean;
+  } = {}): Promise<{
+    data: any[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+    summary: {
+      overallTotal: number;
+      totalPurchases: number;
+      filteredTotalPurchases: number;
+      totalTaxAmount: number;
+      pendingDeliveries: number;
+      partialDeliveries: number;
+      receivedOrders: number;
+      pendingInbound: number;
+      totalPendingPayment: number;
+      vendorSpendShare: { name: string; value: number }[];
+    };
+  }> {
+    this.assertDbConnected();
+    const requestedPage = Math.max(1, Math.floor(Number(params?.page) || 1));
+    const maxLimit = params?.forExport ? 5000 : 100;
+    const limit = Math.min(maxLimit, Math.max(1, Math.floor(Number(params?.limit) || 10)));
+
+    const whereClauses: string[] = [];
+    const queryParams: any[] = [];
+
+    const rawQ = String(params?.q || '').trim().toLowerCase();
+    if (rawQ) {
+      const likeTerm = `%${rawQ}%`;
+      whereClauses.push(
+        "(LOWER(COALESCE(`po_number`, '')) LIKE ? OR LOWER(COALESCE(`vendor_name`, '')) LIKE ? OR LOWER(COALESCE(`invoice_reference`, '')) LIKE ? OR LOWER(COALESCE(`warehouse_name`, '')) LIKE ? OR LOWER(COALESCE(`notes`, '')) LIKE ?)"
+      );
+      queryParams.push(likeTerm, likeTerm, likeTerm, likeTerm, likeTerm);
+    }
+
+    const rawStatus = String(params?.status || '').trim().toUpperCase();
+    if (rawStatus && rawStatus !== 'ALL') {
+      if (rawStatus === 'UNPAID' || rawStatus === 'PENDING') {
+        whereClauses.push("(UPPER(COALESCE(`payment_status`, '')) IN ('UNPAID', 'PENDING') OR UPPER(COALESCE(`status`, '')) = ?)");
+        queryParams.push(rawStatus);
+      } else if (rawStatus === 'PAID' || rawStatus === 'PARTIALLY_PAID') {
+        whereClauses.push("UPPER(COALESCE(`payment_status`, '')) = ?");
+        queryParams.push(rawStatus);
+      } else {
+        whereClauses.push("UPPER(COALESCE(`status`, '')) = ?");
+        queryParams.push(rawStatus);
+      }
+    }
+
+    const fromDate = String(params?.fromDate || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(fromDate)) {
+      whereClauses.push('`po_date` >= ?');
+      queryParams.push(fromDate);
+    }
+
+    const toDate = String(params?.toDate || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(toDate)) {
+      whereClauses.push('`po_date` <= ?');
+      queryParams.push(toDate);
+    }
+
+    const warehouseId = String(params?.warehouseId || '').trim();
+    if (warehouseId && warehouseId.toUpperCase() !== 'ALL') {
+      whereClauses.push('`warehouse_id` = ?');
+      queryParams.push(warehouseId);
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+
+    const sortDir = String(params?.sortDir || 'DESC').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
+    const sortBy = String(params?.sortBy || 'createdAt');
+    let orderBySql = `\`created_at\` ${sortDir}, \`id\` ${sortDir}`;
+    switch (sortBy) {
+      case 'poNumber':
+        orderBySql = `\`po_number\` ${sortDir}, \`created_at\` DESC, \`id\` DESC`;
+        break;
+      case 'vendorName':
+        orderBySql = `\`vendor_name\` ${sortDir}, \`created_at\` DESC, \`id\` DESC`;
+        break;
+      case 'purchaseDate':
+        orderBySql = `\`po_date\` ${sortDir}, \`created_at\` DESC, \`id\` DESC`;
+        break;
+      case 'totalAmount':
+        orderBySql = `\`total_amount\` ${sortDir}, \`created_at\` DESC, \`id\` DESC`;
+        break;
+      case 'status':
+        orderBySql = `\`status\` ${sortDir}, \`created_at\` DESC, \`id\` DESC`;
+        break;
+      default:
+        orderBySql = `\`created_at\` ${sortDir}, \`id\` ${sortDir}`;
+        break;
+    }
+
+    const [countRows]: any = await this.pool!.query(
+      `SELECT COUNT(*) AS total FROM \`solar_purchase_orders\` ${whereSql}`,
+      queryParams
+    );
+    const total = Number(countRows?.[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(requestedPage, totalPages);
+    const offset = (safePage - 1) * limit;
+
+    const [rows]: any = await this.pool!.query(
+      `SELECT * FROM \`solar_purchase_orders\` ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`,
+      [...queryParams, limit, offset]
+    );
+    const [bankRows]: any = await this.pool!.query('SELECT `id`, `account_name` FROM `solar_acc_bank_accounts`').catch(() => [[]]);
+    const bankMap = new Map<string, string>((bankRows || []).map((b: any) => [b.id, b.account_name]));
+    const data = ((rows as any[]) || []).map(r => this.mapPurchaseOrderRow(r, bankMap));
+
+    const [overallRows]: any = await this.pool!.query(
+      `SELECT
+        COUNT(*) AS overallTotal,
+        COALESCE(SUM(CASE WHEN UPPER(COALESCE(\`status\`, '')) <> 'CANCELLED' THEN COALESCE(\`total_amount\`, 0) ELSE 0 END), 0) AS totalPurchases,
+        COALESCE(SUM(CASE WHEN UPPER(COALESCE(\`status\`, '')) IN ('ORDERED', 'PARTIALLY_RECEIVED') THEN 1 ELSE 0 END), 0) AS pendingDeliveries,
+        COALESCE(SUM(CASE WHEN UPPER(COALESCE(\`status\`, '')) = 'PARTIALLY_RECEIVED' THEN 1 ELSE 0 END), 0) AS partialDeliveries,
+        COALESCE(SUM(CASE WHEN UPPER(COALESCE(\`status\`, '')) = 'RECEIVED' THEN 1 ELSE 0 END), 0) AS receivedOrders,
+        COALESCE(SUM(CASE
+          WHEN UPPER(COALESCE(\`status\`, '')) <> 'CANCELLED' THEN
+            CASE
+              WHEN \`balance_amount\` IS NOT NULL AND (COALESCE(\`paid_amount\`, 0) > 0 OR COALESCE(\`returned_amount\`, 0) > 0 OR \`balance_amount\` > 0)
+                THEN GREATEST(0, \`balance_amount\`)
+              WHEN UPPER(COALESCE(\`payment_status\`, '')) = 'PAID' THEN 0
+              ELSE GREATEST(0, COALESCE(\`total_amount\`, 0) - COALESCE(\`returned_amount\`, 0) - GREATEST(0, COALESCE(\`paid_amount\`, 0) - COALESCE(\`refunded_amount\`, 0)))
+            END
+          ELSE 0
+        END), 0) AS totalPendingPayment
+      FROM \`solar_purchase_orders\``
+    );
+
+    const [filteredAggRows]: any = await this.pool!.query(
+      `SELECT
+        COALESCE(SUM(COALESCE(\`total_amount\`, 0)), 0) AS filteredTotalPurchases,
+        COALESCE(SUM(COALESCE(\`gst_amount\`, 0)), 0) AS totalTaxAmount,
+        COALESCE(SUM(CASE WHEN UPPER(COALESCE(\`status\`, '')) = 'RECEIVED' THEN 1 ELSE 0 END), 0) AS filteredReceivedOrders,
+        COALESCE(SUM(CASE WHEN UPPER(COALESCE(\`status\`, '')) IN ('ORDERED', 'PARTIALLY_RECEIVED', 'DRAFT') THEN 1 ELSE 0 END), 0) AS pendingInbound
+      FROM \`solar_purchase_orders\` ${whereSql}`,
+      queryParams
+    );
+
+    const [vendorShareRows]: any = await this.pool!.query(
+      `SELECT
+        COALESCE(NULLIF(TRIM(\`vendor_name\`), ''), 'General Vendor') AS name,
+        COALESCE(SUM(COALESCE(\`total_amount\`, 0)), 0) AS value
+      FROM \`solar_purchase_orders\` ${whereSql}
+      GROUP BY COALESCE(NULLIF(TRIM(\`vendor_name\`), ''), 'General Vendor')
+      HAVING value > 0
+      ORDER BY value DESC
+      LIMIT 12`,
+      queryParams
+    );
+
+    const ov = overallRows?.[0] || {};
+    const fa = filteredAggRows?.[0] || {};
+
+    return {
+      data,
+      pagination: {
+        page: safePage,
+        limit,
+        total,
+        totalPages,
+        hasMore: offset + data.length < total
+      },
+      summary: {
+        overallTotal: Number(ov.overallTotal || 0),
+        totalPurchases: roundCurrency(Number(ov.totalPurchases || 0)),
+        filteredTotalPurchases: roundCurrency(Number(fa.filteredTotalPurchases || 0)),
+        totalTaxAmount: roundCurrency(Number(fa.totalTaxAmount || 0)),
+        pendingDeliveries: Number(ov.pendingDeliveries || 0),
+        partialDeliveries: Number(ov.partialDeliveries || 0),
+        receivedOrders: whereClauses.length > 0 ? Number(fa.filteredReceivedOrders || 0) : Number(ov.receivedOrders || 0),
+        pendingInbound: Number(fa.pendingInbound || 0),
+        totalPendingPayment: roundCurrency(Number(ov.totalPendingPayment || 0)),
+        vendorSpendShare: ((vendorShareRows as any[]) || []).map(v => ({
+          name: String(v.name || 'General Vendor'),
+          value: roundCurrency(Number(v.value || 0))
+        }))
+      }
+    };
   }
 
   public async savePurchaseOrder(item: any, actor?: any): Promise<any> {

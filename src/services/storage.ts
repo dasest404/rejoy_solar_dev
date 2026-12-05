@@ -3258,67 +3258,88 @@ class StorageService {
   // ==========================================
   // Purchase Entry & Purchase Orders
   // ==========================================
-  getPurchaseOrders(): PurchaseOrder[] {
-    const orders = this.get<PurchaseOrder[]>(STORAGE_KEYS.PURCHASE_ORDERS, initialPurchaseOrders);
-    return orders.map(order => {
-      const items: PurchaseLineItem[] = (order.items || []).map((item, idx) => {
-        const orderedQty = Math.max(0, roundStockInternal(Number(item.orderedQuantity ?? item.quantity ?? 0)));
-        let receivedQty = Math.max(0, roundStockInternal(Number(item.receivedQuantity ?? 0)));
-        if (item.receivedQuantity === undefined && (order.status === 'RECEIVED' || order.stockUpdated)) {
-          receivedQty = orderedQty;
-        }
-        const pendingQty = Math.max(0, roundStockInternal(Number(item.pendingQuantity ?? Math.max(0, orderedQty - receivedQty))));
-        const rejectedQty = Math.max(0, roundStockInternal(Number(item.rejectedQuantity ?? 0)));
-        const unitPrice = Math.max(0, Number(item.unitPrice || 0));
-        const taxPercent = Math.max(0, Number(item.taxPercent ?? item.taxRatePercent ?? 12));
-        const taxAmount = Math.round(((orderedQty * unitPrice * taxPercent) / 100) * 100) / 100;
-        const totalAmount = Math.round(((orderedQty * unitPrice) + taxAmount) * 100) / 100;
-
-        return {
-          ...item,
-          id: item.id || `poi-${order.id}-${idx}`,
-          orderedQuantity: orderedQty,
-          receivedQuantity: receivedQty,
-          pendingQuantity: pendingQty,
-          rejectedQuantity: rejectedQty,
-          unitPrice,
-          taxPercent,
-          taxAmount,
-          totalAmount,
-          quantity: orderedQty,
-          taxRatePercent: taxPercent,
-          totalPrice: totalAmount
-        };
-      });
-
-      const vendorBills: VendorBillAttachment[] = Array.isArray(order.vendorBills)
-        ? order.vendorBills
-        : order.vendorBillUrl
-        ? [
-            {
-              id: `bill-${order.id}-primary`,
-              fileName: order.vendorBillName || 'Vendor Bill',
-              fileUrl: order.vendorBillUrl,
-              mimeType: order.vendorBillMimeType || 'application/pdf',
-              fileSize: Number(order.vendorBillSize || 0),
-              uploadedAt: order.vendorBillUploadedAt || order.updatedAt || order.createdAt || ''
-            }
-          ]
-        : [];
-      const primaryBill = vendorBills[0];
+  public normalizePurchaseOrderRecord(order: PurchaseOrder): PurchaseOrder {
+    const items: PurchaseLineItem[] = (order.items || []).map((item, idx) => {
+      const orderedQty = Math.max(0, roundStockInternal(Number(item.orderedQuantity ?? item.quantity ?? 0)));
+      let receivedQty = Math.max(0, roundStockInternal(Number(item.receivedQuantity ?? 0)));
+      if (item.receivedQuantity === undefined && (order.status === 'RECEIVED' || order.stockUpdated)) {
+        receivedQty = orderedQty;
+      }
+      const pendingQty = Math.max(0, roundStockInternal(Number(item.pendingQuantity ?? Math.max(0, orderedQty - receivedQty))));
+      const rejectedQty = Math.max(0, roundStockInternal(Number(item.rejectedQuantity ?? 0)));
+      const unitPrice = Math.max(0, Number(item.unitPrice || 0));
+      const taxPercent = Math.max(0, Number(item.taxPercent ?? item.taxRatePercent ?? 12));
+      const taxAmount = Math.round(((orderedQty * unitPrice * taxPercent) / 100) * 100) / 100;
+      const totalAmount = Math.round(((orderedQty * unitPrice) + taxAmount) * 100) / 100;
 
       return {
-        ...order,
-        items,
-        deliveryReceipts: order.deliveryReceipts || [],
-        vendorBills,
-        vendorBillUrl: primaryBill?.fileUrl ?? order.vendorBillUrl,
-        vendorBillName: primaryBill?.fileName ?? order.vendorBillName,
-        vendorBillMimeType: primaryBill?.mimeType ?? order.vendorBillMimeType,
-        vendorBillSize: primaryBill?.fileSize ?? order.vendorBillSize,
-        vendorBillUploadedAt: primaryBill?.uploadedAt ?? order.vendorBillUploadedAt
+        ...item,
+        id: item.id || `poi-${order.id}-${idx}`,
+        orderedQuantity: orderedQty,
+        receivedQuantity: receivedQty,
+        pendingQuantity: pendingQty,
+        rejectedQuantity: rejectedQty,
+        unitPrice,
+        taxPercent,
+        taxAmount,
+        totalAmount,
+        quantity: orderedQty,
+        taxRatePercent: taxPercent,
+        totalPrice: totalAmount
       };
     });
+
+    const vendorBills: VendorBillAttachment[] = Array.isArray(order.vendorBills)
+      ? order.vendorBills
+      : order.vendorBillUrl
+      ? [
+          {
+            id: `bill-${order.id}-primary`,
+            fileName: order.vendorBillName || 'Vendor Bill',
+            fileUrl: order.vendorBillUrl,
+            mimeType: order.vendorBillMimeType || 'application/pdf',
+            fileSize: Number(order.vendorBillSize || 0),
+            uploadedAt: order.vendorBillUploadedAt || order.updatedAt || order.createdAt || ''
+          }
+        ]
+      : [];
+    const primaryBill = vendorBills[0];
+
+    return {
+      ...order,
+      items,
+      deliveryReceipts: order.deliveryReceipts || [],
+      vendorBills,
+      vendorBillUrl: primaryBill?.fileUrl ?? order.vendorBillUrl,
+      vendorBillName: primaryBill?.fileName ?? order.vendorBillName,
+      vendorBillMimeType: primaryBill?.mimeType ?? order.vendorBillMimeType,
+      vendorBillSize: primaryBill?.fileSize ?? order.vendorBillSize,
+      vendorBillUploadedAt: primaryBill?.uploadedAt ?? order.vendorBillUploadedAt
+    };
+  }
+
+  getPurchaseOrders(): PurchaseOrder[] {
+    const orders = this.get<PurchaseOrder[]>(STORAGE_KEYS.PURCHASE_ORDERS, initialPurchaseOrders);
+    return orders.map(order => this.normalizePurchaseOrderRecord(order));
+  }
+
+  async fetchPurchaseOrdersPageAsync(params: {
+    page?: number;
+    limit?: number;
+    q?: string;
+    status?: string;
+    fromDate?: string;
+    toDate?: string;
+    warehouseId?: string;
+    sortBy?: string;
+    sortDir?: 'ASC' | 'DESC';
+    forExport?: boolean;
+  } = {}) {
+    const res = await apiClient.getPurchaseOrdersPaginated(params);
+    return {
+      ...res,
+      data: (res.data || []).map((order: any) => this.normalizePurchaseOrderRecord(order as PurchaseOrder))
+    };
   }
 
   applyPurchaseOrderBillsUpdate(

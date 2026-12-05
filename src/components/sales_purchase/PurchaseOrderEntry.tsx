@@ -36,7 +36,10 @@ import {
   CreditCard,
   Landmark,
   Paperclip,
-  UserPlus
+  UserPlus,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown
 } from 'lucide-react';
 import { GoodsReceiptModal } from './purchase_order/GoodsReceiptModal';
 import { EditPurchaseOrderModal } from './purchase_order/EditPurchaseOrderModal';
@@ -46,13 +49,38 @@ import { SearchableVendorSelect } from '../common/SearchableVendorSelect';
 import { QuickVendorModal } from '../common/QuickVendorModal';
 import { SearchableProductSelect } from '../common/SearchableProductSelect';
 import { QuickProductModal } from '../common/QuickProductModal';
+import { DataTablePagination } from '../common/DataTablePagination';
 
 export const PurchaseOrderEntry: React.FC = () => {
   const { refreshTrigger, triggerRefresh, showToast } = useApp();
   const { currentUser } = useAuth();
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
+  const [page, setPage] = useState<number>(1);
+  const [limit, setLimit] = useState<number>(10);
+  const [sortBy, setSortBy] = useState<'createdAt' | 'poNumber' | 'vendorName' | 'purchaseDate' | 'totalAmount' | 'status'>('createdAt');
+  const [sortDir, setSortDir] = useState<'ASC' | 'DESC'>('DESC');
+  const [pageOrders, setPageOrders] = useState<PurchaseOrder[]>([]);
+  const [pagination, setPagination] = useState({
+    page: 1,
+    limit: 10,
+    total: 0,
+    totalPages: 1,
+    hasMore: false
+  });
+  const [summary, setSummary] = useState({
+    overallTotal: 0,
+    totalPurchases: 0,
+    pendingDeliveries: 0,
+    partialDeliveries: 0,
+    receivedOrders: 0,
+    totalPendingPayment: 0
+  });
+  const [isLoadingPage, setIsLoadingPage] = useState<boolean>(true);
+  const [pageError, setPageError] = useState<string>('');
+  const [listVersion, setListVersion] = useState<number>(0);
 
   // Modal states
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
@@ -181,50 +209,93 @@ export const PurchaseOrderEntry: React.FC = () => {
     return { total, paid, returned, refunded, netPaid, balance };
   };
 
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(prev => {
+        if (prev !== searchQuery) setPage(1);
+        return searchQuery;
+      });
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    let cancelled = false;
+    setIsLoadingPage(true);
+    setPageError('');
+
+    storageService
+      .fetchPurchaseOrdersPageAsync({
+        page,
+        limit,
+        q: debouncedSearch,
+        status: statusFilter,
+        sortBy,
+        sortDir
+      })
+      .then(res => {
+        if (cancelled) return;
+        setPageOrders(res.data || []);
+        setPagination(res.pagination);
+        if (res.pagination?.page && res.pagination.page !== page) {
+          setPage(res.pagination.page);
+        }
+        setSummary({
+          overallTotal: Number(res.summary?.overallTotal || 0),
+          totalPurchases: Number(res.summary?.totalPurchases || 0),
+          pendingDeliveries: Number(res.summary?.pendingDeliveries || 0),
+          partialDeliveries: Number(res.summary?.partialDeliveries || 0),
+          receivedOrders: Number(res.summary?.receivedOrders || 0),
+          totalPendingPayment: Number(res.summary?.totalPendingPayment || 0)
+        });
+      })
+      .catch(err => {
+        if (cancelled) return;
+        const msg = err instanceof Error ? err.message : 'Failed to load purchase orders from MySQL.';
+        setPageError(msg);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingPage(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [page, limit, debouncedSearch, statusFilter, sortBy, sortDir, refreshTrigger, syncTick, listVersion]);
+
   const viewingPO = useMemo(
-    () => (viewingPOId ? orders.find(o => o.id === viewingPOId) || null : null),
-    [orders, viewingPOId]
+    () => (viewingPOId ? pageOrders.find(o => o.id === viewingPOId) || orders.find(o => o.id === viewingPOId) || null : null),
+    [pageOrders, orders, viewingPOId]
   );
   const editingPO = useMemo(
-    () => (editingPOId ? orders.find(o => o.id === editingPOId) || null : null),
-    [orders, editingPOId]
+    () => (editingPOId ? pageOrders.find(o => o.id === editingPOId) || orders.find(o => o.id === editingPOId) || null : null),
+    [pageOrders, orders, editingPOId]
   );
   const receivingPO = useMemo(
-    () => (receivingPOId ? orders.find(o => o.id === receivingPOId) || null : null),
-    [orders, receivingPOId]
+    () => (receivingPOId ? pageOrders.find(o => o.id === receivingPOId) || orders.find(o => o.id === receivingPOId) || null : null),
+    [pageOrders, orders, receivingPOId]
   );
   const paymentPO = useMemo(
-    () => (paymentPOId ? orders.find(o => o.id === paymentPOId) || null : null),
-    [orders, paymentPOId]
+    () => (paymentPOId ? pageOrders.find(o => o.id === paymentPOId) || orders.find(o => o.id === paymentPOId) || null : null),
+    [pageOrders, orders, paymentPOId]
   );
 
-  const metrics = useMemo(() => {
-    const totalPurchases = round2(orders.filter(o => o.status !== 'CANCELLED').reduce((sum, o) => sum + Number(o.totalAmount || 0), 0));
-    const pendingDeliveries = orders.filter(o => o.status === 'ORDERED' || o.status === 'PARTIALLY_RECEIVED').length;
-    const partialDeliveries = orders.filter(o => o.status === 'PARTIALLY_RECEIVED').length;
-    const receivedOrders = orders.filter(o => o.status === 'RECEIVED').length;
-    const totalPendingPayment = round2(
-      orders
-        .filter(o => o.status !== 'CANCELLED')
-        .reduce((sum, o) => sum + getPOBalanceInfo(o).balance, 0)
-    );
+  const handleSort = (col: 'poNumber' | 'vendorName' | 'purchaseDate' | 'totalAmount' | 'status') => {
+    setPage(1);
+    if (sortBy === col) {
+      setSortDir(prev => (prev === 'ASC' ? 'DESC' : 'ASC'));
+    } else {
+      setSortBy(col);
+      setSortDir(col === 'vendorName' || col === 'poNumber' ? 'ASC' : 'DESC');
+    }
+  };
 
-    return { totalPurchases, pendingDeliveries, partialDeliveries, receivedOrders, totalPendingPayment };
-  }, [orders]);
-
-  const filteredOrders = useMemo(() => {
-    const q = (searchQuery || '').toLowerCase().trim();
-
-    return orders.filter(o => {
-      const matchesSearch =
-        !q ||
-        (o.purchaseNumber || '').toLowerCase().includes(q) ||
-        (o.vendorName || '').toLowerCase().includes(q) ||
-        ((o.projectTitle || '').toLowerCase().includes(q));
-      const matchesStatus = statusFilter === 'ALL' || o.status === statusFilter;
-      return matchesSearch && matchesStatus;
-    });
-  }, [orders, searchQuery, statusFilter]);
+  const renderSortIcon = (col: 'poNumber' | 'vendorName' | 'purchaseDate' | 'totalAmount' | 'status') => {
+    if (sortBy !== col) return <ArrowUpDown className="w-3 h-3 text-slate-400 opacity-70" />;
+    return sortDir === 'ASC'
+      ? <ArrowUp className="w-3 h-3 text-amber-600" />
+      : <ArrowDown className="w-3 h-3 text-amber-600" />;
+  };
 
   // When a product is chosen in line items builder
   const handleProductSelect = (prodId: string, overrideProduct?: ProductItem | null) => {
@@ -429,7 +500,7 @@ export const PurchaseOrderEntry: React.FC = () => {
 
     const newPO: PurchaseOrder & { paymentMode?: string; referenceNo?: string } = {
       id: draftPoId || `po-${Date.now()}`,
-      purchaseNumber: `PO-${new Date().getFullYear()}-${String(orders.length + 1).padStart(3, '0')}`,
+      purchaseNumber: `PO-${new Date().getFullYear()}-${String(Math.max(orders.length, summary.overallTotal) + 1).padStart(3, '0')}`,
       vendorId: formVendorId,
       vendorName: vendor?.name || 'Authorized Supplier',
       purchaseDate: formPurchaseDate,
@@ -472,6 +543,7 @@ export const PurchaseOrderEntry: React.FC = () => {
         if (latestBanks.length > 0) setBankAccounts(latestBanks);
       }
       triggerRefresh();
+      setListVersion(v => v + 1);
       showToast(`Purchase Order ${saved.purchaseNumber} submitted to ${saved.vendorName}`, 'success');
       setIsCreateModalOpen(false);
 
@@ -577,6 +649,7 @@ export const PurchaseOrderEntry: React.FC = () => {
       const latestBanks = await storageService.fetchAccountingBankAccountsAsync().catch(() => []);
       if (latestBanks.length > 0) setBankAccounts(latestBanks);
       triggerRefresh();
+      setListVersion(v => v + 1);
       showToast(
         `Recorded ₹${poPayAmount.toLocaleString('en-IN')} payment for ${updated?.purchaseNumber || updated?.poNumber || paymentPO.purchaseNumber} (${updated?.paymentStatus || 'PAID'}).`,
         'success'
@@ -602,6 +675,7 @@ export const PurchaseOrderEntry: React.FC = () => {
       if (paymentPOId === id) setPaymentPOId(null);
       setConfirmDeletePO(null);
       triggerRefresh();
+      setListVersion(v => v + 1);
       showToast(`Purchase Order ${poNum} deleted`, 'info');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to delete purchase order';
@@ -613,10 +687,12 @@ export const PurchaseOrderEntry: React.FC = () => {
 
   const handleOrderSavedFromModal = (_updated: PurchaseOrder) => {
     triggerRefresh();
+    setListVersion(v => v + 1);
   };
 
   const handleReceiptRecordedFromModal = (_updated: PurchaseOrder) => {
     triggerRefresh();
+    setListVersion(v => v + 1);
   };
 
   return (
@@ -633,10 +709,10 @@ export const PurchaseOrderEntry: React.FC = () => {
             </div>
           </div>
           <div className="text-xl font-bold text-slate-900 mt-2 font-mono">
-            ₹{metrics.totalPurchases.toLocaleString('en-IN')}
+            ₹{summary.totalPurchases.toLocaleString('en-IN')}
           </div>
           <span className="text-[11px] text-slate-400 mt-1 block">
-            Across {orders.length} orders
+            Across {summary.overallTotal} orders
           </span>
         </div>
 
@@ -650,10 +726,10 @@ export const PurchaseOrderEntry: React.FC = () => {
             </div>
           </div>
           <div className="text-xl font-bold text-blue-700 mt-2 font-mono">
-            {metrics.pendingDeliveries} Orders
+            {summary.pendingDeliveries} Orders
           </div>
           <span className="text-[11px] text-blue-600 font-semibold mt-1 block">
-            {metrics.partialDeliveries > 0 ? `${metrics.partialDeliveries} partially delivered` : 'Awaiting physical delivery'}
+            {summary.partialDeliveries > 0 ? `${summary.partialDeliveries} partially delivered` : 'Awaiting physical delivery'}
           </span>
         </div>
 
@@ -667,7 +743,7 @@ export const PurchaseOrderEntry: React.FC = () => {
             </div>
           </div>
           <div className="text-xl font-bold text-emerald-700 mt-2 font-mono">
-            {metrics.receivedOrders} Fully Received
+            {summary.receivedOrders} Fully Received
           </div>
           <span className="text-[11px] text-emerald-600 font-semibold mt-1 block">
             Physical stock updated on delivery
@@ -684,7 +760,7 @@ export const PurchaseOrderEntry: React.FC = () => {
             </div>
           </div>
           <div className="text-xl font-bold text-rose-700 mt-2 font-mono">
-            ₹{metrics.totalPendingPayment.toLocaleString('en-IN')}
+            ₹{summary.totalPendingPayment.toLocaleString('en-IN')}
           </div>
           <span className="text-[11px] text-slate-400 mt-1 block">
             Unpaid vendor balances
@@ -726,7 +802,7 @@ export const PurchaseOrderEntry: React.FC = () => {
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
           <input
             type="text"
-            placeholder="Search PO #, vendor, project..."
+            placeholder="Search PO #, vendor, ref, warehouse..."
             value={searchQuery}
             onChange={e => setSearchQuery(e.target.value)}
             className="w-full pl-9 pr-4 py-2 text-sm bg-white border border-slate-200 rounded-xl focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
@@ -737,8 +813,11 @@ export const PurchaseOrderEntry: React.FC = () => {
           {['ALL', 'ORDERED', 'PARTIALLY_RECEIVED', 'RECEIVED', 'DRAFT'].map(st => (
             <button
               key={st}
-              onClick={() => setStatusFilter(st)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
+              onClick={() => {
+                setStatusFilter(st);
+                setPage(1);
+              }}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors cursor-pointer ${
                 statusFilter === st
                   ? 'bg-slate-800 text-white'
                   : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'
@@ -752,233 +831,297 @@ export const PurchaseOrderEntry: React.FC = () => {
 
       {/* Orders Table */}
       <div className="bg-white rounded-2xl border border-slate-200/90 shadow-xs overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-xs">
-            <thead className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200">
+        {pageError && (
+          <div className="px-4 py-2.5 bg-rose-50 border-b border-rose-200 text-xs text-rose-700 flex items-center justify-between gap-2">
+            <span>{pageError}</span>
+            <button
+              type="button"
+              onClick={() => setListVersion(v => v + 1)}
+              className="font-bold underline cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+        <div className="overflow-x-auto lg:overflow-x-visible">
+          <table className="w-full table-auto text-left text-xs">
+            <thead className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200 text-[11px]">
               <tr>
-                <th className="p-3.5">PO Number</th>
-                <th className="p-3.5">Vendor</th>
-                <th className="p-3.5">Linked Project</th>
-                <th className="p-3.5">PO Date</th>
-                <th className="p-3.5">Delivery Progress</th>
-                <th className="p-3.5 text-right">Amount (₹)</th>
-                <th className="p-3.5 text-center">Status</th>
-                <th className="p-3.5 text-center">Physical Receipt Action</th>
-                <th className="p-3.5 text-right">Actions</th>
+                <th className="py-3 px-2.5 w-[13%]">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('poNumber')}
+                    className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer"
+                  >
+                    <span>PO Number</span>
+                    {renderSortIcon('poNumber')}
+                  </button>
+                </th>
+                <th className="py-3 px-2.5 w-[20%]">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('vendorName')}
+                    className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer"
+                  >
+                    <span>Vendor</span>
+                    {renderSortIcon('vendorName')}
+                  </button>
+                </th>
+                <th className="py-3 px-2 w-[10%] whitespace-nowrap">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('purchaseDate')}
+                    className="inline-flex items-center gap-1 hover:text-slate-900 cursor-pointer"
+                  >
+                    <span>PO Date</span>
+                    {renderSortIcon('purchaseDate')}
+                  </button>
+                </th>
+                <th className="py-3 px-2 w-[14%]">Delivery Progress</th>
+                <th className="py-3 px-2 w-[12%] text-right">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('totalAmount')}
+                    className="inline-flex items-center justify-end gap-1 hover:text-slate-900 cursor-pointer ml-auto"
+                  >
+                    <span>Amount (₹)</span>
+                    {renderSortIcon('totalAmount')}
+                  </button>
+                </th>
+                <th className="py-3 px-2 w-[11%] text-center">
+                  <button
+                    type="button"
+                    onClick={() => handleSort('status')}
+                    className="inline-flex items-center justify-center gap-1 hover:text-slate-900 cursor-pointer"
+                  >
+                    <span>Status</span>
+                    {renderSortIcon('status')}
+                  </button>
+                </th>
+                <th className="py-3 px-2 w-[11%] text-center">Receipt Action</th>
+                <th className="py-3 px-2.5 w-[9%] text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {filteredOrders.map(order => {
-                const totalOrdered = order.items.reduce((sum, it) => sum + it.orderedQuantity, 0);
-                const totalReceived = order.items.reduce((sum, it) => sum + it.receivedQuantity, 0);
-                const totalPending = order.items.reduce((sum, it) => sum + it.pendingQuantity, 0);
-                const percent = totalOrdered > 0 ? Math.round((totalReceived / totalOrdered) * 100) : 0;
-                const poBal = getPOBalanceInfo(order);
+              {isLoadingPage && pageOrders.length === 0 ? (
+                <tr>
+                  <td colSpan={8} className="p-8 text-center text-slate-400">
+                    <Loader2 className="w-5 h-5 animate-spin text-amber-500 mx-auto mb-2" />
+                    <span>Loading purchase orders...</span>
+                  </td>
+                </tr>
+              ) : (
+                pageOrders.map(order => {
+                  const totalOrdered = order.items.reduce((sum, it) => sum + it.orderedQuantity, 0);
+                  const totalReceived = order.items.reduce((sum, it) => sum + it.receivedQuantity, 0);
+                  const totalPending = order.items.reduce((sum, it) => sum + it.pendingQuantity, 0);
+                  const percent = totalOrdered > 0 ? Math.round((totalReceived / totalOrdered) * 100) : 0;
+                  const poBal = getPOBalanceInfo(order);
 
-                return (
-                  <tr key={order.id} className="hover:bg-slate-50/70 transition-colors">
-                    <td className="p-3.5 font-mono font-bold text-amber-600 whitespace-nowrap">
-                      <button
-                        onClick={() => setViewingPOId(order.id)}
-                        className="hover:underline text-left cursor-pointer"
-                        title="View PO Summary"
-                      >
-                        {order.purchaseNumber}
-                      </button>
-                      {order.bankAccountName && (
-                        <span className="block text-[10px] text-slate-400 font-sans font-normal">
-                          Paid via: {order.bankAccountName}
-                        </span>
-                      )}
-                    </td>
-                    <td className="p-3.5 font-bold text-slate-800">
-                      {order.vendorName}
-                      {order.invoiceReference && (
-                        <span className="block text-[10px] text-slate-400 font-mono font-normal">
-                          Ref: {order.invoiceReference}
-                        </span>
-                      )}
-                      {((order.vendorBills && order.vendorBills.length > 0) || order.vendorBillUrl) && (
+                  return (
+                    <tr key={order.id} className="hover:bg-slate-50/70 transition-colors align-top">
+                      <td className="py-2.5 px-2.5 font-mono font-bold text-amber-600 break-words">
                         <button
-                          type="button"
                           onClick={() => setViewingPOId(order.id)}
-                          className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-semibold cursor-pointer"
-                          title="View attached vendor bill"
+                          className="hover:underline text-left cursor-pointer whitespace-nowrap"
+                          title="View PO Summary"
                         >
-                          <Paperclip className="w-2.5 h-2.5" />
-                          <span>
-                            {order.vendorBills && order.vendorBills.length > 1
-                              ? `${order.vendorBills.length} Vendor Bills`
-                              : 'Bill Attached'}
+                          {order.purchaseNumber}
+                        </button>
+                        {order.bankAccountName && (
+                          <span className="block text-[10px] text-slate-400 font-sans font-normal leading-tight mt-0.5 break-words">
+                            Via: {order.bankAccountName}
                           </span>
-                        </button>
-                      )}
-                    </td>
-                    <td className="p-3.5 text-slate-600 max-w-xs truncate">
-                      <span className="block font-medium text-slate-850">
-                        {order.projectTitle || 'Central Stock'}
-                      </span>
-                      <span className="block text-[10px] text-amber-700 font-semibold truncate" title={order.warehouseName || 'Central Hub'}>
-                        Hub: {order.warehouseName || 'Central Solar Logistics Hub'}
-                      </span>
-                    </td>
-                    <td className="p-3.5 text-slate-600 whitespace-nowrap">{order.purchaseDate}</td>
-                    
-                    {/* Delivery Progress Column */}
-                    <td className="p-3.5 whitespace-nowrap min-w-[140px]">
-                      <div className="flex items-center justify-between text-[11px] mb-1">
-                        <span className="font-bold text-slate-800 font-mono">
-                          {formatStockQty(totalReceived, 4)} / {formatStockQty(totalOrdered, 4)} Units
-                        </span>
-                        <span className="font-semibold text-slate-500 font-mono text-[10px]">
-                          {percent}%
-                        </span>
-                      </div>
-                      <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden">
-                        <div
-                          className={`h-full rounded-full transition-all duration-300 ${
-                            percent === 100
-                              ? 'bg-emerald-500'
-                              : percent > 0
-                              ? 'bg-amber-500'
-                              : 'bg-slate-200'
-                          }`}
-                          style={{ width: `${Math.min(100, percent)}%` }}
-                        />
-                      </div>
-                    </td>
-
-                    <td className="p-3.5 text-right font-mono tabular-nums">
-                      <div className="font-bold text-slate-900 text-sm">
-                        ₹{order.totalAmount.toLocaleString('en-IN')}
-                      </div>
-                      {poBal.netPaid > 0 && (
-                        <div className="text-[10px] text-emerald-700">
-                          Paid: ₹{poBal.netPaid.toLocaleString('en-IN')}
-                        </div>
-                      )}
-                      {poBal.returned > 0 && (
-                        <div className="text-[10px] text-amber-700">
-                          Returned: -₹{poBal.returned.toLocaleString('en-IN')}
-                        </div>
-                      )}
-                      {poBal.balance > 0.01 && order.status !== 'CANCELLED' && (
-                        <div className="text-[10px] font-semibold text-rose-700">
-                          Due: ₹{poBal.balance.toLocaleString('en-IN')}
-                        </div>
-                      )}
-                    </td>
-
-                    {/* Status Badge */}
-                    <td className="p-3.5 text-center whitespace-nowrap">
-                      <span
-                        className={`px-2.5 py-1 rounded-full text-[10px] font-bold border inline-block ${
-                          order.status === 'RECEIVED'
-                            ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                            : order.status === 'PARTIALLY_RECEIVED'
-                            ? 'bg-amber-50 text-amber-800 border-amber-300'
-                            : order.status === 'ORDERED'
-                            ? 'bg-blue-50 text-blue-700 border-blue-200'
-                            : 'bg-slate-100 text-slate-700 border-slate-200'
-                        }`}
-                      >
-                        {order.status === 'PARTIALLY_RECEIVED' ? 'PARTIALLY RECEIVED' : order.status}
-                      </span>
-                      <span
-                        className={`block mt-1 text-[9px] font-bold uppercase tracking-wider ${
-                          order.paymentStatus === 'PAID'
-                            ? 'text-emerald-700'
-                            : order.paymentStatus === 'PARTIALLY_PAID'
-                            ? 'text-amber-700'
-                            : 'text-rose-700'
-                        }`}
-                      >
-                        {(order.paymentStatus || 'UNPAID').replace(/_/g, ' ')}
-                      </span>
-                    </td>
-
-                    {/* Inflow Action */}
-                    <td className="p-3.5 text-center whitespace-nowrap">
-                      {order.status === 'RECEIVED' ? (
-                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
-                          <CheckCircle className="w-3 h-3" />
-                          Stock Fully Added
-                        </span>
-                      ) : order.status === 'PARTIALLY_RECEIVED' ? (
-                        <button
-                          onClick={() => setReceivingPOId(order.id)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-[10px] rounded-lg border border-amber-200 transition-colors shadow-2xs cursor-pointer"
-                          title="Record arrival of next delivery batch"
-                        >
-                          <Truck className="w-3 h-3 text-amber-600" />
-                          Receive Balance ({formatStockQty(totalPending, 4)} left)
-                        </button>
-                      ) : (
-                        <button
-                          onClick={() => setReceivingPOId(order.id)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold text-[10px] rounded-lg border border-blue-200 transition-colors shadow-2xs cursor-pointer"
-                        >
-                          <PackagePlus className="w-3 h-3" />
-                          Receive Goods (GRN)
-                        </button>
-                      )}
-                    </td>
-
-                    {/* Actions */}
-                    <td className="p-3.5 text-right whitespace-nowrap">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          onClick={() => setViewingPOId(order.id)}
-                          className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
-                          title="View PO Summary & Receipts"
-                        >
-                          <Eye className="w-4 h-4" />
-                        </button>
-                        {order.status !== 'CANCELLED' && poBal.balance > 0.01 && (
+                        )}
+                      </td>
+                      <td className="py-2.5 px-2.5 font-bold text-slate-800 break-words leading-snug">
+                        <div>{order.vendorName}</div>
+                        {order.invoiceReference && (
+                          <span className="block text-[10px] text-slate-400 font-mono font-normal break-all mt-0.5">
+                            Ref: {order.invoiceReference}
+                          </span>
+                        )}
+                        {order.warehouseName && (
+                          <span className="block text-[10px] text-slate-500 font-normal mt-0.5">
+                            {order.warehouseName}
+                          </span>
+                        )}
+                        {((order.vendorBills && order.vendorBills.length > 0) || order.vendorBillUrl) && (
                           <button
-                            onClick={() => openPaymentModal(order)}
-                            className="p-1.5 text-emerald-600 hover:text-emerald-800 hover:bg-emerald-50 rounded-lg transition-colors cursor-pointer"
-                            title="Record Vendor Payment via Bank/Cash"
+                            type="button"
+                            onClick={() => setViewingPOId(order.id)}
+                            className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-semibold cursor-pointer"
+                            title="View attached vendor bill"
                           >
-                            <CreditCard className="w-4 h-4" />
+                            <Paperclip className="w-2.5 h-2.5 shrink-0" />
+                            <span>
+                              {order.vendorBills && order.vendorBills.length > 1
+                                ? `${order.vendorBills.length} Bills`
+                                : 'Bill Attached'}
+                            </span>
                           </button>
                         )}
-                        <button
-                          onClick={() => setEditingPOId(order.id)}
-                          className="p-1.5 text-slate-500 hover:text-amber-700 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
-                          title="Edit PO Summary & Quantities"
+                      </td>
+                      <td className="py-2.5 px-2 text-slate-600 whitespace-nowrap font-mono text-[11px]">
+                        {order.purchaseDate}
+                      </td>
+
+                      {/* Delivery Progress Column */}
+                      <td className="py-2.5 px-2">
+                        <div className="flex items-center justify-between gap-1 text-[10px] mb-1">
+                          <span className="font-bold text-slate-800 font-mono whitespace-nowrap">
+                            {formatStockQty(totalReceived, 4)} / {formatStockQty(totalOrdered, 4)}
+                          </span>
+                          <span className="font-semibold text-slate-500 font-mono">
+                            {percent}%
+                          </span>
+                        </div>
+                        <div className="w-full bg-slate-100 h-1.5 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-300 ${
+                              percent === 100
+                                ? 'bg-emerald-500'
+                                : percent > 0
+                                ? 'bg-amber-500'
+                                : 'bg-slate-200'
+                            }`}
+                            style={{ width: `${Math.min(100, percent)}%` }}
+                          />
+                        </div>
+                      </td>
+
+                      <td className="py-2.5 px-2 text-right font-mono tabular-nums whitespace-nowrap">
+                        <div className="font-bold text-slate-900 text-xs">
+                          ₹{order.totalAmount.toLocaleString('en-IN')}
+                        </div>
+                        {poBal.netPaid > 0 && (
+                          <div className="text-[10px] text-emerald-700">
+                            Paid: ₹{poBal.netPaid.toLocaleString('en-IN')}
+                          </div>
+                        )}
+                        {poBal.returned > 0 && (
+                          <div className="text-[10px] text-amber-700">
+                            Ret: -₹{poBal.returned.toLocaleString('en-IN')}
+                          </div>
+                        )}
+                        {poBal.balance > 0.01 && order.status !== 'CANCELLED' && (
+                          <div className="text-[10px] font-semibold text-rose-700">
+                            Due: ₹{poBal.balance.toLocaleString('en-IN')}
+                          </div>
+                        )}
+                      </td>
+
+                      {/* Status Badge */}
+                      <td className="py-2.5 px-2 text-center">
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold border inline-block leading-tight ${
+                            order.status === 'RECEIVED'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : order.status === 'PARTIALLY_RECEIVED'
+                              ? 'bg-amber-50 text-amber-800 border-amber-300'
+                              : order.status === 'ORDERED'
+                              ? 'bg-blue-50 text-blue-700 border-blue-200'
+                              : 'bg-slate-100 text-slate-700 border-slate-200'
+                          }`}
                         >
-                          <Edit3 className="w-4 h-4" />
-                        </button>
-                        {totalPending > 0 && (
+                          {order.status === 'PARTIALLY_RECEIVED' ? 'PARTIAL RECEIVED' : order.status}
+                        </span>
+                        <span
+                          className={`block mt-1 text-[9px] font-bold uppercase tracking-wider leading-tight ${
+                            order.paymentStatus === 'PAID'
+                              ? 'text-emerald-700'
+                              : order.paymentStatus === 'PARTIALLY_PAID'
+                              ? 'text-amber-700'
+                              : 'text-rose-700'
+                          }`}
+                        >
+                          {(order.paymentStatus || 'UNPAID').replace(/_/g, ' ')}
+                        </span>
+                      </td>
+
+                      {/* Inflow Action */}
+                      <td className="py-2.5 px-2 text-center">
+                        {order.status === 'RECEIVED' ? (
+                          <span className="inline-flex items-center justify-center gap-1 text-[10px] font-semibold text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200 leading-tight">
+                            <CheckCircle className="w-3 h-3 shrink-0" />
+                            <span>Stock Added</span>
+                          </span>
+                        ) : order.status === 'PARTIALLY_RECEIVED' ? (
                           <button
                             onClick={() => setReceivingPOId(order.id)}
-                            className="p-1.5 text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 rounded-lg transition-colors cursor-pointer"
-                            title="Record Delivery Receipt"
+                            className="inline-flex items-center justify-center gap-1 px-2 py-1 bg-amber-50 hover:bg-amber-100 text-amber-800 font-bold text-[10px] rounded-lg border border-amber-200 transition-colors shadow-2xs cursor-pointer leading-tight"
+                            title="Record arrival of next delivery batch"
                           >
-                            <Truck className="w-4 h-4" />
+                            <Truck className="w-3 h-3 text-amber-600 shrink-0" />
+                            <span>Rec. ({formatStockQty(totalPending, 4)})</span>
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => setReceivingPOId(order.id)}
+                            className="inline-flex items-center justify-center gap-1 px-2 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 font-bold text-[10px] rounded-lg border border-blue-200 transition-colors shadow-2xs cursor-pointer leading-tight"
+                          >
+                            <PackagePlus className="w-3 h-3 shrink-0" />
+                            <span>Receive GRN</span>
                           </button>
                         )}
-                        <button
-                          onClick={() => setConfirmDeletePO({ id: order.id, poNum: order.purchaseNumber })}
-                          disabled={deletingId === order.id}
-                          className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors disabled:opacity-40 cursor-pointer"
-                          title="Delete PO"
-                        >
-                          {deletingId === order.id ? (
-                            <Loader2 className="w-4 h-4 animate-spin text-rose-500" />
-                          ) : (
-                            <Trash2 className="w-4 h-4" />
+                      </td>
+
+                      {/* Actions */}
+                      <td className="py-2.5 px-2.5 text-right whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-0.5">
+                          <button
+                            onClick={() => setViewingPOId(order.id)}
+                            className="p-1 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
+                            title="View PO Summary & Receipts"
+                          >
+                            <Eye className="w-3.5 h-3.5" />
+                          </button>
+                          {order.status !== 'CANCELLED' && poBal.balance > 0.01 && (
+                            <button
+                              onClick={() => openPaymentModal(order)}
+                              className="p-1 text-emerald-600 hover:text-emerald-800 hover:bg-emerald-50 rounded-lg transition-colors cursor-pointer"
+                              title="Record Vendor Payment via Bank/Cash"
+                            >
+                              <CreditCard className="w-3.5 h-3.5" />
+                            </button>
                           )}
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-              {filteredOrders.length === 0 && (
+                          <button
+                            onClick={() => setEditingPOId(order.id)}
+                            className="p-1 text-slate-500 hover:text-amber-700 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
+                            title="Edit PO Summary & Quantities"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                          {totalPending > 0 && (
+                            <button
+                              onClick={() => setReceivingPOId(order.id)}
+                              className="p-1 text-slate-500 hover:text-emerald-700 hover:bg-emerald-50 rounded-lg transition-colors cursor-pointer"
+                              title="Record Delivery Receipt"
+                            >
+                              <Truck className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            onClick={() => setConfirmDeletePO({ id: order.id, poNum: order.purchaseNumber })}
+                            disabled={deletingId === order.id}
+                            className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 rounded-lg transition-colors disabled:opacity-40 cursor-pointer"
+                            title="Delete PO"
+                          >
+                            {deletingId === order.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-rose-500" />
+                            ) : (
+                              <Trash2 className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+              {!isLoadingPage && pageOrders.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="p-8 text-center text-slate-400 italic">
+                  <td colSpan={8} className="p-8 text-center text-slate-400 italic">
                     No purchase orders found matching your search.
                   </td>
                 </tr>
@@ -986,6 +1129,20 @@ export const PurchaseOrderEntry: React.FC = () => {
             </tbody>
           </table>
         </div>
+
+        <DataTablePagination
+          page={pagination.page}
+          limit={limit}
+          total={pagination.total}
+          totalPages={pagination.totalPages}
+          loading={isLoadingPage}
+          itemLabel="purchase orders"
+          onPageChange={nextPage => setPage(nextPage)}
+          onLimitChange={nextLimit => {
+            setLimit(nextLimit);
+            setPage(1);
+          }}
+        />
       </div>
 
       {/* Modal: New Purchase Entry Form */}

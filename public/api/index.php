@@ -15922,18 +15922,16 @@ if (in_array($cleanPath, ['/purchase-orders', '/purchase-orders/'], true)) {
 
     if ($method === 'GET') {
         $bankMap = getBankAccountNameMapPhp($pdo);
-        $stmt = $pdo->query('SELECT * FROM `solar_purchase_orders` ORDER BY `created_at` DESC');
-        $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
-        $items = array_map(function ($r) use ($bankMap) {
+        $mapPoRow = function ($r) use ($bankMap) {
             $receipts = json_decode($r['receipts_json'] ?? '[]', true) ?: [];
-            $total = floatval($r['total_amount'] ?? 0);
-            $paid = floatval($r['paid_amount'] ?? 0);
-            $returned = floatval($r['returned_amount'] ?? 0);
-            $refunded = floatval($r['refunded_amount'] ?? 0);
+            $total = round(floatval($r['total_amount'] ?? 0), 2);
+            $paid = round(floatval($r['paid_amount'] ?? 0), 2);
+            $returned = round(floatval($r['returned_amount'] ?? 0), 2);
+            $refunded = round(floatval($r['refunded_amount'] ?? 0), 2);
             $netPaid = round(max(0.0, $paid - $refunded), 2);
             $bal = isset($r['balance_amount']) && $r['balance_amount'] !== null && ($paid > 0 || $returned > 0 || floatval($r['balance_amount']) > 0)
                 ? round(max(0.0, floatval($r['balance_amount'])), 2)
-                : round(max(0.0, $total - $returned - $netPaid), 2);
+                : (strtoupper((string)($r['payment_status'] ?? '')) === 'PAID' ? 0.0 : round(max(0.0, $total - $returned - $netPaid), 2));
             $bankId = (string)($r['bank_account_id'] ?? '');
             $billMeta = mapVendorBillsFromPoRowPhp($r);
             return [
@@ -15980,7 +15978,186 @@ if (in_array($cleanPath, ['/purchase-orders', '/purchase-orders/'], true)) {
                 'createdAt' => $r['created_at'],
                 'updatedAt' => $r['updated_at'] ?? $r['created_at']
             ];
-        }, $rows);
+        };
+
+        $isPaginated = isset($_GET['page']) || isset($_GET['limit']) || (($_GET['paginated'] ?? '') === '1') || (($_GET['export'] ?? '') === '1');
+        if ($isPaginated) {
+            $actor = requireAuthUserPhp($pdo);
+            if (isCustomerUserPhp($actor)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot access purchase orders.']);
+                exit;
+            }
+
+            $forExport = (($_GET['export'] ?? '') === '1');
+            $maxLimit = $forExport ? 5000 : 100;
+            $requestedPage = max(1, intval($_GET['page'] ?? 1));
+            $limit = min($maxLimit, max(1, intval($_GET['limit'] ?? 10)));
+
+            $whereClauses = [];
+            $params = [];
+
+            $rawQ = strtolower(trim((string)($_GET['q'] ?? '')));
+            if ($rawQ !== '') {
+                $likeTerm = '%' . $rawQ . '%';
+                $whereClauses[] = "(LOWER(COALESCE(`po_number`, '')) LIKE ? OR LOWER(COALESCE(`vendor_name`, '')) LIKE ? OR LOWER(COALESCE(`invoice_reference`, '')) LIKE ? OR LOWER(COALESCE(`warehouse_name`, '')) LIKE ? OR LOWER(COALESCE(`notes`, '')) LIKE ?)";
+                $params[] = $likeTerm;
+                $params[] = $likeTerm;
+                $params[] = $likeTerm;
+                $params[] = $likeTerm;
+                $params[] = $likeTerm;
+            }
+
+            $rawStatus = strtoupper(trim((string)($_GET['status'] ?? '')));
+            if ($rawStatus !== '' && $rawStatus !== 'ALL') {
+                if ($rawStatus === 'UNPAID' || $rawStatus === 'PENDING') {
+                    $whereClauses[] = "(UPPER(COALESCE(`payment_status`, '')) IN ('UNPAID', 'PENDING') OR UPPER(COALESCE(`status`, '')) = ?)";
+                    $params[] = $rawStatus;
+                } elseif ($rawStatus === 'PAID' || $rawStatus === 'PARTIALLY_PAID') {
+                    $whereClauses[] = "UPPER(COALESCE(`payment_status`, '')) = ?";
+                    $params[] = $rawStatus;
+                } else {
+                    $whereClauses[] = "UPPER(COALESCE(`status`, '')) = ?";
+                    $params[] = $rawStatus;
+                }
+            }
+
+            $fromDate = trim((string)($_GET['fromDate'] ?? ''));
+            if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $fromDate)) {
+                $whereClauses[] = '`po_date` >= ?';
+                $params[] = $fromDate;
+            }
+
+            $toDate = trim((string)($_GET['toDate'] ?? ''));
+            if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $toDate)) {
+                $whereClauses[] = '`po_date` <= ?';
+                $params[] = $toDate;
+            }
+
+            $warehouseId = trim((string)($_GET['warehouseId'] ?? ''));
+            if ($warehouseId !== '' && strtoupper($warehouseId) !== 'ALL') {
+                $whereClauses[] = '`warehouse_id` = ?';
+                $params[] = $warehouseId;
+            }
+
+            $whereSql = count($whereClauses) > 0 ? ('WHERE ' . implode(' AND ', $whereClauses)) : '';
+
+            $sortDir = strtoupper((string)($_GET['sortDir'] ?? 'DESC')) === 'ASC' ? 'ASC' : 'DESC';
+            $sortBy = (string)($_GET['sortBy'] ?? 'createdAt');
+            switch ($sortBy) {
+                case 'poNumber':
+                    $orderBySql = "`po_number` $sortDir, `created_at` DESC, `id` DESC";
+                    break;
+                case 'vendorName':
+                    $orderBySql = "`vendor_name` $sortDir, `created_at` DESC, `id` DESC";
+                    break;
+                case 'purchaseDate':
+                    $orderBySql = "`po_date` $sortDir, `created_at` DESC, `id` DESC";
+                    break;
+                case 'totalAmount':
+                    $orderBySql = "`total_amount` $sortDir, `created_at` DESC, `id` DESC";
+                    break;
+                case 'status':
+                    $orderBySql = "`status` $sortDir, `created_at` DESC, `id` DESC";
+                    break;
+                default:
+                    $orderBySql = "`created_at` $sortDir, `id` $sortDir";
+                    break;
+            }
+
+            $cntStmt = $pdo->prepare("SELECT COUNT(*) FROM `solar_purchase_orders` $whereSql");
+            $cntStmt->execute($params);
+            $total = intval($cntStmt->fetchColumn() ?: 0);
+            $totalPages = max(1, (int)ceil($total / $limit));
+            $safePage = min($requestedPage, $totalPages);
+            $offset = ($safePage - 1) * $limit;
+
+            $dataStmt = $pdo->prepare("SELECT * FROM `solar_purchase_orders` $whereSql ORDER BY $orderBySql LIMIT $limit OFFSET $offset");
+            $dataStmt->execute($params);
+            $rows = $dataStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            $data = array_map($mapPoRow, $rows);
+
+            $ovStmt = $pdo->query("
+                SELECT
+                    COUNT(*) AS overallTotal,
+                    COALESCE(SUM(CASE WHEN UPPER(COALESCE(`status`, '')) <> 'CANCELLED' THEN COALESCE(`total_amount`, 0) ELSE 0 END), 0) AS totalPurchases,
+                    COALESCE(SUM(CASE WHEN UPPER(COALESCE(`status`, '')) IN ('ORDERED', 'PARTIALLY_RECEIVED') THEN 1 ELSE 0 END), 0) AS pendingDeliveries,
+                    COALESCE(SUM(CASE WHEN UPPER(COALESCE(`status`, '')) = 'PARTIALLY_RECEIVED' THEN 1 ELSE 0 END), 0) AS partialDeliveries,
+                    COALESCE(SUM(CASE WHEN UPPER(COALESCE(`status`, '')) = 'RECEIVED' THEN 1 ELSE 0 END), 0) AS receivedOrders,
+                    COALESCE(SUM(CASE
+                        WHEN UPPER(COALESCE(`status`, '')) <> 'CANCELLED' THEN
+                            CASE
+                                WHEN `balance_amount` IS NOT NULL AND (COALESCE(`paid_amount`, 0) > 0 OR COALESCE(`returned_amount`, 0) > 0 OR `balance_amount` > 0)
+                                    THEN GREATEST(0, `balance_amount`)
+                                WHEN UPPER(COALESCE(`payment_status`, '')) = 'PAID' THEN 0
+                                ELSE GREATEST(0, COALESCE(`total_amount`, 0) - COALESCE(`returned_amount`, 0) - GREATEST(0, COALESCE(`paid_amount`, 0) - COALESCE(`refunded_amount`, 0)))
+                            END
+                        ELSE 0
+                    END), 0) AS totalPendingPayment
+                FROM `solar_purchase_orders`
+            ");
+            $ov = $ovStmt ? ($ovStmt->fetch(PDO::FETCH_ASSOC) ?: []) : [];
+
+            $faStmt = $pdo->prepare("
+                SELECT
+                    COALESCE(SUM(COALESCE(`total_amount`, 0)), 0) AS filteredTotalPurchases,
+                    COALESCE(SUM(COALESCE(`gst_amount`, 0)), 0) AS totalTaxAmount,
+                    COALESCE(SUM(CASE WHEN UPPER(COALESCE(`status`, '')) = 'RECEIVED' THEN 1 ELSE 0 END), 0) AS filteredReceivedOrders,
+                    COALESCE(SUM(CASE WHEN UPPER(COALESCE(`status`, '')) IN ('ORDERED', 'PARTIALLY_RECEIVED', 'DRAFT') THEN 1 ELSE 0 END), 0) AS pendingInbound
+                FROM `solar_purchase_orders` $whereSql
+            ");
+            $faStmt->execute($params);
+            $fa = $faStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+            $vsStmt = $pdo->prepare("
+                SELECT
+                    COALESCE(NULLIF(TRIM(`vendor_name`), ''), 'General Vendor') AS name,
+                    COALESCE(SUM(COALESCE(`total_amount`, 0)), 0) AS value
+                FROM `solar_purchase_orders` $whereSql
+                GROUP BY COALESCE(NULLIF(TRIM(`vendor_name`), ''), 'General Vendor')
+                HAVING value > 0
+                ORDER BY value DESC
+                LIMIT 12
+            ");
+            $vsStmt->execute($params);
+            $vsRows = $vsStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+            http_response_code(200);
+            echo json_encode([
+                'success' => true,
+                'count' => count($data),
+                'data' => $data,
+                'pagination' => [
+                    'page' => $safePage,
+                    'limit' => $limit,
+                    'total' => $total,
+                    'totalPages' => $totalPages,
+                    'hasMore' => ($offset + count($data)) < $total
+                ],
+                'summary' => [
+                    'overallTotal' => intval($ov['overallTotal'] ?? 0),
+                    'totalPurchases' => round(floatval($ov['totalPurchases'] ?? 0), 2),
+                    'filteredTotalPurchases' => round(floatval($fa['filteredTotalPurchases'] ?? 0), 2),
+                    'totalTaxAmount' => round(floatval($fa['totalTaxAmount'] ?? 0), 2),
+                    'pendingDeliveries' => intval($ov['pendingDeliveries'] ?? 0),
+                    'partialDeliveries' => intval($ov['partialDeliveries'] ?? 0),
+                    'receivedOrders' => count($whereClauses) > 0 ? intval($fa['filteredReceivedOrders'] ?? 0) : intval($ov['receivedOrders'] ?? 0),
+                    'pendingInbound' => intval($fa['pendingInbound'] ?? 0),
+                    'totalPendingPayment' => round(floatval($ov['totalPendingPayment'] ?? 0), 2),
+                    'vendorSpendShare' => array_map(function ($v) {
+                        return [
+                            'name' => (string)($v['name'] ?? 'General Vendor'),
+                            'value' => round(floatval($v['value'] ?? 0), 2)
+                        ];
+                    }, $vsRows)
+                ]
+            ]);
+            exit;
+        }
+
+        $stmt = $pdo->query('SELECT * FROM `solar_purchase_orders` ORDER BY `created_at` DESC');
+        $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+        $items = array_map($mapPoRow, $rows);
         http_response_code(200);
         echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
         exit;
