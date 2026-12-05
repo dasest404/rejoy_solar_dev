@@ -1,8 +1,26 @@
 import React, { useState, useMemo } from 'react';
-import { AccountingWorkspace, BankAccount } from '../../types/solar';
+import { AccountingWorkspace, BankAccount, FinanceMasterOption } from '../../types/solar';
 import { apiClient } from '../../services/apiClient';
 import { buildAccountLedger, formatINR, formatDateIN, round2 } from './accountingUtils';
+import { CreateMasterOptionModal } from './CreateMasterOptionModal';
 import { Plus, ArrowLeftRight, CheckCircle2, X, Landmark, Wallet, Trash2, AlertCircle } from 'lucide-react';
+
+const resolveRegisterMeta = (
+  code: string,
+  options?: FinanceMasterOption[]
+): { label: string; baseBehavior: 'CASH' | 'BANK' } => {
+  const normalized = String(code || 'BANK').trim().toUpperCase();
+  const found = (options || []).find(
+    o => o.optionGroup === 'REGISTER_TYPE' && String(o.code || '').toUpperCase() === normalized
+  );
+  const metaBehav = String(found?.metadata?.baseBehavior || '').toUpperCase();
+  const baseBehavior: 'CASH' | 'BANK' =
+    metaBehav === 'CASH' || normalized === 'CASH' ? 'CASH' : 'BANK';
+  const label =
+    found?.label ||
+    (normalized === 'CASH' ? 'CASH' : normalized === 'BANK' ? 'BANK' : normalized.replace(/_/g, ' '));
+  return { label, baseBehavior };
+};
 
 interface CashBankTabProps {
   workspace: AccountingWorkspace;
@@ -29,7 +47,7 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
   const [accForm, setAccForm] = useState({
     id: '',
     accountName: '',
-    accountType: 'BANK' as 'CASH' | 'BANK',
+    accountType: 'BANK' as string,
     bankName: '',
     accountNumber: '',
     ifscCode: '',
@@ -39,6 +57,37 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
     isPrimary: false,
     isActive: true
   });
+  const [createdRegisterTypes, setCreatedRegisterTypes] = useState<FinanceMasterOption[]>([]);
+  const [isCreateRegisterTypeOpen, setIsCreateRegisterTypeOpen] = useState(false);
+
+  const registerTypeOptions = useMemo(() => {
+    const defaults: FinanceMasterOption[] = [
+      { id: 'mo-reg-bank', optionGroup: 'REGISTER_TYPE', code: 'BANK', label: 'BANK', isSystem: true, isActive: true, metadata: { baseBehavior: 'BANK' } },
+      { id: 'mo-reg-cash', optionGroup: 'REGISTER_TYPE', code: 'CASH', label: 'CASH', isSystem: true, isActive: true, metadata: { baseBehavior: 'CASH' } }
+    ];
+    const map = new Map<string, FinanceMasterOption>();
+    for (const d of defaults) map.set(d.code.toUpperCase(), d);
+    for (const opt of [...(workspace.masterOptions || []), ...createdRegisterTypes]) {
+      if (opt.optionGroup === 'REGISTER_TYPE' && opt.isActive !== false) {
+        map.set(String(opt.code).toUpperCase(), opt);
+      }
+    }
+    for (const b of workspace.bankAccounts || []) {
+      const c = String(b.accountType || '').trim().toUpperCase();
+      if (c && !map.has(c)) {
+        map.set(c, {
+          id: `mo-reg-${c.toLowerCase()}`,
+          optionGroup: 'REGISTER_TYPE',
+          code: c,
+          label: c.replace(/_/g, ' '),
+          isSystem: false,
+          isActive: true,
+          metadata: { baseBehavior: c === 'CASH' ? 'CASH' : 'BANK' }
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [workspace.masterOptions, workspace.bankAccounts, createdRegisterTypes]);
 
   // Contra Transfer Modal
   const [isTransferModalOpen, setIsTransferModalOpen] = useState(false);
@@ -63,7 +112,10 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
 
   // Reconciliation State
   const [reconBankId, setReconBankId] = useState<string>(
-    () => workspace.bankAccounts.find(b => b.accountType === 'BANK')?.id || workspace.bankAccounts[0]?.id || ''
+    () =>
+      workspace.bankAccounts.find(b => resolveRegisterMeta(b.accountType, workspace.masterOptions).baseBehavior === 'BANK')?.id ||
+      workspace.bankAccounts[0]?.id ||
+      ''
   );
   const [activeReconId, setActiveReconId] = useState<string | null>(null);
   const [statementDate, setStatementDate] = useState(today);
@@ -75,12 +127,22 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
   const [busyReconId, setBusyReconId] = useState<string | null>(null);
 
   const totalCash = useMemo(
-    () => round2(workspace.bankAccounts.filter(b => b.isActive && b.accountType === 'CASH').reduce((s, b) => s + b.currentBalance, 0)),
-    [workspace.bankAccounts]
+    () =>
+      round2(
+        workspace.bankAccounts
+          .filter(b => b.isActive && resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'CASH')
+          .reduce((s, b) => s + b.currentBalance, 0)
+      ),
+    [workspace.bankAccounts, registerTypeOptions]
   );
   const totalBank = useMemo(
-    () => round2(workspace.bankAccounts.filter(b => b.isActive && b.accountType === 'BANK').reduce((s, b) => s + b.currentBalance, 0)),
-    [workspace.bankAccounts]
+    () =>
+      round2(
+        workspace.bankAccounts
+          .filter(b => b.isActive && resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'BANK')
+          .reduce((s, b) => s + b.currentBalance, 0)
+      ),
+    [workspace.bankAccounts, registerTypeOptions]
   );
 
   const selectedBank = useMemo(
@@ -300,7 +362,7 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
           </div>
           <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">{formatINR(totalCash)}</div>
           <div className="text-xs text-slate-500 mt-0.5">
-            {workspace.bankAccounts.filter(b => b.accountType === 'CASH').length} cash drawer(s)
+            {workspace.bankAccounts.filter(b => resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'CASH').length} cash drawer(s)
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -310,7 +372,7 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
           </div>
           <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">{formatINR(totalBank)}</div>
           <div className="text-xs text-slate-500 mt-0.5">
-            {workspace.bankAccounts.filter(b => b.accountType === 'BANK').length} bank account(s)
+            {workspace.bankAccounts.filter(b => resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'BANK').length} bank account(s)
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
@@ -384,7 +446,7 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
                 <div className="flex items-start justify-between gap-2">
                   <div>
                     <div className="text-xs font-semibold text-slate-500">
-                      {b.accountType} {b.isPrimary ? '· PRIMARY' : ''} {!b.isActive ? '· INACTIVE' : ''}
+                      {resolveRegisterMeta(b.accountType, registerTypeOptions).label} {b.isPrimary ? '· PRIMARY' : ''} {!b.isActive ? '· INACTIVE' : ''}
                     </div>
                     <h4 className="text-sm font-bold text-slate-900 mt-0.5">{b.accountName}</h4>
                   </div>
@@ -421,7 +483,7 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
                     </div>
                   )}
                 </div>
-                {b.accountType === 'BANK' && (
+                {resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'BANK' && (
                   <div className="text-xs text-slate-500 mt-2 space-y-0.5 font-mono">
                     <div>{b.bankName || 'Bank Account'} {b.branch ? `· ${b.branch}` : ''}</div>
                     <div>A/C: {b.accountNumber || '—'} · IFSC: {b.ifscCode || '—'}</div>
@@ -466,7 +528,7 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
             >
               {workspace.bankAccounts.map(b => (
                 <option key={b.id} value={b.id}>
-                  {b.accountName} ({b.accountType}) — {formatINR(b.currentBalance)}
+                  {b.accountName} ({resolveRegisterMeta(b.accountType, registerTypeOptions).label}) — {formatINR(b.currentBalance)}
                 </option>
               ))}
             </select>
@@ -1022,17 +1084,32 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Register Type *</label>
                   <select
                     value={accForm.accountType}
-                    onChange={e =>
-                      setAccForm({
-                        ...accForm,
-                        accountType: e.target.value as 'CASH' | 'BANK',
-                        coaAccountId: e.target.value === 'CASH' ? 'acc-1010' : 'acc-1020'
-                      })
-                    }
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
+                    onChange={e => {
+                      const val = e.target.value;
+                      if (val === '__CREATE_NEW__') {
+                        setIsCreateRegisterTypeOpen(true);
+                        return;
+                      }
+                      const behav = resolveRegisterMeta(val, registerTypeOptions).baseBehavior;
+                      setAccForm(prev => ({
+                        ...prev,
+                        accountType: val,
+                        coaAccountId:
+                          prev.coaAccountId === 'acc-1010' || prev.coaAccountId === 'acc-1020' || !prev.coaAccountId
+                            ? behav === 'CASH'
+                              ? 'acc-1010'
+                              : 'acc-1020'
+                            : prev.coaAccountId
+                      }));
+                    }}
+                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
                   >
-                    <option value="BANK">BANK</option>
-                    <option value="CASH">CASH</option>
+                    {registerTypeOptions.map(opt => (
+                      <option key={opt.code} value={opt.code}>
+                        {opt.code === opt.label.toUpperCase() ? opt.label : `${opt.label} (${opt.code})`}
+                      </option>
+                    ))}
+                    <option value="__CREATE_NEW__">+ Add New Register Type</option>
                   </select>
                 </div>
                 <div>
@@ -1057,7 +1134,7 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
                   className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
                 />
               </div>
-              {accForm.accountType === 'BANK' && (
+              {resolveRegisterMeta(accForm.accountType, registerTypeOptions).baseBehavior === 'BANK' && (
                 <>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
@@ -1141,6 +1218,28 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
           </div>
         </div>
       )}
+
+      <CreateMasterOptionModal
+        isOpen={isCreateRegisterTypeOpen}
+        optionGroup="REGISTER_TYPE"
+        onClose={() => setIsCreateRegisterTypeOpen(false)}
+        onCreated={created => {
+          setCreatedRegisterTypes(prev => [...prev.filter(x => x.code !== created.code), created]);
+          const behav = String(created.metadata?.baseBehavior || '').toUpperCase() === 'CASH' ? 'CASH' : 'BANK';
+          setAccForm(prev => ({
+            ...prev,
+            accountType: created.code,
+            coaAccountId:
+              prev.coaAccountId === 'acc-1010' || prev.coaAccountId === 'acc-1020' || !prev.coaAccountId
+                ? behav === 'CASH'
+                  ? 'acc-1010'
+                  : 'acc-1020'
+                : prev.coaAccountId
+          }));
+          showToast(`Register Type "${created.label}" created and selected.`, 'success');
+          void onRefresh();
+        }}
+      />
 
       {/* CONTRA TRANSFER MODAL */}
       {isTransferModalOpen && (

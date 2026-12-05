@@ -4,12 +4,44 @@ import {
   ExpenseRecord,
   SolarProject,
   Employee,
-  SystemSettings
+  SystemSettings,
+  FinanceMasterOption
 } from '../../types/solar';
 import { apiClient } from '../../services/apiClient';
 import { generateTallyExpenseXML } from '../../services/tally';
-import { formatINR, formatDateIN, round2 } from './accountingUtils';
+import { formatINR, formatDateIN, round2, resolveAccountTypeClassification } from './accountingUtils';
+import { CreateMasterOptionModal } from './CreateMasterOptionModal';
 import { Plus, Search, CheckCircle2, XCircle, Wallet, FileCode, X, Eye, Edit2, Trash2, AlertCircle } from 'lucide-react';
+
+const resolveEntryTypeMeta = (
+  code: string,
+  options?: FinanceMasterOption[]
+): { label: string; requiresEmployee: boolean; requireApproval: boolean } => {
+  const normalized = String(code || 'DIRECT_EXPENSE').trim().toUpperCase();
+  const found = (options || []).find(
+    o => o.optionGroup === 'ENTRY_TYPE' && String(o.code || '').toUpperCase() === normalized
+  );
+  if (found) {
+    return {
+      label: found.label || normalized.replace(/_/g, ' '),
+      requiresEmployee:
+        found.metadata?.requiresEmployee !== undefined
+          ? Boolean(found.metadata.requiresEmployee)
+          : normalized === 'REIMBURSEMENT',
+      requireApproval:
+        found.metadata?.requireApproval !== undefined
+          ? Boolean(found.metadata.requireApproval)
+          : normalized === 'REIMBURSEMENT'
+    };
+  }
+  if (normalized === 'REIMBURSEMENT') {
+    return { label: 'Employee Reimbursement', requiresEmployee: true, requireApproval: true };
+  }
+  if (normalized === 'DIRECT_EXPENSE') {
+    return { label: 'Direct Expense', requiresEmployee: false, requireApproval: false };
+  }
+  return { label: normalized.replace(/_/g, ' '), requiresEmployee: false, requireApproval: true };
+};
 
 interface ExpensesFinanceTabProps {
   workspace: AccountingWorkspace;
@@ -57,7 +89,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
   const [form, setForm] = useState({
     id: '',
     expenseDate: today,
-    expenseType: 'DIRECT_EXPENSE' as 'DIRECT_EXPENSE' | 'REIMBURSEMENT',
+    expenseType: 'DIRECT_EXPENSE' as string,
     category: 'Site Travel & Logistics',
     vendorName: '',
     employeeId: '',
@@ -70,6 +102,58 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     expenseAccountId: 'acc-5020',
     notes: ''
   });
+  const [createdEntryTypes, setCreatedEntryTypes] = useState<FinanceMasterOption[]>([]);
+  const [isCreateEntryTypeOpen, setIsCreateEntryTypeOpen] = useState(false);
+
+  const entryTypeOptions = useMemo(() => {
+    const defaults: FinanceMasterOption[] = [
+      {
+        id: 'mo-ent-direct',
+        optionGroup: 'ENTRY_TYPE',
+        code: 'DIRECT_EXPENSE',
+        label: 'Direct Expense',
+        isSystem: true,
+        isActive: true,
+        metadata: { requiresEmployee: false, requireApproval: false }
+      },
+      {
+        id: 'mo-ent-reimb',
+        optionGroup: 'ENTRY_TYPE',
+        code: 'REIMBURSEMENT',
+        label: 'Employee Reimbursement',
+        isSystem: true,
+        isActive: true,
+        metadata: { requiresEmployee: true, requireApproval: true }
+      }
+    ];
+    const map = new Map<string, FinanceMasterOption>();
+    for (const d of defaults) map.set(d.code.toUpperCase(), d);
+    for (const opt of [...(workspace.masterOptions || []), ...createdEntryTypes]) {
+      if (opt.optionGroup === 'ENTRY_TYPE' && opt.isActive !== false) {
+        map.set(String(opt.code).toUpperCase(), opt);
+      }
+    }
+    for (const exp of expenses || []) {
+      const c = String(exp.expenseType || '').trim().toUpperCase();
+      if (c && !map.has(c)) {
+        map.set(c, {
+          id: `mo-ent-${c.toLowerCase()}`,
+          optionGroup: 'ENTRY_TYPE',
+          code: c,
+          label: c.replace(/_/g, ' '),
+          isSystem: false,
+          isActive: true,
+          metadata: { requiresEmployee: Boolean(exp.employeeId), requireApproval: true }
+        });
+      }
+    }
+    return Array.from(map.values());
+  }, [workspace.masterOptions, expenses, createdEntryTypes]);
+
+  const activeEntryMeta = useMemo(
+    () => resolveEntryTypeMeta(form.expenseType, entryTypeOptions),
+    [form.expenseType, entryTypeOptions]
+  );
 
   const totals = useMemo(() => {
     const approvedPaid = round2(
@@ -80,19 +164,25 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     const pendingCount = expenses.filter(e => e.status === 'PENDING_APPROVAL').length;
     const pendingReimb = round2(
       expenses
-        .filter(e => e.expenseType === 'REIMBURSEMENT' && e.status !== 'PAID' && e.status !== 'REJECTED')
+        .filter(
+          e =>
+            resolveEntryTypeMeta(e.expenseType, entryTypeOptions).requiresEmployee &&
+            e.status !== 'PAID' &&
+            e.status !== 'REJECTED'
+        )
         .reduce((s, e) => s + Number(e.amount || 0), 0)
     );
     return { approvedPaid, pendingCount, pendingReimb };
-  }, [expenses]);
+  }, [expenses, entryTypeOptions]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return expenses
       .filter(e => {
+        const isReimb = resolveEntryTypeMeta(e.expenseType, entryTypeOptions).requiresEmployee;
         if (filterType === 'PENDING_APPROVAL') return e.status === 'PENDING_APPROVAL';
-        if (filterType === 'REIMBURSEMENT') return e.expenseType === 'REIMBURSEMENT';
-        if (filterType === 'DIRECT_EXPENSE') return e.expenseType !== 'REIMBURSEMENT';
+        if (filterType === 'REIMBURSEMENT') return isReimb;
+        if (filterType === 'DIRECT_EXPENSE') return !isReimb;
         return true;
       })
       .filter(
@@ -103,7 +193,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
           (e.employeeName || '').toLowerCase().includes(q) ||
           e.category.toLowerCase().includes(q)
       );
-  }, [expenses, filterType, search]);
+  }, [expenses, filterType, search, entryTypeOptions]);
 
   const openCreateModal = () => {
     setFormError(null);
@@ -131,7 +221,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     setForm({
       id: exp.id,
       expenseDate: (exp.expenseDate || exp.date || today).slice(0, 10),
-      expenseType: (exp.expenseType === 'REIMBURSEMENT' ? 'REIMBURSEMENT' : 'DIRECT_EXPENSE'),
+      expenseType: exp.expenseType || 'DIRECT_EXPENSE',
       category: exp.category || 'Site Travel & Logistics',
       vendorName: exp.vendorName || '',
       employeeId: exp.employeeId || '',
@@ -155,14 +245,15 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     try {
       const emp = employees.find(em => em.id === form.employeeId);
       const proj = projects.find(p => p.id === form.projectId);
+      const requiresEmp = activeEntryMeta.requiresEmployee;
       await apiClient.saveAccountingExpense({
         id: form.id || undefined,
         expenseDate: form.expenseDate,
         expenseType: form.expenseType,
         category: form.category,
-        vendorName: form.expenseType === 'REIMBURSEMENT' && emp ? emp.name : form.vendorName.trim(),
-        employeeId: emp?.id,
-        employeeName: emp?.name,
+        vendorName: requiresEmp && emp ? emp.name : form.vendorName.trim(),
+        employeeId: requiresEmp ? emp?.id : undefined,
+        employeeName: requiresEmp ? emp?.name : undefined,
         projectId: proj?.id,
         projectCode: proj?.projectCode,
         amount: round2(Number(form.amount)),
@@ -343,7 +434,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
                     <span>
-                      {exp.expenseType === 'REIMBURSEMENT' ? 'Reimbursement' : 'Direct Expense'} · {formatDateIN(exp.expenseDate || exp.date)}
+                      {resolveEntryTypeMeta(exp.expenseType, entryTypeOptions).label} · {formatDateIN(exp.expenseDate || exp.date)}
                     </span>
                     <span>{exp.category}{exp.projectCode ? ` · ${exp.projectCode}` : ''}</span>
                   </div>
@@ -461,7 +552,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                       <td className="py-2.5 px-4 font-mono font-bold text-slate-900 whitespace-nowrap">{exp.expenseNumber}</td>
                       <td className="py-2.5 px-4 whitespace-nowrap">
                         <div className="font-medium text-slate-800">
-                          {exp.expenseType === 'REIMBURSEMENT' ? 'Reimbursement' : 'Direct Expense'}
+                          {resolveEntryTypeMeta(exp.expenseType, entryTypeOptions).label}
                         </div>
                         <div className="font-mono text-[11px] text-slate-500">{formatDateIN(exp.expenseDate || exp.date)}</div>
                       </td>
@@ -696,11 +787,22 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Entry Type</label>
                   <select
                     value={form.expenseType}
-                    onChange={e => setForm({ ...form, expenseType: e.target.value as 'DIRECT_EXPENSE' | 'REIMBURSEMENT' })}
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
+                    onChange={e => {
+                      const val = e.target.value;
+                      if (val === '__CREATE_NEW__') {
+                        setIsCreateEntryTypeOpen(true);
+                        return;
+                      }
+                      setForm(prev => ({ ...prev, expenseType: val }));
+                    }}
+                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
                   >
-                    <option value="DIRECT_EXPENSE">Direct Expense</option>
-                    <option value="REIMBURSEMENT">Employee Reimbursement</option>
+                    {entryTypeOptions.map(opt => (
+                      <option key={opt.code} value={opt.code}>
+                        {opt.label}
+                      </option>
+                    ))}
+                    <option value="__CREATE_NEW__">+ Add New Entry Type</option>
                   </select>
                 </div>
                 <div>
@@ -716,7 +818,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {form.expenseType === 'REIMBURSEMENT' ? (
+                {activeEntryMeta.requiresEmployee ? (
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1">Employee *</label>
                     <select
@@ -793,7 +895,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                     className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
                   >
                     {workspace.accounts
-                      .filter(a => a.accountType === 'EXPENSE')
+                      .filter(a => resolveAccountTypeClassification(a.accountType, workspace.masterOptions).baseGroup === 'EXPENSE')
                       .map(a => (
                         <option key={a.id} value={a.id}>
                           {a.code} — {a.name}
@@ -872,7 +974,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
               <div className="flex flex-wrap justify-between gap-1">
                 <span className="text-slate-500">Type & Date:</span>
                 <span className="font-medium text-slate-800">
-                  {viewExpense.expenseType === 'REIMBURSEMENT' ? 'Reimbursement' : 'Direct Expense'} · {formatDateIN(viewExpense.expenseDate || viewExpense.date)}
+                  {resolveEntryTypeMeta(viewExpense.expenseType, entryTypeOptions).label} · {formatDateIN(viewExpense.expenseDate || viewExpense.date)}
                 </span>
               </div>
               <div className="flex flex-wrap justify-between gap-1">
@@ -953,6 +1055,18 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
           </div>
         </div>
       )}
+
+      <CreateMasterOptionModal
+        isOpen={isCreateEntryTypeOpen}
+        optionGroup="ENTRY_TYPE"
+        onClose={() => setIsCreateEntryTypeOpen(false)}
+        onCreated={created => {
+          setCreatedEntryTypes(prev => [...prev.filter(x => x.code !== created.code), created]);
+          setForm(prev => ({ ...prev, expenseType: created.code }));
+          showToast(`Entry Type "${created.label}" created and selected.`, 'success');
+          void onRefresh();
+        }}
+      />
     </div>
   );
 };

@@ -446,48 +446,6 @@ class ApiClient {
     return data;
   }
 
-  // --- Product Packages & Bundling ---
-  async getProductPackages(): Promise<any[]> {
-    const res = await this.request(`${this.baseUrl}/product-packages`, {
-      headers: this.getAuthHeaders()
-    });
-    const data = await this.parseJsonResponse(res, 'Failed to load product packages');
-    return Array.isArray(data?.data) ? data.data : Array.isArray(data) ? data : [];
-  }
-
-  async saveProductPackage(pkg: any, isEdit: boolean = false): Promise<any> {
-    const usePut = isEdit && Boolean(pkg?.id);
-    const url = usePut
-      ? `${this.baseUrl}/product-packages/${encodeURIComponent(pkg.id)}`
-      : `${this.baseUrl}/product-packages`;
-    const res = await this.request(url, {
-      method: usePut ? 'PUT' : 'POST',
-      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify(pkg)
-    });
-    const data = await this.parseJsonResponse(res, 'Failed to save product package');
-    return data?.data || data;
-  }
-
-  async toggleProductPackageStatus(id: string, status: 'ACTIVE' | 'INACTIVE'): Promise<any> {
-    const res = await this.request(`${this.baseUrl}/product-packages/${encodeURIComponent(id)}/status`, {
-      method: 'PUT',
-      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ status })
-    });
-    const data = await this.parseJsonResponse(res, 'Failed to update product package status');
-    return data?.data || data;
-  }
-
-  async deleteProductPackage(id: string): Promise<boolean> {
-    const res = await this.request(`${this.baseUrl}/product-packages/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-      headers: this.getAuthHeaders()
-    });
-    await this.parseJsonResponse(res, 'Failed to delete product package');
-    return true;
-  }
-
   async deleteCustomer(id: string): Promise<boolean> {
     const res = await this.request(`${this.baseUrl}/customers/${encodeURIComponent(id)}`, {
       method: 'DELETE'

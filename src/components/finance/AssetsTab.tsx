@@ -1,5 +1,5 @@
 import React, { useState, useMemo } from 'react';
-import { AccountingWorkspace, FixedAsset } from '../../types/solar';
+import { AccountingWorkspace, FixedAsset, FinanceMasterOption } from '../../types/solar';
 import { apiClient } from '../../services/apiClient';
 import {
   calculateDepreciationPreview,
@@ -8,6 +8,7 @@ import {
   formatDateIN,
   round2
 } from './accountingUtils';
+import { CreateMasterOptionModal } from './CreateMasterOptionModal';
 import { Plus, TrendingDown, Trash2, X, Eye, Edit2, AlertCircle } from 'lucide-react';
 
 interface AssetsTabProps {
@@ -50,6 +51,40 @@ export const AssetsTab: React.FC<AssetsTabProps> = ({
     bankAccountId: workspace.bankAccounts.find(b => b.isPrimary)?.id || workspace.bankAccounts[0]?.id || '',
     postPurchaseJournal: true
   });
+  const [createdAssetCategories, setCreatedAssetCategories] = useState<FinanceMasterOption[]>([]);
+  const [isCreateCategoryOpen, setIsCreateCategoryOpen] = useState(false);
+
+  const assetCategoryOptions = useMemo(() => {
+    const defaults = [
+      'Tools & Testing Equipment',
+      'Vehicles & Logistics',
+      'IT & Computers',
+      'Machinery & Plant',
+      'Office Furniture & Fixtures'
+    ];
+    const seen = new Set<string>();
+    const result: string[] = [];
+    const pushUnique = (val?: string | null) => {
+      const clean = String(val || '').trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        result.push(clean);
+      }
+    };
+    defaults.forEach(pushUnique);
+    for (const opt of [...(workspace.masterOptions || []), ...createdAssetCategories]) {
+      if (opt.optionGroup === 'ASSET_CATEGORY' && opt.isActive !== false) {
+        pushUnique(opt.label);
+      }
+    }
+    for (const a of workspace.fixedAssets || []) {
+      pushUnique(a.category);
+    }
+    pushUnique(assetForm.category);
+    return result;
+  }, [workspace.masterOptions, workspace.fixedAssets, createdAssetCategories, assetForm.category]);
 
   // Depreciation Modal
   const [depTarget, setDepTarget] = useState<FixedAsset | null>(null);
@@ -626,14 +661,22 @@ export const AssetsTab: React.FC<AssetsTabProps> = ({
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Category *</label>
                   <select
                     value={assetForm.category}
-                    onChange={e => setAssetForm({ ...assetForm, category: e.target.value })}
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
+                    onChange={e => {
+                      const val = e.target.value;
+                      if (val === '__CREATE_NEW__') {
+                        setIsCreateCategoryOpen(true);
+                        return;
+                      }
+                      setAssetForm(prev => ({ ...prev, category: val }));
+                    }}
+                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
                   >
-                    <option value="Tools & Testing Equipment">Tools & Testing Equipment</option>
-                    <option value="Vehicles & Logistics">Vehicles & Logistics</option>
-                    <option value="IT & Computers">IT & Computers</option>
-                    <option value="Machinery & Plant">Machinery & Plant</option>
-                    <option value="Office Furniture & Fixtures">Office Furniture & Fixtures</option>
+                    {assetCategoryOptions.map(cat => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                    <option value="__CREATE_NEW__">+ Create New Category</option>
                   </select>
                 </div>
               </div>
@@ -1057,6 +1100,21 @@ export const AssetsTab: React.FC<AssetsTabProps> = ({
           </div>
         </div>
       )}
+
+      <CreateMasterOptionModal
+        isOpen={isCreateCategoryOpen}
+        optionGroup="ASSET_CATEGORY"
+        onClose={() => setIsCreateCategoryOpen(false)}
+        onCreated={created => {
+          setCreatedAssetCategories(prev => [
+            ...prev.filter(x => x.label.toLowerCase() !== created.label.toLowerCase()),
+            created
+          ]);
+          setAssetForm(prev => ({ ...prev, category: created.label }));
+          showToast(`Asset Category "${created.label}" created and selected.`, 'success');
+          void onRefresh();
+        }}
+      />
     </div>
   );
 };

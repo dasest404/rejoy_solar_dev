@@ -786,6 +786,10 @@ class AccountingService {
       throw createHttpError('Name / Label must be 100 characters or fewer.', 400);
     }
 
+    if (String(data?.code || '').trim().toUpperCase() === '__CREATE_NEW__') {
+      throw createHttpError('Reserved code cannot be used.', 400);
+    }
+
     const rawCodeInput = String(data?.code || label)
       .trim()
       .toUpperCase()
