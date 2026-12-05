@@ -18,6 +18,11 @@ import { PrintPortal, triggerSafeWindowPrint } from '../common/PrintPortal';
 import { SearchableCustomerSelect } from '../common/SearchableCustomerSelect';
 import { QuickCustomerModal } from '../common/QuickCustomerModal';
 import { ProductPackagesModal } from './ProductPackagesModal';
+import {
+  BomTaxInvoiceTemplate,
+  buildBomTaxInvoiceDataFromSalesInvoice
+} from './BomTaxInvoiceTemplate';
+import { generateBomTaxInvoicePdf } from '../../utils/bomTaxInvoicePdf';
 import { determineVendorSupplyType } from '../../utils/gstTaxUtils';
 import {
   computePriceForUnit,
@@ -28,7 +33,6 @@ import {
   getProductBaseUnit,
   roundStockInternal
 } from '../../utils/units';
-import { numberToIndianWords } from '../../utils/indianNumberWords';
 import {
   FileText,
   Plus,
@@ -40,6 +44,7 @@ import {
   AlertCircle,
   X,
   Printer,
+  Download,
   DollarSign,
   PackageCheck,
   Loader2,
@@ -276,6 +281,10 @@ export const InvoiceCreator: React.FC = () => {
     () => storageService.getWarehouses(),
     [refreshTrigger, localUpdateCounter]
   );
+  const boms = useMemo(
+    () => storageService.getBOMs(),
+    [refreshTrigger, localUpdateCounter]
+  );
   const settings = useMemo(
     () => storageService.getSettings(),
     [refreshTrigger, localUpdateCounter, viewingInvoiceId]
@@ -284,6 +293,36 @@ export const InvoiceCreator: React.FC = () => {
     () => (viewingInvoiceId ? invoices.find(inv => inv.id === viewingInvoiceId) || null : null),
     [viewingInvoiceId, invoices]
   );
+
+  const buildTaxInvoiceDataForInvoice = (inv: SalesInvoice) =>
+    buildBomTaxInvoiceDataFromSalesInvoice({
+      invoice: inv,
+      settings,
+      customers,
+      projects,
+      products,
+      warehouses,
+      boms,
+      bankAccounts,
+      defaultWarehouse: storageService.getDefaultWarehouse()
+    });
+
+  const viewingInvoiceTaxData = useMemo(
+    () => (viewingInvoice ? buildTaxInvoiceDataForInvoice(viewingInvoice) : null),
+    [viewingInvoice, settings, customers, projects, products, warehouses, boms, bankAccounts]
+  );
+
+  const handleDownloadInvoicePdf = (inv: SalesInvoice) => {
+    try {
+      const data = buildTaxInvoiceDataForInvoice(inv);
+      const pdf = generateBomTaxInvoicePdf(data);
+      const safeName = (inv.invoiceNumber || 'Tax_Invoice').replace(/[^a-zA-Z0-9_-]/g, '_');
+      pdf.save(`${safeName}.pdf`);
+      showToast(`Tax Invoice ${inv.invoiceNumber} downloaded as PDF`, 'success');
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Failed to generate invoice PDF', 'error');
+    }
+  };
 
   const getProductAvailableStock = (prod: ProductItem | undefined, whId: string): number => {
     if (!prod) return 0;
@@ -1735,6 +1774,14 @@ export const InvoiceCreator: React.FC = () => {
                       )}
                       <button
                         type="button"
+                        onClick={() => handleDownloadInvoicePdf(inv)}
+                        className="p-1.5 text-slate-500 hover:text-amber-700 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
+                        title="Download Tax Invoice PDF"
+                      >
+                        <Download className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => setViewingInvoiceId(inv.id)}
                         className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
                         title="View Tax Invoice"
@@ -2839,18 +2886,23 @@ export const InvoiceCreator: React.FC = () => {
         </div>
       )}
 
-      {/* Modal: View Tax Invoice Preview */}
-      {viewingInvoice && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white rounded-2xl max-w-2xl w-full p-6 space-y-5 shadow-2xl animate-in fade-in">
-            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
-              <div>
-                <span className="text-xs font-bold text-amber-600 bg-amber-50 px-2 py-0.5 rounded font-mono">
+      {/* Modal: View Tax Invoice Preview (Reusing BOM Tax Invoice Bill format) */}
+      {viewingInvoice && viewingInvoiceTaxData && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto print:hidden">
+          <div className="bg-white rounded-2xl max-w-5xl w-full max-h-[96vh] flex flex-col shadow-2xl overflow-hidden animate-in fade-in my-auto">
+            <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 bg-slate-50 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded font-mono">
                   {viewingInvoice.invoiceNumber}
                 </span>
-                <h3 className="text-lg font-bold text-slate-900 mt-1">Tax Invoice</h3>
+                <h3 className="text-sm sm:text-base font-bold text-slate-900 truncate">
+                  {viewingInvoiceTaxData.documentTitle || 'Tax Invoice'}
+                </h3>
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  {viewingInvoice.status}
+                </span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {canManageInvoices && (
                   <button
                     type="button"
@@ -2858,7 +2910,7 @@ export const InvoiceCreator: React.FC = () => {
                     className="flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white rounded-lg text-xs font-semibold cursor-pointer"
                   >
                     <Pencil className="w-3.5 h-3.5" />
-                    Edit
+                    <span>Edit</span>
                   </button>
                 )}
                 <button
@@ -2883,214 +2935,66 @@ export const InvoiceCreator: React.FC = () => {
                   className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold cursor-pointer"
                 >
                   <Mail className="w-3.5 h-3.5" />
-                  Email Invoice
+                  <span>Email Invoice</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => triggerSafeWindowPrint(settings.logoUrl ? [settings.logoUrl] : [])}
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer"
+                  onClick={() => handleDownloadInvoicePdf(viewingInvoice)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg text-xs font-semibold cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5 text-slate-600" />
+                  <span>Download PDF</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => triggerSafeWindowPrint([])}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-semibold cursor-pointer"
                 >
                   <Printer className="w-3.5 h-3.5" />
-                  Print
+                  <span>Print</span>
                 </button>
                 <button
                   type="button"
+                  aria-label="Close Tax Invoice preview"
                   onClick={() => setViewingInvoiceId(null)}
-                  className="p-1.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-200 rounded-lg transition-colors cursor-pointer"
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
-              <div className="bg-slate-50 p-3 rounded-xl space-y-0.5">
-                <span className="text-slate-400 text-[10px] uppercase font-bold block">Billed To</span>
-                <span className="font-bold text-slate-900 text-sm block mt-0.5">
-                  {viewingInvoice.customerName}
-                </span>
-                <span className="text-slate-600 block mt-1">
-                  GSTIN: {viewingInvoice.customerGst || 'Unregistered'}
-                </span>
-                {viewingInvoice.customerState && (
-                  <span className="text-slate-600 block">
-                    State: {viewingInvoice.customerState} ({viewingInvoice.supplyType === 'INTER_STATE' ? 'IGST' : 'CGST + SGST'})
-                  </span>
-                )}
-                {viewingInvoice.customerElectricityConsumerNo && (
-                  <span className="text-slate-600 block">
-                    Consumer No.: {viewingInvoice.customerElectricityConsumerNo}
-                    {Number(viewingInvoice.customerSanctionedLoadKw || 0) > 0
-                      ? ` · ${viewingInvoice.customerSanctionedLoadKw} kW`
-                      : ''}
-                  </span>
-                )}
-                {viewingInvoice.customerAddress && (
-                  <span className="text-slate-500 block mt-0.5">
-                    {viewingInvoice.customerAddress}
-                  </span>
-                )}
-              </div>
-
-              <div className="bg-slate-50 p-3 rounded-xl space-y-1">
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Invoice Date:</span>
-                  <span className="font-semibold text-slate-800">{viewingInvoice.invoiceDate}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Due Date:</span>
-                  <span className="font-semibold text-slate-800">{viewingInvoice.dueDate}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-400">Payment Status:</span>
-                  <span className="font-bold text-emerald-700">{viewingInvoice.status}</span>
-                </div>
-                {viewingInvoice.bomId && (
-                  <div className="flex justify-between">
-                    <span className="text-slate-400">Linked BOM:</span>
-                    <span className="font-mono font-semibold text-amber-700">{viewingInvoice.bomId}</span>
-                  </div>
-                )}
-              </div>
+            <div className="p-3 sm:p-6 overflow-y-auto overflow-x-auto flex-1 bg-slate-100/60">
+              <BomTaxInvoiceTemplate data={viewingInvoiceTaxData} isPrintLayout={false} />
             </div>
 
-            <div className="border border-slate-200 rounded-xl overflow-hidden">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-slate-100 text-slate-700 font-semibold">
-                  <tr>
-                    <th className="p-2.5">Item</th>
-                    <th className="p-2.5 text-center">HSN</th>
-                    <th className="p-2.5 text-center">Qty</th>
-                    <th className="p-2.5 text-right">Unit Price</th>
-                    <th className="p-2.5 text-right">GST</th>
-                    <th className="p-2.5 text-right">Total</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {normalizeLineItemsWithInstallLast(viewingInvoice.items || []).map(item => (
-                    <tr key={item.id}>
-                      <td className="p-2.5 font-medium text-slate-800">{item.description}</td>
-                      <td className="p-2.5 text-center text-slate-500 font-mono text-[11px]">
-                        {item.hsnCode}
-                      </td>
-                      <td className="p-2.5 text-center font-bold text-slate-700">
-                        {item.quantity} {item.unit}
-                      </td>
-                      <td className="p-2.5 text-right font-mono text-slate-600 tabular-nums">
-                        ₹{item.unitPrice.toLocaleString('en-IN')}
-                      </td>
-                      <td className="p-2.5 text-right font-mono text-purple-700 tabular-nums">
-                        ₹{item.taxAmount.toLocaleString('en-IN')} ({item.taxRatePercent}%)
-                      </td>
-                      <td className="p-2.5 text-right font-mono font-bold text-slate-800 tabular-nums">
-                        ₹{item.totalAmount.toLocaleString('en-IN')}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            {(() => {
-              const effectiveRate = getEffectiveGstPercent(viewingInvoice);
-              const isInter =
-                viewingInvoice.supplyType === 'INTER_STATE' ||
-                (Number(viewingInvoice.igstAmount || 0) > 0 && Number(viewingInvoice.cgstAmount || 0) <= 0);
-              const cgstVal =
-                viewingInvoice.cgstAmount !== undefined
-                  ? Number(viewingInvoice.cgstAmount)
-                  : isInter
-                  ? 0
-                  : Number(((viewingInvoice.taxAmount || 0) / 2).toFixed(2));
-              const sgstVal =
-                viewingInvoice.sgstAmount !== undefined
-                  ? Number(viewingInvoice.sgstAmount)
-                  : isInter
-                  ? 0
-                  : Number(((viewingInvoice.taxAmount || 0) - cgstVal).toFixed(2));
-              const igstVal =
-                viewingInvoice.igstAmount !== undefined
-                  ? Number(viewingInvoice.igstAmount)
-                  : isInter
-                  ? Number(viewingInvoice.taxAmount || 0)
-                  : 0;
-
-              return (
-                <div className="flex flex-col items-end gap-1 text-xs bg-slate-50 p-3 rounded-xl">
-                  <div className="flex justify-between w-72">
-                    <span className="text-slate-500">Taxable Amount:</span>
-                    <span className="font-mono text-slate-800 tabular-nums">
-                      ₹{viewingInvoice.subtotal.toLocaleString('en-IN')}
-                    </span>
-                  </div>
-                  <div className="flex justify-between w-72 text-slate-600">
-                    <span>GST Percentage:</span>
-                    <span className="font-mono text-purple-700 tabular-nums">{effectiveRate}%</span>
-                  </div>
-                  {isInter ? (
-                    <div className="flex justify-between w-72 text-purple-700">
-                      <span>IGST ({effectiveRate}%):</span>
-                      <span className="font-mono tabular-nums">₹{igstVal.toLocaleString('en-IN')}</span>
-                    </div>
-                  ) : (
-                    <>
-                      <div className="flex justify-between w-72 text-purple-700">
-                        <span>CGST ({(effectiveRate / 2).toFixed(2).replace(/\.00$/, '')}%):</span>
-                        <span className="font-mono tabular-nums">₹{cgstVal.toLocaleString('en-IN')}</span>
-                      </div>
-                      <div className="flex justify-between w-72 text-purple-700">
-                        <span>SGST ({(effectiveRate / 2).toFixed(2).replace(/\.00$/, '')}%):</span>
-                        <span className="font-mono tabular-nums">₹{sgstVal.toLocaleString('en-IN')}</span>
-                      </div>
-                    </>
-                  )}
-                  <div className="flex justify-between w-72 text-purple-700 font-semibold">
-                    <span>GST Amount:</span>
-                    <span className="font-mono tabular-nums">₹{viewingInvoice.taxAmount.toLocaleString('en-IN')}</span>
-                  </div>
-                  <div className="flex justify-between w-72 text-sm font-bold text-slate-900 pt-1 border-t border-slate-200">
-                    <span>Grand Total:</span>
-                    <span className="font-mono text-amber-700 tabular-nums">
-                      ₹{viewingInvoice.totalAmount.toLocaleString('en-IN')}
-                    </span>
-                  </div>
-                  {Number(viewingInvoice.returnedAmount || 0) > 0 && (
-                    <div className="flex justify-between w-72 text-amber-700">
-                      <span>Sales Returned (Credit Note):</span>
-                      <span className="font-mono tabular-nums">-₹{Number(viewingInvoice.returnedAmount || 0).toLocaleString('en-IN')}</span>
-                    </div>
-                  )}
-                  {Number(viewingInvoice.paidAmount || 0) > 0 && (
-                    <div className="flex justify-between w-72 text-emerald-700">
-                      <span>Paid Received:</span>
-                      <span className="font-mono tabular-nums">₹{Number(viewingInvoice.paidAmount || 0).toLocaleString('en-IN')}</span>
-                    </div>
-                  )}
-                  {Number(viewingInvoice.refundedAmount || 0) > 0 && (
-                    <div className="flex justify-between w-72 text-rose-700">
-                      <span>Refunded to Customer:</span>
-                      <span className="font-mono tabular-nums">₹{Number(viewingInvoice.refundedAmount || 0).toLocaleString('en-IN')}</span>
-                    </div>
-                  )}
-                  <div className="flex justify-between w-72 font-bold text-slate-900 pt-1 border-t border-slate-200">
-                    <span>Balance Due:</span>
-                    <span className="font-mono text-rose-700 tabular-nums">₹{getInvoiceBalance(viewingInvoice).toLocaleString('en-IN')}</span>
-                  </div>
-                  {viewingInvoice.bankAccountName && (
-                    <div className="flex justify-between w-72 text-[11px] text-slate-500">
-                      <span>Settled Account:</span>
-                      <span className="font-semibold">{viewingInvoice.bankAccountName}</span>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-
-            <div className="flex justify-end">
+            <div className="px-4 sm:px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0 text-xs">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-slate-600">
+                <span>
+                  Grand Total:{' '}
+                  <strong className="text-slate-900 font-mono">
+                    ₹{Number(viewingInvoice.totalAmount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                  </strong>
+                </span>
+                {Number(viewingInvoice.paidAmount || 0) > 0 && (
+                  <span className="text-emerald-700">
+                    Paid:{' '}
+                    <strong className="font-mono">
+                      ₹{Number(viewingInvoice.paidAmount || 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                    </strong>
+                  </span>
+                )}
+                <span className="text-rose-700">
+                  Balance Due:{' '}
+                  <strong className="font-mono">
+                    ₹{getInvoiceBalance(viewingInvoice).toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                  </strong>
+                </span>
+              </div>
               <button
                 type="button"
                 onClick={() => setViewingInvoiceId(null)}
-                className="px-4 py-2 bg-slate-800 text-white rounded-xl text-xs font-bold hover:bg-slate-900 cursor-pointer"
+                className="px-4 py-1.5 bg-slate-800 text-white rounded-xl text-xs font-bold hover:bg-slate-900 cursor-pointer"
               >
                 Close
               </button>
@@ -3307,293 +3211,10 @@ export const InvoiceCreator: React.FC = () => {
         </div>
       )}
 
-      {/* Dedicated Body-Level Print Portal for Tax Invoice */}
-      <PrintPortal active={Boolean(viewingInvoice)}>
-        {viewingInvoice && (
-          <div className="bg-white p-4 border border-black w-full max-w-none mx-0 text-black text-[11px] leading-tight font-sans">
-            <h2 className="text-center font-bold text-base uppercase tracking-wider mb-2">
-              {viewingInvoice.invoiceType === 'PROFORMA'
-                ? 'Proforma Invoice'
-                : viewingInvoice.invoiceType === 'MILESTONE_INVOICE'
-                ? 'Milestone Tax Invoice'
-                : 'Tax Invoice'}
-            </h2>
-
-            <div className="border border-black grid grid-cols-2">
-              <div className="p-2.5 border-r border-black space-y-0.5">
-                <div className="font-bold text-sm">
-                  {settings.companyName || 'REJOY SOLAR POWER PVT. LTD'}
-                </div>
-                <div>
-                  {settings.companyAddress ||
-                    'PLOT NO- 14, STREET NO- 14B, PRAGATI NAGAR, RISALI BHILAI, Chhattisgarh 490006'}
-                </div>
-                <div>
-                  <strong>GSTIN/UIN:</strong> {settings.companyGst || '22AAOCR0748K1Z5'}
-                </div>
-                {settings.companyPhone && (
-                  <div>
-                    <strong>Phone:</strong> {settings.companyPhone}
-                  </div>
-                )}
-                {settings.companyEmail && (
-                  <div>
-                    <strong>E-Mail:</strong> {settings.companyEmail}
-                  </div>
-                )}
-              </div>
-
-              <div className="grid grid-cols-2 text-[11px] divide-y divide-black">
-                <div className="p-1.5 border-r border-black">
-                  <span className="text-[10px] text-slate-600 block">Invoice No.</span>
-                  <span className="font-bold font-mono">{viewingInvoice.invoiceNumber}</span>
-                </div>
-                <div className="p-1.5">
-                  <span className="text-[10px] text-slate-600 block">Invoice Date</span>
-                  <span className="font-bold">{viewingInvoice.invoiceDate}</span>
-                </div>
-                <div className="p-1.5 border-r border-black">
-                  <span className="text-[10px] text-slate-600 block">Due Date</span>
-                  <span className="font-bold">{viewingInvoice.dueDate}</span>
-                </div>
-                <div className="p-1.5">
-                  <span className="text-[10px] text-slate-600 block">Payment Terms</span>
-                  <span>{viewingInvoice.paymentTerms || '15 Days Net'}</span>
-                </div>
-                <div className="p-1.5 border-r border-black">
-                  <span className="text-[10px] text-slate-600 block">Status</span>
-                  <span className="font-bold">{viewingInvoice.status}</span>
-                </div>
-                <div className="p-1.5">
-                  <span className="text-[10px] text-slate-600 block">Project Reference</span>
-                  <span>{viewingInvoice.projectTitle || 'Direct Supply'}</span>
-                </div>
-              </div>
-            </div>
-
-            <div className="border-x border-b border-black p-2.5 space-y-0.5">
-              <span className="text-[10px] font-bold text-slate-600 uppercase block">
-                Buyer (Bill To)
-              </span>
-              <div className="font-bold text-xs">{viewingInvoice.customerName}</div>
-              <div>
-                <strong>GSTIN/UIN:</strong> {viewingInvoice.customerGst || 'Unregistered'}
-                {viewingInvoice.customerState ? ` | State: ${viewingInvoice.customerState}` : ''}
-              </div>
-              {viewingInvoice.customerElectricityConsumerNo && (
-                <div>
-                  <strong>Consumer No.:</strong> {viewingInvoice.customerElectricityConsumerNo}
-                  {Number(viewingInvoice.customerSanctionedLoadKw || 0) > 0
-                    ? ` | Sanctioned Load: ${viewingInvoice.customerSanctionedLoadKw} kW`
-                    : ''}
-                </div>
-              )}
-              {viewingInvoice.customerAddress && <div>{viewingInvoice.customerAddress}</div>}
-            </div>
-
-            {(() => {
-              const isInterPrint =
-                viewingInvoice.supplyType === 'INTER_STATE' ||
-                (Number(viewingInvoice.igstAmount || 0) > 0 &&
-                  Number(viewingInvoice.cgstAmount || 0) <= 0);
-              const printEffectiveGst = getEffectiveGstPercent(viewingInvoice);
-              const printCgst =
-                viewingInvoice.cgstAmount !== undefined
-                  ? Number(viewingInvoice.cgstAmount)
-                  : isInterPrint
-                  ? 0
-                  : Number(((viewingInvoice.taxAmount || 0) / 2).toFixed(2));
-              const printSgst =
-                viewingInvoice.sgstAmount !== undefined
-                  ? Number(viewingInvoice.sgstAmount)
-                  : isInterPrint
-                  ? 0
-                  : Number(((viewingInvoice.taxAmount || 0) - printCgst).toFixed(2));
-              const printIgst =
-                viewingInvoice.igstAmount !== undefined
-                  ? Number(viewingInvoice.igstAmount)
-                  : isInterPrint
-                  ? Number(viewingInvoice.taxAmount || 0)
-                  : 0;
-              const totalColSpan = isInterPrint ? 8 : 9;
-
-              return (
-                <div className="border-x border-b border-black">
-                  <table className="w-full text-left border-collapse">
-                    <thead>
-                      <tr className="border-b border-black bg-slate-50 font-bold text-[10px]">
-                        <th className="p-1.5 border-r border-black text-center w-8">Sl No.</th>
-                        <th className="p-1.5 border-r border-black">Description of Goods / Services</th>
-                        <th className="p-1.5 border-r border-black text-center w-20">HSN/SAC</th>
-                        <th className="p-1.5 border-r border-black text-center w-16">Qty</th>
-                        <th className="p-1.5 border-r border-black text-right w-20">Rate (₹)</th>
-                        <th className="p-1.5 border-r border-black text-right w-20">Taxable (₹)</th>
-                        <th className="p-1.5 border-r border-black text-center w-14">GST %</th>
-                        {isInterPrint ? (
-                          <th className="p-1.5 border-r border-black text-right w-20">IGST (₹)</th>
-                        ) : (
-                          <>
-                            <th className="p-1.5 border-r border-black text-right w-20">CGST (₹)</th>
-                            <th className="p-1.5 border-r border-black text-right w-20">SGST (₹)</th>
-                          </>
-                        )}
-                        <th className="p-1.5 text-right w-24">Total (₹)</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {normalizeLineItemsWithInstallLast(viewingInvoice.items || []).map((item, idx) => {
-                        const taxable = Number(((item.quantity || 0) * (item.unitPrice || 0)).toFixed(2));
-                        const itemTax = Number(item.taxAmount || 0);
-                        const halfTax = Number((itemTax / 2).toFixed(2));
-                        const otherHalf = Number((itemTax - halfTax).toFixed(2));
-                        return (
-                          <tr key={item.id || idx} className="border-b border-slate-200 align-top">
-                            <td className="p-1.5 border-r border-black text-center">{idx + 1}</td>
-                            <td className="p-1.5 border-r border-black font-semibold">{item.description}</td>
-                            <td className="p-1.5 border-r border-black text-center font-mono">
-                              {item.hsnCode || '-'}
-                            </td>
-                            <td className="p-1.5 border-r border-black text-center font-bold">
-                              {item.quantity} {item.unit}
-                            </td>
-                            <td className="p-1.5 border-r border-black text-right font-mono">
-                              {Number(item.unitPrice || 0).toLocaleString('en-IN', {
-                                minimumFractionDigits: 2
-                              })}
-                            </td>
-                            <td className="p-1.5 border-r border-black text-right font-mono">
-                              {taxable.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                            </td>
-                            <td className="p-1.5 border-r border-black text-center font-mono">
-                              {Number(item.taxRatePercent || 0)}%
-                            </td>
-                            {isInterPrint ? (
-                              <td className="p-1.5 border-r border-black text-right font-mono">
-                                {itemTax.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                              </td>
-                            ) : (
-                              <>
-                                <td className="p-1.5 border-r border-black text-right font-mono">
-                                  {halfTax.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                                </td>
-                                <td className="p-1.5 border-r border-black text-right font-mono">
-                                  {otherHalf.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                                </td>
-                              </>
-                            )}
-                            <td className="p-1.5 text-right font-mono font-bold">
-                              {Number(item.totalAmount || 0).toLocaleString('en-IN', {
-                                minimumFractionDigits: 2
-                              })}
-                            </td>
-                          </tr>
-                        );
-                      })}
-
-                      <tr className="border-t border-black font-semibold">
-                        <td colSpan={totalColSpan} className="p-1.5 text-right border-r border-black">
-                          Taxable Amount (Excl. Tax)
-                        </td>
-                        <td className="p-1.5 text-right font-mono">
-                          ₹{' '}
-                          {Number(viewingInvoice.subtotal || 0).toLocaleString('en-IN', {
-                            minimumFractionDigits: 2
-                          })}
-                        </td>
-                      </tr>
-                      <tr>
-                        <td colSpan={totalColSpan} className="p-1 text-right border-r border-black">
-                          GST Percentage
-                        </td>
-                        <td className="p-1 text-right font-mono">{printEffectiveGst}%</td>
-                      </tr>
-                      {isInterPrint ? (
-                        <tr>
-                          <td colSpan={totalColSpan} className="p-1 text-right border-r border-black">
-                            IGST Total
-                          </td>
-                          <td className="p-1 text-right font-mono">
-                            ₹ {printIgst.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                          </td>
-                        </tr>
-                      ) : (
-                        <>
-                          <tr>
-                            <td colSpan={totalColSpan} className="p-1 text-right border-r border-black">
-                              CGST Total
-                            </td>
-                            <td className="p-1 text-right font-mono">
-                              ₹ {printCgst.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                            </td>
-                          </tr>
-                          <tr>
-                            <td colSpan={totalColSpan} className="p-1 text-right border-r border-black">
-                              SGST Total
-                            </td>
-                            <td className="p-1 text-right font-mono">
-                              ₹ {printSgst.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                            </td>
-                          </tr>
-                        </>
-                      )}
-                      <tr>
-                        <td colSpan={totalColSpan} className="p-1 text-right border-r border-black font-semibold">
-                          Total GST Amount
-                        </td>
-                        <td className="p-1 text-right font-mono font-semibold">
-                          ₹{' '}
-                          {Number(viewingInvoice.taxAmount || 0).toLocaleString('en-IN', {
-                            minimumFractionDigits: 2
-                          })}
-                        </td>
-                      </tr>
-                      <tr className="border-t border-black font-bold bg-slate-50 text-xs">
-                        <td colSpan={totalColSpan} className="p-1.5 text-right border-r border-black">
-                          Grand Invoice Total
-                        </td>
-                        <td className="p-1.5 text-right font-mono">
-                          ₹{' '}
-                          {Number(viewingInvoice.totalAmount || 0).toLocaleString('en-IN', {
-                            minimumFractionDigits: 2
-                          })}
-                        </td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              );
-            })()}
-
-            <div className="border-x border-b border-black p-2 flex items-center justify-between text-[11px]">
-              <div>
-                <span className="font-bold">Amount Chargeable (in words): </span>
-                <span className="font-bold">
-                  INR {numberToIndianWords(Math.round(viewingInvoice.totalAmount || 0))}
-                </span>
-              </div>
-              <span className="font-bold italic">E. &amp; O.E</span>
-            </div>
-
-            <div className="border-x border-b border-black grid grid-cols-2 p-2.5 text-[11px]">
-              <div className="pr-3 space-y-1">
-                <strong>Declaration &amp; Notes</strong>
-                <p className="text-[10px] text-slate-600 leading-normal">
-                  {viewingInvoice.notes ||
-                    'We declare that this invoice shows the actual price of the goods/services described and that all particulars are true and correct.'}
-                </p>
-              </div>
-              <div className="pl-3 border-l border-black text-right flex flex-col justify-between">
-                <div className="font-bold text-[10px]">
-                  for {settings.companyName || 'REJOY SOLAR POWER PVT. LTD'}
-                </div>
-                <div className="pt-8 text-[10px] font-bold">Authorised Signatory</div>
-              </div>
-            </div>
-
-            <div className="text-center text-[10px] text-slate-500 py-1">
-              This is a Computer Generated Invoice
-            </div>
-          </div>
+      {/* Dedicated Body-Level Print Portal for Tax Invoice (Exact BOM Tax Invoice Bill Format) */}
+      <PrintPortal active={Boolean(viewingInvoice && viewingInvoiceTaxData)}>
+        {viewingInvoiceTaxData && (
+          <BomTaxInvoiceTemplate data={viewingInvoiceTaxData} isPrintLayout={true} />
         )}
       </PrintPortal>
 

@@ -3,8 +3,8 @@ import QRCode from 'qrcode';
 import { BillOfMaterials, Warehouse } from '../../types/solar';
 import { storageService } from '../../services/storage';
 import { useApp } from '../../context/AppContext';
-import { numberToIndianWords } from '../../utils/indianNumberWords';
 import { PrintPortal, triggerSafeWindowPrint } from '../common/PrintPortal';
+import { BomTaxInvoiceData, BomTaxInvoiceTemplate } from './BomTaxInvoiceTemplate';
 import {
   X,
   Printer,
@@ -467,313 +467,87 @@ export const EWayBillModal: React.FC<EWayBillModalProps> = ({
       ? 'bg-white p-4 border border-black w-full max-w-none mx-0 text-black text-[11px] leading-tight'
       : 'bg-white p-6 sm:p-8 border border-black shadow-md max-w-[850px] mx-auto text-black text-[12px] leading-tight';
 
+    const bomTaxInvoiceData: BomTaxInvoiceData = {
+      documentTitle: 'Tax Invoice',
+      companyName,
+      companyAddressLine1: selectedWarehouse.address,
+      companyAddressLine2: selectedWarehouse.city,
+      companyGstin,
+      companyState: selectedWarehouse.state,
+      companyStateCode: fromStateCode,
+      companyEmail,
+      invoiceNumber: docNumber,
+      ewayBillNumber: ewbNumber,
+      formattedDate: formattedDocDate,
+      paymentTerms: 'Road',
+      referenceNoAndDate: `BOM: ${bom.bomNumber}`,
+      otherReferences: bom.projectCode,
+      buyerOrderNo: `PO-${bom.projectCode}`,
+      buyerOrderDate: formattedDocDate,
+      dispatchDocNo: transportDocNo || 'DC-' + bom.bomNumber,
+      deliveryNoteDate: formattedDocDate,
+      dispatchedThrough: transporterName || 'By Road',
+      destination: customerCity,
+      termsOfDelivery: 'Door delivery with solar transit insurance',
+      customerName,
+      customerAddress,
+      customerGstin: customerGstin || 'URP',
+      customerState,
+      customerStateCode,
+      items: enrichedItems.map(it => ({
+        id: it.id,
+        productName: it.productName,
+        standardDesc: it.standardDesc,
+        hsnCode: it.hsnCode,
+        quantity: it.requiredQty,
+        unit: it.unit,
+        rateInclTax: it.rateInclTax,
+        rate: it.rate,
+        taxableValue: it.taxableValue,
+        gstRate: it.gstRate,
+        cgstRate: it.cgstRate,
+        sgstRate: it.sgstRate,
+        igstRate: 0,
+        cgstAmount: it.cgstAmount,
+        sgstAmount: it.sgstAmount,
+        igstAmount: 0
+      })),
+      totalTaxable,
+      totalCGST,
+      totalSGST,
+      totalIGST,
+      totalTax,
+      roundOff,
+      grandTotal,
+      totalQty,
+      totalQtyUnit: 'NOS',
+      hsnSummaryList: hsnSummaryList.map(h => ({
+        hsn: h.hsn,
+        taxable: h.taxable,
+        cgstRate: h.cgstRate,
+        cgstAmt: h.cgstAmt,
+        sgstRate: h.sgstRate,
+        sgstAmt: h.sgstAmt,
+        igstRate: 0,
+        igstAmt: 0,
+        totalTax: h.totalTax
+      })),
+      declarationText:
+        'We declare that this invoice shows the actual price of the goods described and that all particulars are true and correct.',
+      bankName: 'KOTAK BANK CURRENT A/C',
+      bankAccountNo: '3650607339',
+      bankBranchIfsc: 'Nehru Nagar Bhilai & KKBK0006429'
+    };
+
     return (
       <div className="space-y-6 font-sans">
         {/* PAGE 1: TAX INVOICE (Rendered if 'invoice' or 'both' active) */}
         {(mode === 'invoice' || mode === 'both') && (
-          <div className={`${pageCardClass} ${mode === 'both' ? 'erp-page-break' : ''}`}>
-            <h2 className="text-center font-bold text-base uppercase tracking-wider mb-2">
-              Tax Invoice
-            </h2>
-
-            {/* Header 2-column box */}
-            <div className="border border-black grid grid-cols-2">
-              {/* Left: Supplier with Selected Warehouse Address */}
-              <div className="p-2 border-r border-black space-y-0.5">
-                <div className="font-bold text-sm">{companyName}</div>
-                <div className="uppercase">{selectedWarehouse.address}</div>
-                <div className="uppercase">{selectedWarehouse.city}</div>
-                <div>
-                  <strong>GSTIN/UIN:</strong> {companyGstin}
-                </div>
-                <div>
-                  <strong>State Name :</strong> {selectedWarehouse.state}, Code : {fromStateCode}
-                </div>
-                <div>
-                  <strong>E-Mail :</strong> {companyEmail}
-                </div>
-              </div>
-
-              {/* Right: Invoice & E-Way Bill Meta Grid */}
-              <div className="grid grid-cols-2 text-[11px] divide-y divide-black">
-                <div className="p-1.5 border-r border-black">
-                  <span className="text-[10px] text-slate-600 block">Invoice No.</span>
-                  <span className="font-bold">{docNumber}</span>
-                </div>
-                <div className="p-1.5">
-                  <span className="text-[10px] text-slate-600 block">e-Way Bill No.</span>
-                  <span className="font-bold">{ewbNumber}</span>
-                </div>
-                <div className="p-1.5 border-r border-black">
-                  <span className="text-[10px] text-slate-600 block">Dated</span>
-                  <span className="font-bold">{formattedDocDate}</span>
-                </div>
-                <div className="p-1.5">
-                  <span className="text-[10px] text-slate-600 block">Mode/Terms of Payment</span>
-                  <span>Road</span>
-                </div>
-                <div className="p-1.5 border-r border-black">
-                  <span className="text-[10px] text-slate-600 block">Reference No. & Date.</span>
-                  <span>BOM: {bom.bomNumber}</span>
-                </div>
-                <div className="p-1.5">
-                  <span className="text-[10px] text-slate-600 block">Other References</span>
-                  <span>{bom.projectCode}</span>
-                </div>
-                <div className="p-1.5 border-r border-black">
-                  <span className="text-[10px] text-slate-600 block">Buyer's Order No.</span>
-                  <span>PO-{bom.projectCode}</span>
-                </div>
-                <div className="p-1.5">
-                  <span className="text-[10px] text-slate-600 block">Dated</span>
-                  <span>{formattedDocDate}</span>
-                </div>
-                <div className="p-1.5 border-r border-black">
-                  <span className="text-[10px] text-slate-600 block">Dispatch Doc No.</span>
-                  <span>{transportDocNo || 'DC-' + bom.bomNumber}</span>
-                </div>
-                <div className="p-1.5">
-                  <span className="text-[10px] text-slate-600 block">Delivery Note Date</span>
-                  <span>{formattedDocDate}</span>
-                </div>
-                <div className="p-1.5 border-r border-black">
-                  <span className="text-[10px] text-slate-600 block">Dispatched through</span>
-                  <span>{transporterName || 'By Road'}</span>
-                </div>
-                <div className="p-1.5">
-                  <span className="text-[10px] text-slate-600 block">Destination</span>
-                  <span>{customerCity}</span>
-                </div>
-                <div className="p-1.5 col-span-2">
-                  <span className="text-[10px] text-slate-600 block">Terms of Delivery</span>
-                  <span>Door delivery with solar transit insurance</span>
-                </div>
-              </div>
-            </div>
-
-            {/* Consignee & Buyer Row */}
-            <div className="border-x border-b border-black grid grid-cols-2">
-              <div className="p-2 border-r border-black space-y-0.5">
-                <span className="text-[10px] font-bold text-slate-600 block">Consignee (Ship to)</span>
-                <div className="font-bold">{customerName}</div>
-                <div>{customerAddress}</div>
-                <div>
-                  <strong>GSTIN/UIN :</strong> {customerGstin || 'URP'}
-                </div>
-                <div>
-                  State Name : {customerState}, Code : {customerStateCode}
-                </div>
-              </div>
-              <div className="p-2 space-y-0.5">
-                <span className="text-[10px] font-bold text-slate-600 block">Buyer (Bill to)</span>
-                <div className="font-bold">{customerName}</div>
-                <div>{customerAddress}</div>
-                <div>
-                  <strong>GSTIN/UIN :</strong> {customerGstin || 'URP'}
-                </div>
-                <div>
-                  State Name : {customerState}, Code : {customerStateCode}
-                </div>
-              </div>
-            </div>
-
-            {/* Main Line Items Table */}
-            <div className="border-x border-b border-black">
-              <table className="w-full text-left border-collapse">
-                <thead>
-                  <tr className="border-b border-black text-[11px] font-bold bg-slate-50">
-                    <th className="p-1.5 border-r border-black text-center w-8">Sl No.</th>
-                    <th className="p-1.5 border-r border-black">Description of Goods</th>
-                    <th className="p-1.5 border-r border-black text-center w-20">HSN/SAC</th>
-                    <th className="p-1.5 border-r border-black text-center w-16">Quantity</th>
-                    <th className="p-1.5 border-r border-black text-right w-24">Rate (Incl. of Tax)</th>
-                    <th className="p-1.5 border-r border-black text-right w-20">Rate</th>
-                    <th className="p-1.5 border-r border-black text-center w-12">per</th>
-                    <th className="p-1.5 text-right w-24">Amount</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {enrichedItems.map((it, idx) => (
-                    <tr key={it.id} className="align-top border-b border-slate-200">
-                      <td className="p-1.5 border-r border-black text-center font-medium">{idx + 1}</td>
-                      <td className="p-1.5 border-r border-black">
-                        <span className="font-bold block">{it.productName}</span>
-                        <span className="text-[10px] text-slate-600 block">{it.standardDesc}</span>
-                      </td>
-                      <td className="p-1.5 border-r border-black text-center font-mono">{it.hsnCode}</td>
-                      <td className="p-1.5 border-r border-black text-center font-bold">
-                        {it.requiredQty} {it.unit}
-                      </td>
-                      <td className="p-1.5 border-r border-black text-right font-mono">
-                        {it.rateInclTax.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                      </td>
-                      <td className="p-1.5 border-r border-black text-right font-mono">
-                        {it.rate.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                      </td>
-                      <td className="p-1.5 border-r border-black text-center">{it.unit}</td>
-                      <td className="p-1.5 text-right font-bold font-mono">
-                        {it.taxableValue.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                      </td>
-                    </tr>
-                  ))}
-
-                  {/* Tax Breakdowns Rows */}
-                  <tr className="border-t border-black">
-                    <td colSpan={7} className="p-1.5 text-right font-semibold border-r border-black">
-                      Sub Total
-                    </td>
-                    <td className="p-1.5 text-right font-bold font-mono">
-                      {totalTaxable.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                    </td>
-                  </tr>
-
-                  <tr>
-                    <td colSpan={7} className="p-1.5 text-right text-[11px] border-r border-black">
-                      <span className="inline-flex flex-wrap items-center justify-end gap-x-2 gap-y-0.5">
-                        <span>CGST: ₹{totalCGST.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
-                        <span className="text-slate-400">|</span>
-                        <span>SGST: ₹{totalSGST.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
-                        <span className="text-slate-400">|</span>
-                        <span>IGST: ₹{totalIGST.toLocaleString('en-IN', { minimumFractionDigits: 2 })}</span>
-                        <span className="text-slate-400">|</span>
-                        <span className="font-semibold">GST Total</span>
-                      </span>
-                    </td>
-                    <td className="p-1.5 text-right font-mono text-[11px] font-semibold">
-                      {totalTax.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                    </td>
-                  </tr>
-
-                  {roundOff !== 0 && (
-                    <tr>
-                      <td colSpan={7} className="p-1 text-right text-[11px] border-r border-black">
-                        Less : Round Off
-                      </td>
-                      <td className="p-1 text-right font-mono text-[11px]">
-                        {roundOff < 0 ? `(-)${Math.abs(roundOff).toFixed(2)}` : `(+) ${roundOff.toFixed(2)}`}
-                      </td>
-                    </tr>
-                  )}
-
-                  <tr className="border-t border-black font-bold bg-slate-50">
-                    <td colSpan={3} className="p-1.5 text-right border-r border-black">
-                      Total
-                    </td>
-                    <td className="p-1.5 text-center border-r border-black">
-                      {totalQty} NOS
-                    </td>
-                    <td colSpan={3} className="p-1.5 border-r border-black" />
-                    <td className="p-1.5 text-right font-mono text-sm">
-                      ₹ {grandTotal.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-
-            {/* Amount Chargeable in Words */}
-            <div className="border-x border-b border-black p-2 flex items-center justify-between text-[11px]">
-              <div>
-                <span className="font-bold">Amount Chargeable (in words) :</span>
-                <div className="font-bold mt-0.5">INR {numberToIndianWords(grandTotal)}</div>
-              </div>
-              <span className="font-bold italic">E. & O.E</span>
-            </div>
-
-            {/* HSN/SAC Tax Breakdown Table */}
-            <div className="border-x border-b border-black">
-              <table className="w-full text-[10px] text-center border-collapse">
-                <thead>
-                  <tr className="border-b border-black bg-slate-50 font-bold">
-                    <th rowSpan={2} className="p-1 border-r border-black">HSN/SAC</th>
-                    <th rowSpan={2} className="p-1 border-r border-black">Taxable Value</th>
-                    <th colSpan={2} className="p-1 border-r border-black">CGST</th>
-                    <th colSpan={2} className="p-1 border-r border-black">SGST/UTGST</th>
-                    <th rowSpan={2} className="p-1">Total Tax Amount</th>
-                  </tr>
-                  <tr className="border-b border-black bg-slate-50 font-bold">
-                    <th className="p-0.5 border-r border-black">Rate</th>
-                    <th className="p-0.5 border-r border-black">Amount</th>
-                    <th className="p-0.5 border-r border-black">Rate</th>
-                    <th className="p-0.5 border-r border-black">Amount</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {hsnSummaryList.map((h, idx) => (
-                    <tr key={idx} className="border-b border-slate-200">
-                      <td className="p-1 border-r border-black font-mono">{h.hsn}</td>
-                      <td className="p-1 border-r border-black font-mono text-right">
-                        {h.taxable.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                      </td>
-                      <td className="p-1 border-r border-black">{h.cgstRate}%</td>
-                      <td className="p-1 border-r border-black font-mono text-right">
-                        {h.cgstAmt.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                      </td>
-                      <td className="p-1 border-r border-black">{h.sgstRate}%</td>
-                      <td className="p-1 border-r border-black font-mono text-right">
-                        {h.sgstAmt.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                      </td>
-                      <td className="p-1 font-mono text-right font-bold">
-                        {h.totalTax.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                      </td>
-                    </tr>
-                  ))}
-                  <tr className="font-bold border-t border-black bg-slate-50">
-                    <td className="p-1 border-r border-black">Total</td>
-                    <td className="p-1 border-r border-black font-mono text-right">
-                      {totalTaxable.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                    </td>
-                    <td className="p-1 border-r border-black" />
-                    <td className="p-1 border-r border-black font-mono text-right">
-                      {totalCGST.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                    </td>
-                    <td className="p-1 border-r border-black" />
-                    <td className="p-1 border-r border-black font-mono text-right">
-                      {totalSGST.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                    </td>
-                    <td className="p-1 font-mono text-right">
-                      {totalTax.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-
-            <div className="border-x border-b border-black p-2 text-[11px]">
-              <strong>Tax Amount (in words) :</strong> INR {numberToIndianWords(totalTax)}
-            </div>
-
-            {/* Declaration and Bank Details Footer */}
-            <div className="border-x border-b border-black grid grid-cols-2 p-2.5 text-[11px]">
-              <div className="pr-3 space-y-2">
-                <div>
-                  <strong>Declaration</strong>
-                  <p className="text-[10px] text-slate-600 mt-1 leading-normal">
-                    We declare that this invoice shows the actual price of the goods described and that all particulars are true and correct.
-                  </p>
-                </div>
-              </div>
-              <div className="pl-3 border-l border-black space-y-1">
-                <div className="font-bold">Company's Bank Details</div>
-                <div className="grid grid-cols-2 text-[10px]">
-                  <span className="text-slate-600">Bank Name :</span>
-                  <span className="font-bold">KOTAK BANK CURRENT A/C</span>
-                  <span className="text-slate-600">A/c No. :</span>
-                  <span className="font-mono font-bold">3650607339</span>
-                  <span className="text-slate-600">Branch & IFS Code :</span>
-                  <span className="font-mono font-bold">Nehru Nagar Bhilai & KKBK0006429</span>
-                </div>
-                <div className="pt-6 text-right">
-                  <div className="font-bold text-[10px]">for {companyName}</div>
-                  <div className="pt-8 text-[10px] font-bold">Authorised Signatory</div>
-                </div>
-              </div>
-            </div>
-
-            <div className="text-center text-[10px] text-slate-500 py-1">
-              This is a Computer Generated Invoice
-            </div>
-          </div>
+          <BomTaxInvoiceTemplate
+            data={bomTaxInvoiceData}
+            isPrintLayout={isPrintLayout}
+            className={mode === 'both' ? 'erp-page-break' : ''}
+          />
         )}
 
         {/* PAGE 2: OFFICIAL E-WAY BILL (Rendered if 'eway' or 'both' active) */}
