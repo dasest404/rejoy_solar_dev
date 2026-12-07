@@ -8,12 +8,20 @@ async function run() {
   console.log('TEST SUITE: Role-Based Permissions & Project Stage Read-Only Controls');
   console.log('================================================================\n');
 
+  const dbHost = (process.env.DB_HOST || '').trim();
+  const dbUser = (process.env.DB_USER || '').trim();
+  const dbPass = process.env.DB_PASS || process.env.DB_PASSWORD || '';
+  const dbName = (process.env.DB_NAME || '').trim();
+  if (!dbHost || !dbUser || !dbName) {
+    throw new Error('DB_HOST, DB_USER, and DB_NAME environment variables are required.');
+  }
+
   const pool = mysql.createPool({
-    host: '127.0.0.1',
-    port: 3306,
-    user: 'u238683373_rejoy_solar',
-    password: ';Fl:$tn/9C&d',
-    database: 'u238683373_rejoy_solar'
+    host: dbHost,
+    port: Number(process.env.DB_PORT || 3306),
+    user: dbUser,
+    password: dbPass,
+    database: dbName
   });
 
   try {

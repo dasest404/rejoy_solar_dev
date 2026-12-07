@@ -85,53 +85,7 @@ register_shutdown_function(function () use ($reqStartedAt, $requestId, $rawReqPa
     }
 });
 
-// 2. Strict JSON Response, Anti-Cache, & Dynamic CORS Headers (Enables HttpOnly Cookies & Credentialed Sessions)
-header('Content-Type: application/json; charset=UTF-8');
-header('X-Content-Type-Options: nosniff');
-header("X-Request-Id: {$requestId}");
-
-$reqOrigin = str_replace(["\r", "\n"], '', (string)($_SERVER['HTTP_ORIGIN'] ?? ''));
-if (!empty($reqOrigin)) {
-    header("Access-Control-Allow-Origin: {$reqOrigin}");
-    header('Access-Control-Allow-Credentials: true');
-} else {
-    $serverHost = str_replace(["\r", "\n"], '', (string)($_SERVER['HTTP_HOST'] ?? 'localhost'));
-    $proto = isRequestHttps() ? 'https' : 'http';
-    header("Access-Control-Allow-Origin: {$proto}://{$serverHost}");
-    header('Access-Control-Allow-Credentials: true');
-}
-
-header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, OPTIONS');
-header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-Request-Id, x-auth-token, x-session-token, x-admin-token, x-admin-key');
-header('Access-Control-Expose-Headers: Set-Cookie, X-Request-Id, X-Response-Time');
-header('Vary: Origin, Cookie, Authorization, Accept-Encoding');
-header('Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
-header('Pragma: no-cache');
-header('Expires: 0');
-header('Surrogate-Control: no-store');
-header('X-Accel-Expires: 0');
-header('X-LiteSpeed-Cache-Control: no-cache');
-
-if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
-    http_response_code(204);
-    exit;
-}
-
-// 3. Global Exception Handler (Guarantees strict JSON, never HTML 500, never leaks SQL details)
-set_exception_handler(function ($e) use ($requestId) {
-    error_log("[RejoyAPI][reqId={$requestId}] Unhandled Exception: " . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine());
-    http_response_code(500);
-    echo json_encode([
-        'success' => false,
-        'code' => 'SERVER_ERROR',
-        'requestId' => $requestId,
-        'error' => 'Internal server error while processing API request. Please try again.',
-        'message' => 'Internal server error while processing API request. Please try again.'
-    ]);
-    exit;
-});
-
-// 4. Parse Environment Variables from .env file
+// 2. Parse Environment Variables from .env file (Loaded early so CORS allowlist can inspect ALLOWED_ORIGINS)
 function loadEnvConfig() {
     $searchPaths = [
         isset($_SERVER['DOCUMENT_ROOT']) ? $_SERVER['DOCUMENT_ROOT'] . '/.env' : null,
@@ -168,11 +122,14 @@ function loadEnvConfig() {
     }
 
     return [
-        'host' => getenv('DB_HOST') ?: ($env['DB_HOST'] ?? '127.0.0.1'),
+        'host' => trim((string)(getenv('DB_HOST') ?: ($env['DB_HOST'] ?? ''))),
         'port' => (int)(getenv('DB_PORT') ?: ($env['DB_PORT'] ?? 3306)),
-        'user' => getenv('DB_USER') ?: ($env['DB_USER'] ?? 'u238683373_rejoy_solar'),
-        'pass' => getenv('DB_PASS') ?: ($env['DB_PASS'] ?? ';Fl:$tn/9C&d'),
-        'name' => getenv('DB_NAME') ?: ($env['DB_NAME'] ?? 'u238683373_rejoy_solar'),
+        'user' => trim((string)(getenv('DB_USER') ?: ($env['DB_USER'] ?? ''))),
+        'pass' => (string)(getenv('DB_PASS') !== false ? getenv('DB_PASS') : ($env['DB_PASS'] ?? '')),
+        'name' => trim((string)(getenv('DB_NAME') ?: ($env['DB_NAME'] ?? ''))),
+        'allowEmptyPassword' => strtolower(trim((string)(getenv('DB_ALLOW_EMPTY_PASSWORD') ?: ($env['DB_ALLOW_EMPTY_PASSWORD'] ?? '')))) === 'true',
+        'allowedOrigins' => trim((string)(getenv('ALLOWED_ORIGINS') ?: ($env['ALLOWED_ORIGINS'] ?? ''))),
+        'appEnv' => strtolower(trim((string)(getenv('APP_ENV') ?: getenv('NODE_ENV') ?: ($env['APP_ENV'] ?? ($env['NODE_ENV'] ?? 'production'))))),
         'emailEncryptionKey' => getenv('EMAIL_ENCRYPTION_KEY') ?: ($env['EMAIL_ENCRYPTION_KEY'] ?? ''),
         'sessionSecret' => getenv('SESSION_SECRET') ?: ($env['SESSION_SECRET'] ?? ''),
         'pusherAppId' => getenv('PUSHER_APP_ID') ?: ($env['PUSHER_APP_ID'] ?? ''),
@@ -184,8 +141,107 @@ function loadEnvConfig() {
 
 $dbConfig = loadEnvConfig();
 
-// 5. Database Connection with TCP/Socket Fallback and Strict Timeout
+function isAllowedCorsOriginPhp($rawOrigin, $config) {
+    $origin = str_replace(["\r", "\n"], '', trim((string)$rawOrigin));
+    if ($origin === '') return false;
+    $normalized = rtrim(strtolower($origin), '/');
+    $allowedEnvRaw = trim((string)($config['allowedOrigins'] ?? ''));
+    if ($allowedEnvRaw !== '') {
+        foreach (explode(',', $allowedEnvRaw) as $entry) {
+            $cand = rtrim(strtolower(trim($entry)), '/');
+            if ($cand !== '' && $cand === $normalized) {
+                return true;
+            }
+        }
+    }
+    $parts = @parse_url($origin);
+    if (!is_array($parts) || empty($parts['scheme']) || empty($parts['host'])) {
+        return false;
+    }
+    $scheme = strtolower((string)$parts['scheme']);
+    if ($scheme !== 'http' && $scheme !== 'https') {
+        return false;
+    }
+    $originHost = strtolower((string)$parts['host']) . (!empty($parts['port']) ? (':' . intval($parts['port'])) : '');
+    $reqHosts = array_filter([
+        strtolower(trim(explode(',', (string)($_SERVER['HTTP_HOST'] ?? ''))[0] ?? '')),
+        strtolower(trim(explode(',', (string)($_SERVER['HTTP_X_FORWARDED_HOST'] ?? ''))[0] ?? ''))
+    ]);
+    if (in_array($originHost, $reqHosts, true)) {
+        return true;
+    }
+    if (($config['appEnv'] ?? 'production') !== 'production' && in_array(strtolower((string)$parts['host']), ['localhost', '127.0.0.1'], true)) {
+        return true;
+    }
+    return false;
+}
+
+// 3. Strict JSON Response, Anti-Cache, & Allowlisted CORS Headers
+header('Content-Type: application/json; charset=UTF-8');
+header('X-Content-Type-Options: nosniff');
+header("X-Request-Id: {$requestId}");
+
+$reqOrigin = str_replace(["\r", "\n"], '', trim((string)($_SERVER['HTTP_ORIGIN'] ?? '')));
+$corsOriginAllowed = $reqOrigin !== '' ? isAllowedCorsOriginPhp($reqOrigin, $dbConfig) : false;
+if ($corsOriginAllowed) {
+    header("Access-Control-Allow-Origin: {$reqOrigin}");
+    header('Access-Control-Allow-Credentials: true');
+    header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, OPTIONS');
+    header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-Request-Id, x-auth-token, x-session-token, x-admin-token, x-admin-key');
+    header('Access-Control-Expose-Headers: Set-Cookie, X-Request-Id, X-Response-Time');
+}
+header('Vary: Origin, Cookie, Authorization, Accept-Encoding');
+header('Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
+header('Pragma: no-cache');
+header('Expires: 0');
+header('Surrogate-Control: no-store');
+header('X-Accel-Expires: 0');
+header('X-LiteSpeed-Cache-Control: no-cache');
+
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
+    if ($reqOrigin !== '' && !$corsOriginAllowed) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'code' => 'CORS_ORIGIN_FORBIDDEN', 'error' => 'Origin not allowed by CORS policy.']);
+        exit;
+    }
+    http_response_code(204);
+    exit;
+}
+
+// 4. Global Exception Handler (Guarantees strict JSON, never HTML 500, never leaks SQL details)
+set_exception_handler(function ($e) use ($requestId) {
+    error_log("[RejoyAPI][reqId={$requestId}] Unhandled Exception: " . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine());
+    http_response_code(500);
+    echo json_encode([
+        'success' => false,
+        'code' => 'SERVER_ERROR',
+        'requestId' => $requestId,
+        'error' => 'Internal server error while processing API request. Please try again.',
+        'message' => 'Internal server error while processing API request. Please try again.'
+    ]);
+    exit;
+});
+
+// 5. Database Connection with Fail-Closed Environment Validation and Strict Timeout
 function getDbConnection($config) {
+    global $requestId;
+    $hasRequiredConfig = !empty($config['host'])
+        && !empty($config['user'])
+        && !empty($config['name'])
+        && (!empty($config['pass']) || !empty($config['allowEmptyPassword']));
+    if (!$hasRequiredConfig) {
+        error_log("[RejoyAPI][reqId={$requestId}] Database configuration incomplete: DB_HOST, DB_USER, DB_NAME, and DB_PASS environment variables are required.");
+        http_response_code(503);
+        echo json_encode([
+            'success' => false,
+            'code' => 'DB_CONFIG_MISSING',
+            'requestId' => $requestId,
+            'error' => 'Database configuration is missing on the server. Set DB_HOST, DB_USER, DB_PASS, and DB_NAME environment variables.',
+            'message' => 'Database configuration is missing on the server.'
+        ]);
+        exit;
+    }
+
     $hosts = [$config['host']];
     if ($config['host'] === '127.0.0.1') {
         $hosts[] = 'localhost';
@@ -219,7 +275,6 @@ function getDbConnection($config) {
         }
     }
 
-    global $requestId;
     error_log("[RejoyAPI][reqId={$requestId}] Database connection failed on host(s) " . implode(',', $hosts) . ": $lastError");
     http_response_code(503);
     echo json_encode([
@@ -8485,16 +8540,13 @@ function deleteItemFromDb($pdo, $collection, $id, $actor = null) {
 // 9. ROUTE HANDLERS
 // ==========================================================
 
-// Health Check
+// Health Check (Public Minimal Status Only)
 if ($method === 'GET' && in_array($cleanPath, ['/health', '/status', '/status.php', '/'])) {
     $dbConnected = false;
-    $dbVersion = 'Unknown';
     try {
         $pdo = getDbConnection($dbConfig);
-        $stmt = $pdo->query('SELECT VERSION() as v');
-        $row = $stmt->fetch();
+        $pdo->query('SELECT 1');
         $dbConnected = true;
-        $dbVersion = $row['v'] ?? 'Connected';
     } catch (Exception $e) {}
 
     http_response_code(200);
@@ -8504,16 +8556,15 @@ if ($method === 'GET' && in_array($cleanPath, ['/health', '/status', '/status.ph
         'version' => '1.0.0',
         'backend' => 'Hostinger Native PHP/MySQL Gateway',
         'database' => $dbConnected ? 'CONNECTED' : 'DISCONNECTED',
-        'db_version' => $dbVersion,
-        'server_time' => date('c'),
-        'routing' => 'Active Gateway (No Proxy Timeout)'
+        'server_time' => date('c')
     ]);
     exit;
 }
 
-// DB Health Check (/api/health/db)
+// DB Health Check (/api/health/db - Protected Admin Only)
 if ($method === 'GET' && in_array($cleanPath, ['/health/db', '/health/db/'])) {
     $pdo = getDbConnection($dbConfig);
+    requireAdminUserPhp($pdo);
     $stmt = $pdo->query('SELECT DATABASE() as db, @@hostname as host, @@port as port, VERSION() as version');
     $meta = $stmt->fetch();
     http_response_code(200);
@@ -8528,9 +8579,35 @@ if ($method === 'GET' && in_array($cleanPath, ['/health/db', '/health/db/'])) {
     exit;
 }
 
-// Database Connection Test
+// Database Connection Test (Protected Admin Only)
 if (in_array($cleanPath, ['/db/test-connection', '/db/test', '/db.php'])) {
     $pdo = getDbConnection($dbConfig);
+    requireAdminUserPhp($pdo);
+    $reqHost = trim((string)($body['host'] ?? ''));
+    $reqUser = trim((string)($body['user'] ?? ''));
+    $reqDb = trim((string)($body['database'] ?? ''));
+    $hasCustomTarget = ($reqHost !== '' && $reqHost !== $dbConfig['host'])
+        || ($reqUser !== '' && $reqUser !== $dbConfig['user'])
+        || ($reqDb !== '' && $reqDb !== $dbConfig['name']);
+    if ($hasCustomTarget) {
+        if (!array_key_exists('password', $body) || (string)$body['password'] === '') {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Password is required when testing a custom database target.']);
+            exit;
+        }
+        $testDsn = 'mysql:host=' . ($reqHost ?: $dbConfig['host']) . ';port=' . intval($body['port'] ?? $dbConfig['port']) . ';dbname=' . ($reqDb ?: $dbConfig['name']) . ';charset=utf8mb4';
+        try {
+            $testPdo = new PDO($testDsn, $reqUser ?: $dbConfig['user'], (string)$body['password'], [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION, PDO::ATTR_TIMEOUT => 4]);
+            $row = $testPdo->query('SELECT VERSION() as v')->fetch();
+            http_response_code(200);
+            echo json_encode(['success' => true, 'message' => 'Successfully connected to MySQL ' . ($row['v'] ?? ''), 'version' => $row['v'] ?? 'Unknown']);
+            exit;
+        } catch (Exception $e) {
+            http_response_code(400);
+            echo json_encode(['success' => false, 'message' => 'Database connection test failed.']);
+            exit;
+        }
+    }
     $stmt = $pdo->query('SELECT VERSION() as v');
     $row = $stmt->fetch();
     http_response_code(200);
@@ -8542,9 +8619,10 @@ if (in_array($cleanPath, ['/db/test-connection', '/db/test', '/db.php'])) {
     exit;
 }
 
-// Database Status & Table Inventory
+// Database Status & Table Inventory (Protected Admin Only)
 if ($method === 'GET' && in_array($cleanPath, ['/db/status', '/db'])) {
     $pdo = getDbConnection($dbConfig);
+    requireAdminUserPhp($pdo);
     $tables = [];
     try {
         $stmt = $pdo->query('SHOW TABLES');
@@ -8583,13 +8661,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/db/status', '/db'])) {
     exit;
 }
 
-// POST /api/db/migrate - Initialize Database Schema (Protected)
+// POST /api/db/migrate - Initialize Database Schema (Strict Admin-Only)
 if ($method === 'POST' && in_array($cleanPath, ['/db/migrate', '/db/migrate/'])) {
     $pdo = getDbConnection($dbConfig);
-    $remoteIp = $_SERVER['REMOTE_ADDR'] ?? '';
-    if (!in_array($remoteIp, ['127.0.0.1', '::1'], true)) {
-        requireAdminUserPhp($pdo);
-    }
+    requireAdminUserPhp($pdo);
     ensureRequiredTables($pdo, true);
 
     $tables = [];
@@ -9236,9 +9311,12 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/logout', '/auth/logout/']
     exit;
 }
 
-// POST /api/auth/change-password
+// POST /api/auth/change-password (Protected: Authenticated Self or Admin Only)
 if ($method === 'POST' && in_array($cleanPath, ['/auth/change-password', '/auth/change-password/'])) {
-    $userId = trim($body['userId'] ?? '');
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    $userId = trim($body['userId'] ?? ($actor['id'] ?? ''));
     $oldPass = trim($body['oldPassword'] ?? '');
     $newPass = trim($body['newPassword'] ?? '');
     if (empty($userId) || empty($oldPass) || empty($newPass)) {
@@ -9251,9 +9329,20 @@ if ($method === 'POST' && in_array($cleanPath, ['/auth/change-password', '/auth/
         echo json_encode(['success' => false, 'message' => 'New password must be at least 6 characters long.']);
         exit;
     }
-    $pdo = getDbConnection($dbConfig);
-    ensureRequiredTables($pdo);
     $rawCustId = preg_replace('/^usr-/', '', $userId);
+    $actorRoleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+    $isActorAdmin = in_array($actorRoleUpper, ['ADMIN', 'SUPER ADMIN'], true);
+    $actorIds = array_filter([
+        trim((string)($actor['id'] ?? '')),
+        trim((string)($actor['userId'] ?? '')),
+        preg_replace('/^usr-/', '', trim((string)($actor['id'] ?? ''))),
+        preg_replace('/^usr-/', '', trim((string)($actor['customerId'] ?? '')))
+    ]);
+    if (!$isActorAdmin && !in_array($userId, $actorIds, true) && !in_array($rawCustId, $actorIds, true)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: You can only change your own account password.']);
+        exit;
+    }
     $currentHash = null;
     $resolvedEmail = '';
 
@@ -9636,6 +9725,19 @@ if ($method === 'GET' && preg_match('#^/(?:employees|employee)/([^/]+)/documents
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
     $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: Customers cannot access employee documents.']);
+        exit;
+    }
+    $actorRoleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+    $isAdminOrHr = in_array($actorRoleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER'], true);
+    $isSelfEmp = in_array($empId, array_filter([$actor['id'] ?? '', $actor['userId'] ?? '', $actor['employeeId'] ?? '']), true);
+    if (!$isAdminOrHr && !$isSelfEmp) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: You can only view your own employee documents.']);
+        exit;
+    }
     $stmt = $pdo->prepare('SELECT * FROM `solar_employee_documents` WHERE `employee_id` = ? ORDER BY `uploaded_at` DESC');
     $stmt->execute([$empId]);
     $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
@@ -9932,7 +10034,7 @@ if ($method === 'POST' && preg_match('#^/(?:employees|employee)/([^/]+)/photo/up
     exit;
 }
 
-// GET /api/uploads/employees/{employeeId}/{category}/{filename} - Streaming fallback for uploaded files
+// GET /api/uploads/employees/{employeeId}/{category}/{filename} - Authenticated Streaming for Employee Uploads
 if ($method === 'GET' && preg_match('#^/uploads/employees/([^/]+)/([^/]+)/([^/]+)/?$#', $cleanPath, $matches)) {
     $rawEmp = urldecode($matches[1]);
     $rawCat = urldecode($matches[2]);
@@ -9942,11 +10044,26 @@ if ($method === 'GET' && preg_match('#^/uploads/employees/([^/]+)/([^/]+)/([^/]+
         echo json_encode(['success' => false, 'error' => 'Invalid file path access request.']);
         exit;
     }
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot access employee files.']);
+        exit;
+    }
     $safeEmpId = preg_replace('/[^a-zA-Z0-9_-]/', '_', basename($rawEmp));
     $safeCat = preg_replace('/[^a-zA-Z0-9_-]/', '_', basename($rawCat));
     $safeName = basename($rawFile);
-    $fullPath = dirname(__DIR__) . '/uploads/employees/' . $safeEmpId . '/' . $safeCat . '/' . $safeName;
-    if (!file_exists($fullPath) || !is_file($fullPath)) {
+    $fullPath = resolveUploadFilePathPhp('employees/' . $safeEmpId . '/' . $safeCat . '/' . $safeName);
+    if (!$fullPath) {
+        $baseDir = @realpath(dirname(__DIR__) . '/uploads/employees');
+        $candPath = @realpath(dirname(__DIR__) . '/uploads/employees/' . $safeEmpId . '/' . $safeCat . '/' . $safeName);
+        if ($baseDir && $candPath && is_file($candPath) && str_starts_with($candPath, rtrim($baseDir, '/\\') . DIRECTORY_SEPARATOR)) {
+            $fullPath = $candPath;
+        }
+    }
+    if (!$fullPath || !file_exists($fullPath) || !is_file($fullPath)) {
         http_response_code(404);
         echo json_encode(['success' => false, 'error' => 'File not found on server.']);
         exit;
@@ -9964,9 +10081,10 @@ if ($method === 'GET' && preg_match('#^/uploads/employees/([^/]+)/([^/]+)/([^/]+
     $mime = $mimeMap[$ext] ?? 'application/octet-stream';
     header_remove('Content-Type');
     header('Content-Type: ' . $mime);
+    header('X-Content-Type-Options: nosniff');
     header('Content-Length: ' . filesize($fullPath));
     header('Content-Disposition: inline; filename="' . str_replace('"', '', $safeName) . '"');
-    header('Cache-Control: public, max-age=86400');
+    header('Cache-Control: private, no-store');
     readfile($fullPath);
     exit;
 }
@@ -10193,7 +10311,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/customers/import', '/customers
             $load = floatval($raw['sanctionedLoadKw'] ?? ($raw['sanctioned_load_kw'] ?? 0));
             $stat = $raw['status'] ?? 'ACTIVE';
             $elec = trim($raw['electricityConsumerNo'] ?? ($raw['electricity_consumer_no'] ?? ''));
-            $pass = trim($raw['password'] ?? '123456');
+            $pass = !empty($raw['password']) ? trim((string)$raw['password']) : bin2hex(random_bytes(8));
             $hash = password_hash($pass, PASSWORD_BCRYPT);
 
             $insertStmt->execute([
@@ -10252,6 +10370,12 @@ if ($method === 'POST' && in_array($cleanPath, ['/customers/import', '/customers
 if ($method === 'POST' && in_array($cleanPath, ['/projects/import', '/projects/import/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: Customers cannot import projects.']);
+        exit;
+    }
 
     $projects = $body['projects'] ?? ($body['rows'] ?? []);
     if (!is_array($projects) || empty($projects)) {
@@ -10393,7 +10517,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/projects/import', '/projects/i
                     ) VALUES (?, ?, ?, ?, 'Commercial', ?, ?, ?, ?, ?, 'Gujarat', '380001', ?, 'ACTIVE')
                     ON DUPLICATE KEY UPDATE `name` = VALUES(`name`)
                 ");
-                $defaultPass = password_hash('123456', PASSWORD_BCRYPT);
+                $defaultPass = password_hash(bin2hex(random_bytes(8)), PASSWORD_BCRYPT);
                 $cleanPhone = $raw['phone'] ?? '+91 98000 00000';
                 $cleanEmail = $raw['email'] ?? (preg_replace('/[^a-z0-9]/', '', $normCust) . '@example.com');
                 $stmtNewC->execute([
@@ -10465,6 +10589,12 @@ if ($method === 'POST' && in_array($cleanPath, ['/projects/import', '/projects/i
 if ($method === 'POST' && in_array($cleanPath, ['/leads/import', '/leads/import/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: Customers cannot import leads.']);
+        exit;
+    }
 
     $leads = $body['leads'] ?? ($body['rows'] ?? (is_array($body) && isset($body[0]) ? $body : []));
     if (!is_array($leads) || empty($leads)) {
@@ -10759,6 +10889,12 @@ if ($method === 'POST' && in_array($cleanPath, ['/employees/import', '/employees
 if ($method === 'POST' && in_array($cleanPath, ['/products/import', '/products/import/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: Customers cannot import products.']);
+        exit;
+    }
 
     $products = $body['products'] ?? ($body['rows'] ?? (is_array($body) && isset($body[0]) ? $body : []));
     if (!is_array($products) || empty($products)) {
@@ -10940,6 +11076,12 @@ if ($method === 'POST' && in_array($cleanPath, ['/products/import', '/products/i
 if ($method === 'POST' && in_array($cleanPath, ['/vendors/import', '/vendors/import/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: Customers cannot import vendors.']);
+        exit;
+    }
 
     $vendors = $body['vendors'] ?? ($body['rows'] ?? (is_array($body) && isset($body[0]) ? $body : []));
     if (!is_array($vendors) || empty($vendors)) {
@@ -11102,6 +11244,12 @@ if ($method === 'POST' && in_array($cleanPath, ['/vendors/import', '/vendors/imp
 if ($method === 'POST' && in_array($cleanPath, ['/payments/import', '/payments/import/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: Customers cannot import payments.']);
+        exit;
+    }
 
     $payments = $body['payments'] ?? ($body['rows'] ?? (is_array($body) && isset($body[0]) ? $body : []));
     if (!is_array($payments) || empty($payments)) {
@@ -11236,6 +11384,12 @@ if ($method === 'POST' && in_array($cleanPath, ['/payments/import', '/payments/i
 if ($method === 'POST' && in_array($cleanPath, ['/expenses/import', '/expenses/import/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: Customers cannot import expenses.']);
+        exit;
+    }
 
     $expenses = $body['expenses'] ?? ($body['rows'] ?? (is_array($body) && isset($body[0]) ? $body : []));
     if (!is_array($expenses) || empty($expenses)) {
@@ -11365,6 +11519,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/expenses/import', '/expenses/i
 if ($method === 'POST' && in_array($cleanPath, ['/attendance/import', '/attendance/import/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    requireAdminOrHrUserPhp($pdo);
 
     $attendance = $body['attendance'] ?? ($body['rows'] ?? (is_array($body) && isset($body[0]) ? $body : []));
     if (!is_array($attendance) || empty($attendance)) {
@@ -11491,6 +11646,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/attendance/import', '/attendan
 if ($method === 'POST' && in_array($cleanPath, ['/service-tickets/import', '/service-tickets/import/', '/service/import', '/service/import/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    requireAdminUserPhp($pdo);
 
     $tickets = $body['tickets'] ?? ($body['service'] ?? ($body['rows'] ?? (is_array($body) && isset($body[0]) ? $body : [])));
     if (!is_array($tickets) || empty($tickets)) {
@@ -11625,21 +11781,32 @@ if ($method === 'POST' && in_array($cleanPath, ['/sync/push', '/sync/push/'])) {
     $isCustomer = (strtoupper((string)($actor['accountType'] ?? '')) === 'CUSTOMER') || in_array(strtolower($actorRole), ['customer', 'client'], true);
 
     if ($isCustomer) {
+        if ($action === 'delete') {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot delete records.']);
+            exit;
+        }
         if (!in_array($normCol, ['service_tickets', 'solar_service_tickets', 'notifications', 'solar_notifications'], true)) {
             http_response_code(403);
             echo json_encode(['success' => false, 'error' => 'Forbidden: Customers have read-only access to project stages, progress, and system data.']);
             exit;
         }
-    } elseif (in_array($normCol, ['users', 'solar_users', 'acl_config', 'solar_acl_config', 'settings', 'solar_system_settings', 'warehouses', 'solar_warehouses', 'vendor_sales_invoices', 'solar_vendor_sales_invoices'], true)) {
+    } elseif (in_array($normCol, ['users', 'solar_users', 'acl_config', 'solar_acl_config', 'acl_audit_logs', 'solar_acl_audit_logs', 'settings', 'solar_system_settings', 'warehouses', 'solar_warehouses', 'vendor_sales_invoices', 'solar_vendor_sales_invoices'], true)) {
         if (!in_array(strtoupper(trim((string)$actorRole)), ['ADMIN', 'SUPER ADMIN'], true)) {
             http_response_code(403);
-            echo json_encode(['success' => false, 'error' => 'Forbidden: Only Administrators can modify users, permissions, warehouses, system settings, or vendor sales invoices.']);
+            echo json_encode(['success' => false, 'error' => 'Forbidden: Only Administrators can modify users, permissions, audit logs, warehouses, system settings, or vendor sales invoices.']);
             exit;
         }
-    } elseif (in_array($normCol, ['employees', 'employee', 'solar_employees', 'solar_employee'], true)) {
+    } elseif (in_array($normCol, ['employees', 'employee', 'solar_employees', 'solar_employee', 'holidays', 'solar_holidays'], true)) {
         if (!in_array($actorRole, ['Admin', 'Super Admin', 'HR Manager'], true)) {
             http_response_code(403);
-            echo json_encode(['success' => false, 'error' => 'Forbidden: Only Administrators or HR Managers can modify employee directory records.']);
+            echo json_encode(['success' => false, 'error' => 'Forbidden: Only Administrators or HR Managers can modify employee directory or holiday records.']);
+            exit;
+        }
+    } elseif (in_array($normCol, ['payslips', 'solar_payslips'], true)) {
+        if (!in_array($actorRole, ['Admin', 'Super Admin', 'HR Manager', 'Accountant'], true)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'error' => 'Forbidden: Only Administrators, HR Managers, or Accountants can modify payslips.']);
             exit;
         }
     } elseif (in_array($normCol, ['customers', 'solar_customers'], true)) {
@@ -11650,27 +11817,39 @@ if ($method === 'POST' && in_array($cleanPath, ['/sync/push', '/sync/push/'])) {
         }
     }
 
-    // Enforce Admin-only updates on existing service tickets or technician assignments via /sync/push
-    if (in_array($normCol, ['service_tickets', 'solar_service_tickets'], true) && is_array($item)) {
-        $isActorAdmin = in_array(strtoupper(trim((string)$actorRole)), ['ADMIN', 'SUPER ADMIN'], true);
-        if (!$isActorAdmin) {
-            if ($action === 'delete') {
-                http_response_code(403);
-                echo json_encode(['success' => false, 'error' => 'Forbidden: Only Administrators can delete service tickets.']);
-                exit;
+    // Enforce Customer notification scoping and Admin-only updates on existing service tickets
+    $sanitizeSyncItem = function ($entry) use ($pdo, $normCol, $actor, $actorRole, $isCustomer, $action) {
+        if (!is_array($entry)) return $entry;
+        if (in_array($normCol, ['notifications', 'solar_notifications'], true) && $isCustomer) {
+            $custId = trim((string)($actor['customerId'] ?? $actor['linkedEntityId'] ?? ''));
+            if (!empty($entry['customerId']) && $custId !== '' && trim((string)$entry['customerId']) !== $custId) {
+                throw new Exception('Forbidden: Customers cannot modify another customer notification.', 403);
             }
-            $existingTk = !empty($item['id']) ? getServiceTicketRowPhp($pdo, $item['id']) : null;
-            if ($existingTk) {
-                http_response_code(403);
-                echo json_encode(['success' => false, 'error' => 'Forbidden: Only Administrators can modify service ticket status, priority, or technician assignment.']);
-                exit;
-            }
-            $item['status'] = 'OPEN';
-            $item['assignedTechnicianId'] = '';
-            $item['assignedTechnicianName'] = '';
-            $item['assignedToName'] = 'Unassigned';
+            if ($custId !== '') $entry['customerId'] = $custId;
+            $entry['userId'] = $actor['id'] ?? '';
         }
-    }
+        if (in_array($normCol, ['service_tickets', 'solar_service_tickets'], true)) {
+            $isActorAdmin = in_array(strtoupper(trim((string)$actorRole)), ['ADMIN', 'SUPER ADMIN'], true);
+            if (!$isActorAdmin) {
+                if ($action === 'delete') {
+                    throw new Exception('Forbidden: Only Administrators can delete service tickets.', 403);
+                }
+                $existingTk = !empty($entry['id']) ? getServiceTicketRowPhp($pdo, $entry['id']) : null;
+                if ($existingTk) {
+                    throw new Exception('Forbidden: Only Administrators can modify service ticket status, priority, or technician assignment.', 403);
+                }
+                $entry['status'] = 'OPEN';
+                $entry['assignedTechnicianId'] = '';
+                $entry['assignedTechnicianName'] = '';
+                $entry['assignedToName'] = 'Unassigned';
+                if ($isCustomer && !empty($actor['customerId'] ?? $actor['linkedEntityId'] ?? '')) {
+                    $entry['customerId'] = $actor['customerId'] ?? $actor['linkedEntityId'];
+                    $entry['customerName'] = $entry['customerName'] ?? ($actor['name'] ?? 'Customer');
+                }
+            }
+        }
+        return $entry;
+    };
 
     // For singleton stores like settings and acl_config
     if (!$item && ($collection === 'settings' || $collection === 'acl_config')) {
@@ -11689,6 +11868,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/sync/push', '/sync/push/'])) {
 
         // Handle single item save
         if ($item) {
+            $item = $sanitizeSyncItem($item);
             $saved = saveItemToDb($pdo, $collection, $item, $actor);
             http_response_code(200);
             echo json_encode(['success' => true, 'data' => $saved, 'message' => "Saved to $collection in MySQL"]);
@@ -11700,7 +11880,8 @@ if ($method === 'POST' && in_array($cleanPath, ['/sync/push', '/sync/push/'])) {
             $pdo->beginTransaction();
             foreach ($items as $it) {
                 if ($it && (!empty($it['id']) || $collection === 'settings' || $collection === 'acl_config')) {
-                    saveItemToDb($pdo, $collection, $it, $actor);
+                    $sanitizedIt = $sanitizeSyncItem($it);
+                    saveItemToDb($pdo, $collection, $sanitizedIt, $actor);
                 }
             }
             $pdo->commit();

@@ -294,12 +294,17 @@ async function runTest() {
   }
 
   console.log('\nStep 2: Directly inspecting live MySQL InnoDB database tables...');
-  const conn = await mysql.createConnection({
-    host: '127.0.0.1',
-    user: 'u238683373_rejoy_solar',
-    password: ';Fl:$tn/9C&d',
-    database: 'u238683373_rejoy_solar'
-  });
+  const dbConfig = {
+    host: (process.env.DB_HOST || '').trim(),
+    port: Number(process.env.DB_PORT || 3306),
+    user: (process.env.DB_USER || '').trim(),
+    password: process.env.DB_PASS || process.env.DB_PASSWORD || '',
+    database: (process.env.DB_NAME || '').trim()
+  };
+  if (!dbConfig.host || !dbConfig.user || !dbConfig.database) {
+    throw new Error('DB_HOST, DB_USER, and DB_NAME environment variables are required.');
+  }
+  const conn = await mysql.createConnection(dbConfig);
 
   const tableMap = {
     customers: { table: 'solar_customers', idCol: 'id', idVal: testRecords.customers.id },
@@ -399,12 +404,7 @@ async function runTest() {
   console.log('  ✓ Successfully pushed settings via /api/sync/push');
 
   // Query solar_system_settings directly
-  const conn2 = await mysql.createConnection({
-    host: '127.0.0.1',
-    user: 'u238683373_rejoy_solar',
-    password: ';Fl:$tn/9C&d',
-    database: 'u238683373_rejoy_solar'
-  });
+  const conn2 = await mysql.createConnection(dbConfig);
   const [settingsRows] = await conn2.query('SELECT `setting_value` FROM `solar_system_settings` WHERE `setting_key` = ?', ['global_settings']);
   const parsedSettings = JSON.parse(settingsRows[0].setting_value);
   if (parsedSettings.companyName !== testSettings.companyName) {

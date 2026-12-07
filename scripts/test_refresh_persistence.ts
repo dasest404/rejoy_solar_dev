@@ -55,13 +55,18 @@ async function runTests() {
   try {
     // 1. Test Admin Login
     console.log('\n--- STEP 1: Admin Login & HttpOnly Cookie Issuance ---');
+    const testEmail = process.env.TEST_ADMIN_EMAIL || 'admin@rejoysolar.com';
+    const testPassword = process.env.TEST_ADMIN_PASSWORD || '';
+    if (!testPassword) {
+      throw new Error('TEST_ADMIN_PASSWORD environment variable is required to run session persistence tests.');
+    }
     const loginRes = await fetch(`${baseUrl}/auth/login`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-forwarded-proto': 'https' // Simulate Cloud Run HTTPS proxy
       },
-      body: JSON.stringify({ email: 'admin@rejoysolar.com', password: '123456' })
+      body: JSON.stringify({ email: testEmail, password: testPassword })
     });
 
     const setCookieHeaders = loginRes.headers.getSetCookie ? loginRes.headers.getSetCookie() : [loginRes.headers.get('set-cookie') || ''];

@@ -96,42 +96,44 @@ export async function ensureLocalMySqlRunning(host: string = '127.0.0.1', port: 
     console.error('[MySQL Supervisor] Error spawning daemon:', err?.message || err);
   }
 
-  // Poll until MySQL accepts connections (up to 15 seconds)
+    // Poll until MySQL accepts connections (up to 15 seconds)
   for (let i = 0; i < 30; i++) {
     await new Promise((r) => setTimeout(r, 500));
     if (await isPortOpen(port, '127.0.0.1')) {
       console.log(`[MySQL Supervisor] MySQL daemon successfully started and accepting connections on port ${port}!`);
-      
-      // Bootstrap database and privileges if needed using safe stdin (avoids shell character expansion on $ and &)
-      try {
-        const setupSql = [
-          'CREATE DATABASE IF NOT EXISTS `u238683373_rejoy_solar` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;',
-          "CREATE USER IF NOT EXISTS 'u238683373_rejoy_solar'@'localhost' IDENTIFIED BY ';Fl:$tn/9C&d';",
-          "CREATE USER IF NOT EXISTS 'u238683373_rejoy_solar'@'127.0.0.1' IDENTIFIED BY ';Fl:$tn/9C&d';",
-          "CREATE USER IF NOT EXISTS 'u238683373_rejoy_solar'@'%' IDENTIFIED BY ';Fl:$tn/9C&d';",
-          "ALTER USER 'u238683373_rejoy_solar'@'localhost' IDENTIFIED BY ';Fl:$tn/9C&d';",
-          "ALTER USER 'u238683373_rejoy_solar'@'127.0.0.1' IDENTIFIED BY ';Fl:$tn/9C&d';",
-          "ALTER USER 'u238683373_rejoy_solar'@'%' IDENTIFIED BY ';Fl:$tn/9C&d';",
-          "GRANT ALL PRIVILEGES ON `u238683373_rejoy_solar`.* TO 'u238683373_rejoy_solar'@'localhost';",
-          "GRANT ALL PRIVILEGES ON `u238683373_rejoy_solar`.* TO 'u238683373_rejoy_solar'@'127.0.0.1';",
-          "GRANT ALL PRIVILEGES ON `u238683373_rejoy_solar`.* TO 'u238683373_rejoy_solar'@'%';",
-          'FLUSH PRIVILEGES;'
-        ].join('\n');
-        execSync('mysql', { input: setupSql, stdio: ['pipe', 'ignore', 'ignore'] });
-        console.log('[MySQL Supervisor] Verified database & user permissions.');
-      } catch (e: any) {
-        console.warn('[MySQL Supervisor] Notice provisioning local DB user:', e?.message || e);
-      }
 
-      // Check if tables exist, if not import database.sql
-      try {
-        const dumpPath = path.join(process.cwd(), 'database.sql');
-        if (fs.existsSync(dumpPath)) {
-          execSync(`mysql u238683373_rejoy_solar < "${dumpPath}"`, { stdio: 'ignore' });
-          console.log('[MySQL Supervisor] Baseline database.sql schema verified in MySQL.');
+      const envDbUser = (process.env.DB_USER || '').trim();
+      const envDbPass = process.env.DB_PASS ?? process.env.DB_PASSWORD ?? '';
+      const envDbName = (process.env.DB_NAME || '').trim();
+      const validIdent = (s: string) => /^[a-zA-Z0-9_]+$/.test(s);
+      const escapeSqlStr = (s: string) => s.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+
+      if (envDbUser && envDbPass && envDbName && validIdent(envDbUser) && validIdent(envDbName)) {
+        try {
+          const escapedPass = escapeSqlStr(envDbPass);
+          const setupSql = [
+            `CREATE DATABASE IF NOT EXISTS \`${envDbName}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;`,
+            `CREATE USER IF NOT EXISTS '${envDbUser}'@'localhost' IDENTIFIED BY '${escapedPass}';`,
+            `CREATE USER IF NOT EXISTS '${envDbUser}'@'127.0.0.1' IDENTIFIED BY '${escapedPass}';`,
+            `GRANT ALL PRIVILEGES ON \`${envDbName}\`.* TO '${envDbUser}'@'localhost';`,
+            `GRANT ALL PRIVILEGES ON \`${envDbName}\`.* TO '${envDbUser}'@'127.0.0.1';`,
+            'FLUSH PRIVILEGES;'
+          ].join('\n');
+          execSync('mysql', { input: setupSql, stdio: ['pipe', 'ignore', 'ignore'] });
+          console.log('[MySQL Supervisor] Verified database & user permissions from environment configuration.');
+        } catch (e: any) {
+          console.warn('[MySQL Supervisor] Notice provisioning local DB user:', e?.message || e);
         }
-      } catch (e: any) {
-        console.warn('[MySQL Supervisor] Notice executing database.sql dump:', e?.message || e);
+
+        try {
+          const dumpPath = path.join(process.cwd(), 'database.sql');
+          if (fs.existsSync(dumpPath)) {
+            execSync(`mysql \`${envDbName}\` < "${dumpPath}"`, { stdio: 'ignore' });
+            console.log('[MySQL Supervisor] Baseline database.sql schema verified in MySQL.');
+          }
+        } catch (e: any) {
+          console.warn('[MySQL Supervisor] Notice executing database.sql dump:', e?.message || e);
+        }
       }
 
       return true;

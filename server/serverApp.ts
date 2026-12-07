@@ -11,7 +11,7 @@ import zlib from 'zlib';
 import { createServer as createViteServer } from 'vite';
 import Pusher from 'pusher';
 import { GoogleGenAI } from '@google/genai';
-import { apiRouter, extractSessionToken } from './routes/apiRouter';
+import { apiRouter, extractSessionToken, isCustomerUser } from './routes/apiRouter';
 import { dbManager } from './mysqlDatabase';
 import { authService } from './services/authService';
 import { verifyToken } from './services/tokenService';
@@ -123,19 +123,53 @@ async function createServerApp(httpServer?: http.Server) {
       }
     });
 
-    const origin = req.headers.origin;
-    if (origin) {
+    const allowedEnvOrigins = new Set(
+      String(process.env.ALLOWED_ORIGINS || '')
+        .split(',')
+        .map(s => s.trim().replace(/\/+$/, '').toLowerCase())
+        .filter(Boolean)
+    );
+
+    const resolveOriginAllowed = (rawOrigin: string | undefined): boolean => {
+      if (!rawOrigin) return false;
+      const normalized = rawOrigin.trim().replace(/\/+$/, '').toLowerCase();
+      if (allowedEnvOrigins.has(normalized)) return true;
+      try {
+        const parsed = new URL(rawOrigin);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+        const reqHosts = [
+          String(req.headers.host || '').split(',')[0].trim().toLowerCase(),
+          String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase()
+        ].filter(Boolean);
+        if (reqHosts.includes(parsed.host.toLowerCase())) {
+          return true;
+        }
+        if (
+          process.env.NODE_ENV !== 'production' &&
+          (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1')
+        ) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    };
+
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const originAllowed = origin ? resolveOriginAllowed(origin) : false;
+
+    if (origin && originAllowed) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
-    } else {
-      const host = req.headers.host || 'localhost:3000';
-      const proto = req.secure ? 'https' : 'http';
-      res.setHeader('Access-Control-Allow-Origin', `${proto}://${host}`);
-      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Request-Id, x-auth-token, x-session-token, x-admin-token, x-admin-key');
+      res.setHeader('Access-Control-Expose-Headers', 'Set-Cookie, X-Request-Id, X-Response-Time');
+    } else if (!origin) {
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Request-Id, x-auth-token, x-session-token, x-admin-token, x-admin-key');
+      res.setHeader('Access-Control-Expose-Headers', 'Set-Cookie, X-Request-Id, X-Response-Time');
     }
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Request-Id, x-auth-token, x-session-token, x-admin-token, x-admin-key');
-    res.setHeader('Access-Control-Expose-Headers', 'Set-Cookie, X-Request-Id, X-Response-Time');
     res.setHeader('Vary', 'Origin, Cookie, Authorization, Accept-Encoding');
 
     if (req.path.startsWith('/api') || req.path.startsWith('/auth')) {
@@ -148,6 +182,10 @@ async function createServerApp(httpServer?: http.Server) {
     }
 
     if (req.method === 'OPTIONS') {
+      if (origin && !originAllowed) {
+        res.status(403).json({ success: false, error: 'Origin not allowed by CORS policy.' });
+        return;
+      }
       res.sendStatus(204);
       return;
     }
@@ -210,10 +248,81 @@ async function createServerApp(httpServer?: http.Server) {
     console.warn('[Server Startup] Notice creating uploads directory:', err?.message || err);
   }
 
-  // Serve persistent uploads securely
-  app.use('/uploads', express.static(uploadsDir, {
-    maxAge: '1d',
-    immutable: false
+  // Helper to resolve an authenticated user session on direct Express routes
+  const resolveSessionUser = async (req: express.Request): Promise<any | null> => {
+    const token = extractSessionToken(req);
+    if (!token) return null;
+    await dbManager.ensureConnected().catch(() => false);
+    const pool = dbManager.getPool();
+    if (pool) {
+      const val = await authService.validateSession(pool, token).catch(() => ({ valid: false, user: null }));
+      if (val.valid && val.user) return val.user;
+    }
+    const jwtVal = verifyToken(token);
+    if (jwtVal.valid && jwtVal.payload) {
+      return await dbManager.findUserByIdOrEmail(jwtVal.payload.sub || jwtVal.payload.email).catch(() => null);
+    }
+    return null;
+  };
+
+  // Serve persistent uploads strictly behind session authentication and role/ownership checks
+  app.use('/uploads', async (req, res, next) => {
+    try {
+      const actor = await resolveSessionUser(req);
+      if (!actor) {
+        res.status(401).json({ success: false, error: 'Authentication required to access uploaded files.' });
+        return;
+      }
+      if (['DISABLED', 'INACTIVE'].includes(String(actor.status || 'ACTIVE').toUpperCase())) {
+        res.status(403).json({ success: false, error: 'Account is disabled.' });
+        return;
+      }
+
+      const relPath = decodeURIComponent(req.path || '').replace(/\\/g, '/');
+      if (relPath.includes('..')) {
+        res.status(400).json({ success: false, error: 'Invalid file path.' });
+        return;
+      }
+      const resolvedFile = path.resolve(uploadsDir, relPath.replace(/^\/+/, ''));
+      if (resolvedFile !== uploadsDir && !resolvedFile.startsWith(uploadsDir + path.sep)) {
+        res.status(400).json({ success: false, error: 'Invalid file path.' });
+        return;
+      }
+
+      if (isCustomerUser(actor)) {
+        const projectMatch = relPath.match(/^\/projects\/([^/]+)\//);
+        if (!projectMatch) {
+          res.status(403).json({ success: false, error: 'Forbidden: Customer accounts cannot access internal files.' });
+          return;
+        }
+        const projectId = projectMatch[1];
+        const projects = await dbManager.getProjects().catch(() => []);
+        const proj = projects.find((p: any) => p.id === projectId);
+        const linkedCustId = String(actor.linkedEntityId || actor.customerId || '').trim();
+        const actorEmail = String(actor.email || '').trim().toLowerCase();
+        let owns = Boolean(proj && linkedCustId && proj.customerId === linkedCustId);
+        if (!owns && proj && actorEmail) {
+          const custs = await dbManager.getCustomers().catch(() => []);
+          const c = custs.find((x: any) => x.id === proj.customerId);
+          if (c && String(c.email || '').trim().toLowerCase() === actorEmail) owns = true;
+        }
+        if (!owns) {
+          res.status(403).json({ success: false, error: 'Forbidden: You do not have permission to access this project file.' });
+          return;
+        }
+      }
+
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, no-store');
+      next();
+    } catch {
+      res.status(401).json({ success: false, error: 'Authentication required to access uploaded files.' });
+    }
+  }, express.static(uploadsDir, {
+    maxAge: 0,
+    immutable: false,
+    index: false,
+    dotfiles: 'deny'
   }));
 
   app.use('/api', apiRouter);
@@ -261,15 +370,25 @@ async function createServerApp(httpServer?: http.Server) {
     });
   });
 
-  // DB Status Check (Live MySQL Pool)
-  app.get(['/api/db', '/api/db.php'], (_req, res) => {
+  // DB Status Check (Admin-only Live MySQL Pool Diagnostics)
+  app.get(['/api/db', '/api/db.php'], async (req, res) => {
+    const actor = await resolveSessionUser(req);
+    if (!actor) {
+      res.status(401).json({ success: false, error: 'Authentication required.' });
+      return;
+    }
+    const roleUpper = String(actor.role || '').trim().toUpperCase();
+    if (roleUpper !== 'ADMIN' && roleUpper !== 'SUPER ADMIN') {
+      res.status(403).json({ success: false, error: 'Access denied: Administrator role required.' });
+      return;
+    }
     const status = dbManager.getStatus();
     res.json({
       status: status.connected ? 'ONLINE' : 'OFFLINE',
       ...status,
       message: status.connected
         ? `Connected to MySQL database "${status.database}" on ${status.host}:${status.port}`
-        : `MySQL database is not reachable on ${status.host}:${status.port}.`
+        : `MySQL database is not reachable on ${status.host || 'configured host'}:${status.port}.`
     });
   });
 
@@ -941,9 +1060,12 @@ async function createServerApp(httpServer?: http.Server) {
     }
   });
 
-  // Gemini Generative Language Proxy Endpoint
+  // Gemini Generative Language Proxy Endpoint (Authenticated Staff/Admin Only)
   app.post(['/api/gemini', '/api/gemini.php'], async (req, res) => {
     try {
+      const actor = await authenticateStaffSession(req, res);
+      if (!actor) return;
+
       const { prompt, systemInstruction, model } = req.body || {};
 
       if (!prompt || typeof prompt !== 'string') {

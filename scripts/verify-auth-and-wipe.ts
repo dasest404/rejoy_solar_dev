@@ -10,12 +10,15 @@ async function runAuthAndWipeTests() {
 
   // 1. Verify DB Connection using .env
   const config = {
-    host: process.env.DB_HOST || '127.0.0.1',
+    host: (process.env.DB_HOST || '').trim(),
     port: Number(process.env.DB_PORT || 3306),
-    user: process.env.DB_USER || 'u238683373_rejoy_solar',
-    password: process.env.DB_PASS || ';Fl:$tn/9C&d',
-    database: process.env.DB_NAME || 'u238683373_rejoy_solar',
+    user: (process.env.DB_USER || '').trim(),
+    password: process.env.DB_PASS || process.env.DB_PASSWORD || '',
+    database: (process.env.DB_NAME || '').trim(),
   };
+  if (!config.host || !config.user || !config.database) {
+    throw new Error('DB_HOST, DB_USER, and DB_NAME environment variables are required.');
+  }
 
   const connection = await mysql.createConnection(config);
   console.log(`[PASS] Connected directly to MySQL database "${config.database}" as user "${config.user}".`);

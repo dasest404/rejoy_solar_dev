@@ -68,10 +68,14 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const HOST_REGEX = /^[a-zA-Z0-9.-]+$/;
 
 function deriveEncryptionKey(): Buffer {
-  const secretMaterial =
+  const secretMaterial = (
     process.env.EMAIL_ENCRYPTION_KEY ||
     process.env.SESSION_SECRET ||
-    'rejoy-solar-epc-erp-email-kms-2026';
+    ''
+  ).trim();
+  if (!secretMaterial) {
+    throw new Error('EMAIL_ENCRYPTION_KEY or SESSION_SECRET environment variable must be configured for SMTP credential encryption.');
+  }
   return crypto.createHash('sha256').update(secretMaterial, 'utf8').digest();
 }
 

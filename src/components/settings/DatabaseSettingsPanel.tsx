@@ -30,9 +30,9 @@ export const DatabaseSettingsPanel: React.FC = () => {
   const [dbConfig, setDbConfig] = useState({
     host: '127.0.0.1',
     port: 3306,
-    user: 'u238683373_rejoy_solar',
+    user: '',
     password: '',
-    database: 'u238683373_rejoy_solar'
+    database: ''
   });
 
   const loadStatus = async () => {
@@ -215,11 +215,11 @@ export const DatabaseSettingsPanel: React.FC = () => {
             </div>
             <div className="flex items-center justify-between pb-2 border-b border-slate-100 text-xs">
               <span className="text-slate-500 font-medium">Target Database</span>
-              <span className="font-mono font-bold text-slate-800">{status?.database || 'u238683373_rejoy_solar'}</span>
+              <span className="font-mono font-bold text-slate-800">{status?.database || 'Not configured'}</span>
             </div>
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-500 font-medium">Host : Port</span>
-              <span className="font-mono font-bold text-slate-800">{status?.host || '127.0.0.1'}:{status?.port || 3306}</span>
+              <span className="font-mono font-bold text-slate-800">{status?.host || 'Not configured'}:{status?.port || 3306}</span>
             </div>
             {!status?.connected && status?.message && (
               <div className="mt-2 p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] text-rose-800 font-medium">
@@ -280,7 +280,7 @@ export const DatabaseSettingsPanel: React.FC = () => {
 
           <ol className="text-xs text-slate-600 space-y-2.5 pt-1 list-decimal list-inside">
             <li>
-              <span className="font-semibold text-slate-800">Create MySQL DB:</span> In cPanel or phpMyAdmin create <code className="bg-slate-100 px-1 py-0.5 rounded text-[11px]">u238683373_rejoy_solar</code>.
+              <span className="font-semibold text-slate-800">Create MySQL DB:</span> In cPanel or phpMyAdmin create your target MySQL database (matching <code className="bg-slate-100 px-1 py-0.5 rounded text-[11px]">DB_NAME</code>).
             </li>
             <li>
               <span className="font-semibold text-slate-800">Import Dump:</span> Click <em>Import</em> in phpMyAdmin and choose <code className="bg-slate-100 px-1 py-0.5 rounded text-[11px]">database.sql</code>.

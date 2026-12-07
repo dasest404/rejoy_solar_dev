@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS `solar_customers` (
   `customer_type` VARCHAR(32) DEFAULT 'Residential',
   `phone` VARCHAR(32) NOT NULL,
   `email` VARCHAR(191) DEFAULT '',
-  `password` VARCHAR(255) NOT NULL DEFAULT '123456',
+  `password` VARCHAR(255) NOT NULL DEFAULT '',
   `site_address` TEXT NOT NULL,
   `city` VARCHAR(128) NOT NULL,
   `state` VARCHAR(128) DEFAULT 'Gujarat',

@@ -370,7 +370,7 @@ export function parseAndValidateCSV(text: string, module: ExportModule): ImportV
       const pincode = (pinIdx >= 0 ? cols[pinIdx] : '') || '380001';
       const gstNumber = (cols[gstIdx] ?? '').trim();
       const sanctionedLoadKw = Number(cols[loadIdx]) || 0;
-      const rawPass = (passIdx >= 0 ? cols[passIdx] : '') || '123456';
+      const rawPass = (passIdx >= 0 ? String(cols[passIdx] ?? '').trim() : '');
 
       if (!name) {
         failed++;

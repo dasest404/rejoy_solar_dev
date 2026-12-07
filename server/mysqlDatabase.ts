@@ -2,6 +2,7 @@ import dotenv from 'dotenv';
 dotenv.config();
 
 import mysql from 'mysql2/promise';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import bcrypt from 'bcryptjs';
@@ -38,14 +39,25 @@ export interface DbConfig {
 }
 
 export function getDbConfigFromEnv(): DbConfig {
-  const host = (process.env.DB_HOST || '127.0.0.1').trim();
   return {
-    host,
+    host: (process.env.DB_HOST || '').trim(),
     port: Number(process.env.DB_PORT) || 3306,
-    user: (process.env.DB_USER || 'u238683373_rejoy_solar').trim(),
-    password: process.env.DB_PASS || process.env.DB_PASSWORD || ';Fl:$tn/9C&d',
-    database: (process.env.DB_NAME || 'u238683373_rejoy_solar').trim()
+    user: (process.env.DB_USER || '').trim(),
+    password: process.env.DB_PASS ?? process.env.DB_PASSWORD ?? '',
+    database: (process.env.DB_NAME || '').trim()
   };
+}
+
+export function validateDbConfig(cfg: Partial<DbConfig>): { valid: boolean; missing: string[] } {
+  const missing: string[] = [];
+  if (!cfg.host || !String(cfg.host).trim()) missing.push('DB_HOST');
+  if (!cfg.user || !String(cfg.user).trim()) missing.push('DB_USER');
+  if (!cfg.database || !String(cfg.database).trim()) missing.push('DB_NAME');
+  const allowEmptyPass = String(process.env.DB_ALLOW_EMPTY_PASSWORD || '').toLowerCase() === 'true';
+  if (!allowEmptyPass && (!cfg.password || String(cfg.password) === '')) {
+    missing.push('DB_PASS');
+  }
+  return { valid: missing.length === 0, missing };
 }
 
 export class DbConnectionError extends Error {
@@ -93,7 +105,18 @@ class MySqlDatabaseManager {
   public async init(): Promise<{ connected: boolean; error?: string }> {
     this.config = getDbConfigFromEnv();
 
-    const isLocalHost = this.config.host === '127.0.0.1' || this.config.host === 'localhost' || this.config.host === '::1' || !this.config.host;
+    const cfgCheck = validateDbConfig(this.config);
+    if (!cfgCheck.valid) {
+      this.isConnected = false;
+      this.pool = null;
+      console.warn(`[MySQL] Required database environment variables are missing (${cfgCheck.missing.join(', ')}). Failing securely — API data requests will return HTTP 503 until configured.`);
+      return {
+        connected: false,
+        error: `Missing required database environment variables: ${cfgCheck.missing.join(', ')}`
+      };
+    }
+
+    const isLocalHost = this.config.host === '127.0.0.1' || this.config.host === 'localhost' || this.config.host === '::1';
     if (isLocalHost) {
       console.log('[MySQL] Target host is local. Ensuring local MySQL/MariaDB daemon is running...');
       const isRunning = await ensureLocalMySqlRunning(this.config.host || '127.0.0.1', this.config.port);
@@ -178,7 +201,25 @@ class MySqlDatabaseManager {
   }
 
   public async testConnection(customConfig: Partial<DbConfig>): Promise<{ success: boolean; message: string; version?: string }> {
-    const cfg = { ...this.config, ...customConfig };
+    const hasCustomTarget = Boolean(customConfig.host || customConfig.user || customConfig.database);
+    const cfg: DbConfig = hasCustomTarget
+      ? {
+          host: String(customConfig.host || '').trim(),
+          port: Number(customConfig.port) || 3306,
+          user: String(customConfig.user || '').trim(),
+          password: customConfig.password ?? '',
+          database: String(customConfig.database || '').trim()
+        }
+      : this.config;
+
+    const cfgCheck = validateDbConfig(cfg);
+    if (!cfgCheck.valid) {
+      return {
+        success: false,
+        message: `Incomplete database credentials for connection test (${cfgCheck.missing.join(', ')}).`
+      };
+    }
+
     let tempConn: mysql.Connection | null = null;
     try {
       tempConn = await mysql.createConnection({
@@ -1361,6 +1402,12 @@ class MySqlDatabaseManager {
   }
 
   private assertDbConnected(): void {
+    const cfgCheck = validateDbConfig(this.config);
+    if (!cfgCheck.valid) {
+      throw new DbConnectionError(
+        `Database environment variables are not configured (${cfgCheck.missing.join(', ')}). Service unavailable.`
+      );
+    }
     if (!this.isConnected || !this.pool) {
       throw new DbConnectionError(
         `MySQL database "${this.config.database}" at ${this.config.host}:${this.config.port} is disconnected. Cannot read or mutate business records without a live MySQL connection.`
@@ -2303,8 +2350,8 @@ class MySqlDatabaseManager {
       }
       existingCodes.add(customerCode.toUpperCase());
 
-      // Hash password
-      const rawPass = String(raw.password || '123456').trim();
+      // Hash password (generate cryptographically random password if omitted)
+      const rawPass = String(raw.password || '').trim() || crypto.randomBytes(12).toString('base64url');
       const hashedPassword = (rawPass.startsWith('$2a$') || rawPass.startsWith('$2b$') || rawPass.startsWith('$2y$'))
         ? rawPass
         : await bcrypt.hash(rawPass, 10);
@@ -14893,17 +14940,21 @@ class MySqlDatabaseManager {
     return await accountingService.getPurchaseReturns(this.pool);
   }
 
-  public async getAllData(options?: { role?: string }): Promise<Record<string, any>> {
+  public async getAllData(options?: { role?: string; user?: any }): Promise<Record<string, any>> {
     await this.ensureConnected();
     this.assertDbConnected();
 
-    const normalizedRole = String(options?.role || '').trim().toUpperCase();
-    const isCustomer = normalizedRole === 'CUSTOMER';
+    const actor = options?.user;
+    const normalizedRole = String(options?.role || actor?.role || '').trim().toUpperCase();
+    const isCustomer =
+      String(actor?.accountType || '').trim().toUpperCase() === 'CUSTOMER' ||
+      normalizedRole === 'CUSTOMER' ||
+      normalizedRole === 'CLIENT';
     const isAdminRole = normalizedRole === 'ADMIN' || normalizedRole === 'SUPER ADMIN';
 
-    // Execute in 4 bounded waves (<=8 concurrent queries) to avoid exhausting pool connections
+    // Execute in bounded waves (<=8 concurrent queries) to avoid exhausting pool connections
     // and skip internal-only collections at the SQL level for restricted roles.
-    const [customers, projects, payments, quotations, surveys, boms, service_tickets, amc_contracts] =
+    const [customersRaw, projectsRaw, paymentsRaw, quotationsRaw, surveysRaw, bomsRaw, serviceTicketsRaw, amcContractsRaw] =
       await Promise.all([
         this.getCustomers(),
         this.getProjects(),
@@ -14916,7 +14967,7 @@ class MySqlDatabaseManager {
       ]);
 
     const [
-      notifications,
+      notificationsRaw,
       settings,
       acl_config,
       products,
@@ -14930,8 +14981,8 @@ class MySqlDatabaseManager {
       this.getAclConfig(),
       this.getProducts(),
       this.getHolidays(),
-      this.getAttendance(),
-      this.getPayslips(),
+      isCustomer ? Promise.resolve([]) : this.getAttendance(),
+      isCustomer ? Promise.resolve([]) : this.getPayslips(),
       this.getWarehouses()
     ]);
 
@@ -14941,7 +14992,7 @@ class MySqlDatabaseManager {
       expenses,
       vendors,
       purchase_orders,
-      sales_invoices,
+      salesInvoicesRaw,
       stock_movements,
       stock_audits
     ] = await Promise.all([
@@ -14970,6 +15021,63 @@ class MySqlDatabaseManager {
       isCustomer ? Promise.resolve([]) : this.getUsers(),
       isCustomer ? Promise.resolve([]) : this.getAclAuditLogs()
     ]);
+
+    let customers = customersRaw;
+    let projects = projectsRaw;
+    let payments = paymentsRaw;
+    let quotations = quotationsRaw;
+    let surveys = surveysRaw;
+    let boms = bomsRaw;
+    let service_tickets = serviceTicketsRaw;
+    let amc_contracts = amcContractsRaw;
+    let sales_invoices = salesInvoicesRaw;
+    let notifications = notificationsRaw;
+
+    if (isCustomer) {
+      const actorCustId = String(actor?.customerId || actor?.linkedEntityId || '').trim();
+      const actorEmail = String(actor?.email || '').trim().toLowerCase();
+      const actorUserId = String(actor?.id || '').trim();
+
+      const matchedCustomers = customersRaw.filter((c: any) => {
+        if (actorCustId && String(c.id || '').trim() === actorCustId) return true;
+        if (!actorCustId && actorEmail && String(c.email || '').trim().toLowerCase() === actorEmail) return true;
+        return false;
+      });
+      const ownedCustomerIds = new Set<string>(
+        matchedCustomers.map((c: any) => String(c.id || '').trim()).filter(Boolean)
+      );
+      if (actorCustId) ownedCustomerIds.add(actorCustId);
+
+      const matchesCustomer = (rec: any) => {
+        const cid = String(rec?.customerId || rec?.customer_id || '').trim();
+        return Boolean(cid && ownedCustomerIds.has(cid));
+      };
+
+      customers = matchedCustomers;
+      projects = projectsRaw.filter(matchesCustomer);
+      const ownedProjectIds = new Set<string>(
+        projects.map((p: any) => String(p.id || '').trim()).filter(Boolean)
+      );
+
+      const matchesCustOrProj = (rec: any) => {
+        if (matchesCustomer(rec)) return true;
+        const pid = String(rec?.projectId || rec?.project_id || '').trim();
+        return Boolean(pid && ownedProjectIds.has(pid));
+      };
+
+      payments = paymentsRaw.filter(matchesCustOrProj);
+      quotations = quotationsRaw.filter(matchesCustOrProj);
+      surveys = surveysRaw.filter(matchesCustOrProj);
+      boms = bomsRaw.filter(matchesCustOrProj);
+      service_tickets = serviceTicketsRaw.filter(matchesCustOrProj);
+      amc_contracts = amcContractsRaw.filter(matchesCustOrProj);
+      sales_invoices = salesInvoicesRaw.filter(matchesCustOrProj);
+      notifications = notificationsRaw.filter((n: any) => {
+        const uid = String(n?.userId || n?.user_id || '').trim();
+        if (actorUserId && uid === actorUserId) return true;
+        return matchesCustOrProj(n);
+      });
+    }
 
     return {
       customers,

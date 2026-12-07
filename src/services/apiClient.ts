@@ -124,8 +124,8 @@ class ApiClient {
       return {
         success: false,
         connected: false,
-        host: '127.0.0.1',
-        database: 'u238683373_rejoy_solar',
+        host: '',
+        database: '',
         port: 3306,
         mode: 'DISCONNECTED',
         dumpAvailable: false,

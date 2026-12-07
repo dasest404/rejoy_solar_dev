@@ -1,6 +1,10 @@
 import crypto from 'crypto';
 
-const TOKEN_SECRET = process.env.SESSION_SECRET || 'rejoy-solar-epc-erp-production-secret-2026';
+const ENV_SESSION_SECRET = (process.env.SESSION_SECRET || '').trim();
+if (!ENV_SESSION_SECRET) {
+  console.warn('[Security] SESSION_SECRET environment variable is not set; using an ephemeral random signing key for this process.');
+}
+const TOKEN_SECRET = ENV_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 const TOKEN_EXPIRY_SECONDS = 7 * 24 * 60 * 60; // 7 days session lifetime
 
 export interface AuthTokenPayload {
