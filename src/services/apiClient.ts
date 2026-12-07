@@ -5,6 +5,8 @@
 
 import type { CustomerInvoiceBomLookupResult } from '../types/solar';
 
+export type ApiErrorCategory = 'AUTH' | 'DB' | 'NETWORK' | 'TIMEOUT' | 'SERVER';
+
 export interface DbStatusResponse {
   success: boolean;
   connected: boolean;
@@ -71,15 +73,41 @@ class ApiClient {
     return headers;
   }
 
+  public generateRequestId(): string {
+    return `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  private buildApiError(
+    message: string,
+    opts: { status?: number; code?: string; requestId?: string; category?: ApiErrorCategory } = {}
+  ): Error {
+    const err = new Error(message);
+    (err as any).status = opts.status;
+    (err as any).code = opts.code;
+    (err as any).requestId = opts.requestId;
+    (err as any).category = opts.category || (
+      opts.status === 401 || opts.status === 403
+        ? 'AUTH'
+        : (opts.status === 503 || opts.code === 'DB_UNAVAILABLE')
+          ? 'DB'
+          : 'SERVER'
+    );
+    return err;
+  }
+
   /**
-   * Unified fetch wrapper ensuring HttpOnly cookies and credentials are sent across
-   * all browser environments, iframes, page reloads, and cross-site requests
+   * Unified fetch wrapper ensuring HttpOnly cookies, credentials, anti-cache mode,
+   * and request correlation IDs are sent across all environments
    */
   public async request(url: string, init: RequestInit = {}): Promise<Response> {
     const customHeaders = (init.headers as Record<string, string>) || {};
     const headers = this.getAuthHeaders(customHeaders);
+    if (!headers['X-Request-Id'] && !headers['x-request-id']) {
+      headers['X-Request-Id'] = this.generateRequestId();
+    }
     return fetch(url, {
       ...init,
+      cache: init.cache || 'no-store',
       headers,
       credentials: 'include'
     });
@@ -194,29 +222,70 @@ class ApiClient {
 
   // --- Master Bootstrap Data ---
   async getBootstrapData(): Promise<Record<string, any>> {
-    const res = await this.request(`${this.baseUrl}/bootstrap`);
-    const json = await res.json().catch(() => ({}));
-    if (!res.ok || json.success === false) {
-      throw new Error(json.error || json.message || `MySQL bootstrap failed (HTTP ${res.status})`);
+    const requestId = this.generateRequestId();
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 25000);
+    try {
+      const res = await this.request(`${this.baseUrl}/bootstrap`, {
+        cache: 'no-store',
+        headers: { 'X-Request-Id': requestId },
+        signal: controller.signal
+      });
+      const respReqId = res.headers.get('X-Request-Id') || requestId;
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json || json.success === false) {
+        const msg = json?.error || json?.message || `MySQL bootstrap failed (HTTP ${res.status})`;
+        console.error(`[ApiClient][reqId=${respReqId}] /bootstrap failed (HTTP ${res.status}):`, msg);
+        throw this.buildApiError(msg, {
+          status: res.status,
+          code: json?.code,
+          requestId: json?.requestId || respReqId
+        });
+      }
+      return json.data || {};
+    } catch (e: any) {
+      if (e?.name === 'AbortError') {
+        console.error(`[ApiClient][reqId=${requestId}] /bootstrap timed out after 25s`);
+        throw this.buildApiError('Request timed out while loading ERP workspace data from MySQL.', {
+          status: 504,
+          code: 'TIMEOUT',
+          requestId,
+          category: 'TIMEOUT'
+        });
+      }
+      if (!e?.category) {
+        console.error(`[ApiClient][reqId=${requestId}] /bootstrap network error:`, e?.message || e);
+        throw this.buildApiError(e?.message || 'Network error while connecting to ERP server.', {
+          code: 'NETWORK_ERROR',
+          requestId,
+          category: 'NETWORK'
+        });
+      }
+      throw e;
+    } finally {
+      clearTimeout(timeoutId);
     }
-    return json.data || {};
   }
 
   private async handleResponse<T = any>(res: Response): Promise<T> {
+    const respReqId = res.headers.get('X-Request-Id') || undefined;
     let data: any = {};
     try {
       data = await res.json();
     } catch {
       if (!res.ok) {
-        const err = new Error(`HTTP ${res.status}: ${res.statusText}`);
-        (err as any).status = res.status;
-        throw err;
+        throw this.buildApiError(`HTTP ${res.status}: ${res.statusText || 'Server error'}`, {
+          status: res.status,
+          requestId: respReqId
+        });
       }
     }
     if (!res.ok || data.success === false) {
-      const err = new Error(data.error || data.message || `Request failed with HTTP ${res.status}`);
-      (err as any).status = res.status;
-      if (data?.code) (err as any).code = data.code;
+      const err = this.buildApiError(data.error || data.message || `Request failed with HTTP ${res.status}`, {
+        status: res.status,
+        code: data?.code,
+        requestId: data?.requestId || respReqId
+      });
       if (data?.field) (err as any).field = data.field;
       throw err;
     }
@@ -278,10 +347,12 @@ class ApiClient {
     }
   }
 
-  async verifySession(customToken?: string): Promise<{ success: boolean; user?: any; token?: string; message?: string }> {
+  async verifySession(customToken?: string): Promise<{ success: boolean; user?: any; token?: string; message?: string; status?: number; requestId?: string }> {
     const t = customToken || this.getToken();
+    const requestId = this.generateRequestId();
     const headers: Record<string, string> = {
-      'Content-Type': 'application/json'
+      'Content-Type': 'application/json',
+      'X-Request-Id': requestId
     };
     if (t) {
       headers['Authorization'] = t.startsWith('Bearer ') ? t : `Bearer ${t}`;
@@ -291,6 +362,7 @@ class ApiClient {
     try {
       let res = await this.request(`${this.baseUrl}/auth/me`, {
         method: 'GET',
+        cache: 'no-store',
         headers,
         credentials: 'include'
       });
@@ -298,27 +370,29 @@ class ApiClient {
         try {
           res = await this.request('/auth/me', {
             method: 'GET',
+            cache: 'no-store',
             headers,
             credentials: 'include'
           });
         } catch {}
       }
+      const respReqId = res.headers.get('X-Request-Id') || requestId;
       let data: any = {};
       try {
         data = await res.json();
       } catch {
-        return { success: false, message: `HTTP ${res.status}: Non-JSON response` };
+        return { success: false, status: res.status, requestId: respReqId, message: `HTTP ${res.status}: Non-JSON response` };
       }
 
       if (res.ok && data.success && data.user) {
         if (data.token) {
           this.setToken(data.token);
         }
-        return { success: true, user: data.user, token: data.token || t || '' };
+        return { success: true, user: data.user, token: data.token || t || '', status: res.status, requestId: data.requestId || respReqId };
       }
-      return { success: false, message: data.message || `HTTP ${res.status}` };
+      return { success: false, status: res.status, requestId: data.requestId || respReqId, message: data.message || `HTTP ${res.status}` };
     } catch (e: any) {
-      return { success: false, message: e.message || 'Session verification network error' };
+      return { success: false, status: 0, requestId, message: e.message || 'Session verification network error' };
     }
   }
 
@@ -634,9 +708,94 @@ class ApiClient {
   }
 
   // --- Employees ---
-  async getEmployees(): Promise<any[]> {
-    const res = await this.request(`${this.baseUrl}/employees`);
-    return (await this.handleResponse(res)) || [];
+  async getEmployeesWithMeta(options: { signal?: AbortSignal; requestId?: string; timeoutMs?: number } = {}): Promise<{
+    data: any[];
+    requestId: string;
+    timestamp?: string;
+  }> {
+    const requestId = options.requestId || this.generateRequestId();
+    const controller = new AbortController();
+    let timedOut = false;
+    const timeoutMs = options.timeoutMs ?? 15000;
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+
+    const onExternalAbort = () => controller.abort();
+    if (options.signal) {
+      if (options.signal.aborted) {
+        clearTimeout(timeoutId);
+        controller.abort();
+      } else {
+        options.signal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    try {
+      const res = await this.request(`${this.baseUrl}/employees`, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: this.getAuthHeaders({ 'X-Request-Id': requestId }),
+        signal: controller.signal
+      });
+      const respReqId = res.headers.get('X-Request-Id') || requestId;
+      let json: any = null;
+      try {
+        json = await res.json();
+      } catch {
+        json = null;
+      }
+      if (!res.ok || !json || json.success === false || !Array.isArray(json.data)) {
+        const msg =
+          json?.error ||
+          json?.message ||
+          (!res.ok ? `Failed to load employees (HTTP ${res.status})` : 'Invalid employee directory response received from server.');
+        console.error(`[ApiClient][reqId=${respReqId}] GET /employees failed (HTTP ${res.status}):`, msg);
+        throw this.buildApiError(msg, {
+          status: res.status,
+          code: json?.code,
+          requestId: json?.requestId || respReqId
+        });
+      }
+      return {
+        data: json.data,
+        requestId: json.requestId || respReqId,
+        timestamp: json.timestamp
+      };
+    } catch (e: any) {
+      if (e?.name === 'AbortError') {
+        if (timedOut && !options.signal?.aborted) {
+          console.error(`[ApiClient][reqId=${requestId}] GET /employees timed out after ${timeoutMs}ms`);
+          throw this.buildApiError('Employee directory request timed out. Please retry.', {
+            status: 504,
+            code: 'TIMEOUT',
+            requestId,
+            category: 'TIMEOUT'
+          });
+        }
+        throw e;
+      }
+      if (!e?.category) {
+        console.error(`[ApiClient][reqId=${requestId}] GET /employees network error:`, e?.message || e);
+        throw this.buildApiError(e?.message || 'Network error while fetching employees from server.', {
+          code: 'NETWORK_ERROR',
+          requestId,
+          category: 'NETWORK'
+        });
+      }
+      throw e;
+    } finally {
+      clearTimeout(timeoutId);
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
+    }
+  }
+
+  async getEmployees(options: { signal?: AbortSignal; requestId?: string; timeoutMs?: number } = {}): Promise<any[]> {
+    const result = await this.getEmployeesWithMeta(options);
+    return result.data;
   }
 
   async saveEmployee(emp: any): Promise<any> {

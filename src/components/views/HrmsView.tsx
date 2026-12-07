@@ -1,8 +1,8 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
-import { apiClient } from '../../services/apiClient';
+import { apiClient, ApiErrorCategory } from '../../services/apiClient';
 import { Employee, AttendanceRecord, Payslip } from '../../types/solar';
 import { attendanceBelongsToEmployee } from '../../utils/employeeMatching';
 import { getCurrentGPSPosition } from '../../services/gps';
@@ -39,8 +39,43 @@ import {
   CheckCircle2,
   Key,
   Landmark,
-  HeartPulse
+  HeartPulse,
+  RefreshCw,
+  AlertTriangle,
+  WifiOff,
+  ShieldAlert,
+  Loader2
 } from 'lucide-react';
+
+interface EmployeeLoadError {
+  category: ApiErrorCategory;
+  message: string;
+  requestId?: string;
+  status?: number;
+}
+
+const MAX_AUTO_RETRIES = 3;
+
+const classifyEmployeeLoadError = (err: any): EmployeeLoadError => {
+  const status = typeof err?.status === 'number' ? err.status : undefined;
+  const category: ApiErrorCategory =
+    err?.category ||
+    (status === 401 || status === 403
+      ? 'AUTH'
+      : status === 503
+        ? 'DB'
+        : status === 504
+          ? 'TIMEOUT'
+          : status && status >= 500
+            ? 'SERVER'
+            : 'NETWORK');
+  return {
+    category,
+    message: err?.message || 'Unable to load Employee Directory from MySQL.',
+    requestId: err?.requestId,
+    status
+  };
+};
 
 const formatINR = (val: number | string | undefined | null): string => {
   if (val === undefined || val === null || val === '') return '0';
@@ -50,8 +85,8 @@ const formatINR = (val: number | string | undefined | null): string => {
 };
 
 export const HrmsView: React.FC = () => {
-  const { showToast, openImportExportModal, triggerRefresh, refreshTrigger } = useApp();
-  const { currentUser, hasPermission } = useAuth();
+  const { showToast, openImportExportModal, triggerRefresh, refreshTrigger, bootstrapStatus } = useApp();
+  const { currentUser, hasPermission, isAuthenticated, loading: authLoading } = useAuth();
 
   const canManageHr = hasPermission('hrms.manage');
   const canViewDirectory = hasPermission('hrms.view') || canManageHr;
@@ -127,6 +162,132 @@ export const HrmsView: React.FC = () => {
     description: '',
     details: []
   });
+
+  // Authoritative MySQL employee fetch state & lifecycle refs
+  const [employeeFetchStatus, setEmployeeFetchStatus] = useState<'idle' | 'loading' | 'retrying' | 'success' | 'error'>('idle');
+  const [employeeError, setEmployeeError] = useState<EmployeeLoadError | null>(null);
+  const [retryAttempt, setRetryAttempt] = useState(0);
+  const [hasAuthoritativeFetch, setHasAuthoritativeFetch] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+
+  const isMountedRef = useRef(true);
+  const fetchSeqRef = useRef(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+
+  const loadEmployees = useCallback(
+    async (opts: { manual?: boolean; retryNum?: number } = {}) => {
+      if (authLoading || !isAuthenticated || !canViewDirectory) {
+        return;
+      }
+
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+
+      if (activeAbortRef.current) {
+        activeAbortRef.current.abort();
+        activeAbortRef.current = null;
+      }
+
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
+      const seq = ++fetchSeqRef.current;
+      const retryNum = opts.retryNum ?? 0;
+
+      if (opts.manual) {
+        setEmployeeError(null);
+        setRetryAttempt(0);
+      }
+      setEmployeeFetchStatus(retryNum > 0 ? 'retrying' : 'loading');
+
+      try {
+        const res = await storageService.fetchEmployeesAuthoritativeAsync({
+          signal: controller.signal
+        });
+        if (!isMountedRef.current || seq !== fetchSeqRef.current) {
+          return;
+        }
+        activeAbortRef.current = null;
+        setHasAuthoritativeFetch(true);
+        setEmployeeFetchStatus('success');
+        setEmployeeError(null);
+        setRetryAttempt(0);
+        setLastSyncedAt(res.timestamp || new Date().toISOString());
+        setLocalUpdateCounter(c => c + 1);
+      } catch (err: any) {
+        if (err?.name === 'AbortError' && err?.category !== 'TIMEOUT') {
+          return;
+        }
+        if (!isMountedRef.current || seq !== fetchSeqRef.current) {
+          return;
+        }
+        activeAbortRef.current = null;
+        const classified = classifyEmployeeLoadError(err);
+        console.error(
+          `[HrmsView][reqId=${classified.requestId || 'n/a'}] Employee fetch failed (${classified.category}, status=${classified.status ?? 'n/a'}):`,
+          classified.message
+        );
+
+        const isRetryable =
+          classified.category !== 'AUTH' &&
+          classified.status !== 401 &&
+          classified.status !== 403 &&
+          retryNum < MAX_AUTO_RETRIES;
+
+        if (isRetryable) {
+          const nextRetry = retryNum + 1;
+          const baseDelay = 600 * Math.pow(2, retryNum);
+          const jitter = Math.floor(Math.random() * 250);
+          setRetryAttempt(nextRetry);
+          setEmployeeFetchStatus('retrying');
+          setEmployeeError(classified);
+          retryTimerRef.current = window.setTimeout(() => {
+            if (isMountedRef.current && seq === fetchSeqRef.current) {
+              void loadEmployees({ retryNum: nextRetry });
+            }
+          }, baseDelay + jitter);
+          return;
+        }
+
+        setEmployeeFetchStatus('error');
+        setEmployeeError(classified);
+      }
+    },
+    [authLoading, isAuthenticated, canViewDirectory]
+  );
+
+  // Clean up timers & active fetches on unmount
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      if (activeAbortRef.current) {
+        activeAbortRef.current.abort();
+        activeAbortRef.current = null;
+      }
+    };
+  }, []);
+
+  // Load employees strictly after auth & initial bootstrap settlement complete
+  useEffect(() => {
+    if (authLoading || !isAuthenticated || !canViewDirectory) {
+      if (activeAbortRef.current) {
+        activeAbortRef.current.abort();
+        activeAbortRef.current = null;
+      }
+      return;
+    }
+    if (bootstrapStatus === 'loading') {
+      return;
+    }
+    void loadEmployees({ manual: false });
+  }, [authLoading, isAuthenticated, canViewDirectory, bootstrapStatus, loadEmployees]);
 
   // Listen for storage and employee updates across tabs or services
   useEffect(() => {
@@ -298,6 +459,7 @@ export const HrmsView: React.FC = () => {
 
       // 2. Refresh local store from committed MySQL state
       await storageService.hydrateFromBackend();
+      await loadEmployees({ manual: true }).catch(() => {});
 
       const loginMsg = effectiveEmp.loginEnabled
         ? ` (ERP Login: ${effectiveEmp.systemRole || 'Active'})`
@@ -398,6 +560,7 @@ export const HrmsView: React.FC = () => {
           setEmployeeForPayslip(null);
         }
         showToast('Employee deleted from directory', 'success');
+        void loadEmployees({ manual: true });
       } else if (deleteDialog.type === 'ATTENDANCE') {
         await storageService.deleteAttendanceRecordAsync(deleteDialog.id);
         showToast('Attendance record deleted successfully', 'success');
@@ -695,46 +858,191 @@ export const HrmsView: React.FC = () => {
       </div>
 
       {/* TAB 1: EMPLOYEES */}
-      {activeTab === 'EMPLOYEES' && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between px-1">
-            <span className="text-xs font-semibold text-slate-500">
-              Showing {filteredEmployees.length} of {employees.length} team members
-            </span>
-            {canManageHr && (
-              <button
-                type="button"
-                onClick={handleOpenAddEmployee}
-                className="inline-flex items-center gap-1 text-xs font-bold text-amber-800 hover:text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Add Employee</span>
-              </button>
-            )}
-          </div>
+      {activeTab === 'EMPLOYEES' && (() => {
+        const isInitialWaiting =
+          employees.length === 0 &&
+          (authLoading ||
+            bootstrapStatus === 'loading' ||
+            employeeFetchStatus === 'loading' ||
+            employeeFetchStatus === 'retrying' ||
+            (employeeFetchStatus === 'idle' && !hasAuthoritativeFetch));
+        const isBlockingError = employees.length === 0 && employeeFetchStatus === 'error' && Boolean(employeeError);
+        const isEmptyAuthoritative =
+          !isInitialWaiting &&
+          !isBlockingError &&
+          !employeeError &&
+          hasAuthoritativeFetch &&
+          employeeFetchStatus === 'success' &&
+          filteredEmployees.length === 0;
+        const isRefreshing = employeeFetchStatus === 'loading' || employeeFetchStatus === 'retrying';
 
-          {filteredEmployees.length === 0 ? (
-            <div className="bg-white rounded-2xl p-12 text-center border border-slate-200/80 shadow-2xs">
-              <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-600 mx-auto mb-3">
-                <UserPlus className="w-6 h-6" />
+        return (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-slate-500">
+                  {isInitialWaiting
+                    ? 'Loading team directory from MySQL...'
+                    : `Showing ${filteredEmployees.length} of ${employees.length} team members`}
+                </span>
+                {lastSyncedAt && !isInitialWaiting && (
+                  <span className="hidden sm:inline-block text-[11px] text-slate-400">
+                    • Synced {new Date(lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                  </span>
+                )}
               </div>
-              <h3 className="font-bold text-slate-900 text-sm">No Employees Found</h3>
-              <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
-                {searchTerm ? 'No staff matched your search filter.' : 'Your team directory is currently empty.'}
-              </p>
-              {canManageHr && (
+
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={handleOpenAddEmployee}
-                  className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-2xs transition-all cursor-pointer"
+                  onClick={() => void loadEmployees({ manual: true })}
+                  disabled={isRefreshing || authLoading}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-slate-900 bg-white hover:bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-lg transition-colors disabled:opacity-50 cursor-pointer"
+                  title="Reload employees directly from MySQL"
                 >
-                  <Plus className="w-4 h-4" />
-                  <span>Register First Employee</span>
+                  <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin text-amber-600' : 'text-slate-500'}`} />
+                  <span>{isRefreshing ? 'Syncing...' : 'Refresh'}</span>
                 </button>
-              )}
+                {canManageHr && (
+                  <button
+                    type="button"
+                    onClick={handleOpenAddEmployee}
+                    className="inline-flex items-center gap-1 text-xs font-bold text-amber-800 hover:text-amber-900 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-3 py-1.5 rounded-lg transition-colors cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Employee</span>
+                  </button>
+                )}
+              </div>
             </div>
-          ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+
+            {/* Non-blocking warning banner when records exist but background refresh failed */}
+            {employeeError && employees.length > 0 && (
+              <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 text-xs text-amber-900">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <div>
+                    <p className="font-bold">Could not refresh latest directory from MySQL ({employeeError.category})</p>
+                    <p className="text-amber-800/90 mt-0.5">
+                      {employeeError.message}
+                      {employeeError.requestId ? ` (Ref: ${employeeError.requestId})` : ''}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadEmployees({ manual: true })}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg transition-colors shrink-0 cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry Refresh</span>
+                </button>
+              </div>
+            )}
+
+            {isInitialWaiting ? (
+              <div className="bg-white rounded-2xl p-10 text-center border border-slate-200/80 shadow-2xs space-y-4">
+                <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-600 mx-auto">
+                  <Loader2 className="w-6 h-6 animate-spin" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-slate-900 text-sm">
+                    {employeeFetchStatus === 'retrying'
+                      ? `Reconnecting to MySQL Employee Directory (Attempt ${retryAttempt} of ${MAX_AUTO_RETRIES})...`
+                      : 'Loading Employee Directory...'}
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-1 max-w-md mx-auto">
+                    Verifying session and fetching live team records from the production MySQL database.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3 max-w-3xl mx-auto pt-2">
+                  {[0, 1, 2].map(idx => (
+                    <div key={idx} className="h-24 rounded-xl bg-slate-100/80 animate-pulse border border-slate-200/60" />
+                  ))}
+                </div>
+              </div>
+            ) : isBlockingError && employeeError ? (
+              <div className="bg-white rounded-2xl p-10 text-center border border-rose-200 shadow-2xs">
+                <div className="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-200 flex items-center justify-center text-rose-600 mx-auto mb-3">
+                  {employeeError.category === 'AUTH' ? (
+                    <ShieldAlert className="w-6 h-6" />
+                  ) : employeeError.category === 'NETWORK' || employeeError.category === 'TIMEOUT' ? (
+                    <WifiOff className="w-6 h-6" />
+                  ) : (
+                    <AlertTriangle className="w-6 h-6" />
+                  )}
+                </div>
+                <h3 className="font-bold text-slate-900 text-sm">
+                  {employeeError.category === 'AUTH'
+                    ? 'Session or Permission Required'
+                    : employeeError.category === 'NETWORK' || employeeError.category === 'TIMEOUT'
+                      ? 'Connection Issue Loading Employees'
+                      : 'Database Unavailable Loading Employees'}
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 max-w-md mx-auto">
+                  {employeeError.message}
+                </p>
+                {employeeError.requestId && (
+                  <p className="text-[11px] font-mono text-slate-400 mt-2">
+                    Request ID: {employeeError.requestId}
+                  </p>
+                )}
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void loadEmployees({ manual: true })}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-xl shadow-2xs transition-all cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    <span>Retry Loading Employees</span>
+                  </button>
+                  {employeeError.category === 'AUTH' && employeeError.status === 401 && (
+                    <button
+                      type="button"
+                      onClick={() => window.location.reload()}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl transition-all cursor-pointer"
+                    >
+                      <span>Reload Session</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : isEmptyAuthoritative ? (
+              <div className="bg-white rounded-2xl p-12 text-center border border-slate-200/80 shadow-2xs">
+                <div className="w-12 h-12 rounded-2xl bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-600 mx-auto mb-3">
+                  <UserPlus className="w-6 h-6" />
+                </div>
+                <h3 className="font-bold text-slate-900 text-sm">No Employees Found</h3>
+                <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
+                  {searchTerm.trim()
+                    ? 'No team members match your current search filter.'
+                    : 'Your MySQL team directory currently has 0 employee records.'}
+                </p>
+                <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+                  {searchTerm.trim() ? (
+                    <button
+                      type="button"
+                      onClick={() => setSearchTerm('')}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-xl transition-all cursor-pointer"
+                    >
+                      <span>Clear Search Filter</span>
+                    </button>
+                  ) : (
+                    canManageHr && (
+                      <button
+                        type="button"
+                        onClick={handleOpenAddEmployee}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-2xs transition-all cursor-pointer"
+                      >
+                        <Plus className="w-4 h-4" />
+                        <span>Register First Employee</span>
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {filteredEmployees.map(e => (
                 <div
                   key={e.id}
@@ -897,7 +1205,8 @@ export const HrmsView: React.FC = () => {
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       {/* TAB 2: ATTENDANCE */}
       {activeTab === 'ATTENDANCE' && (

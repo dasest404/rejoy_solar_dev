@@ -3,6 +3,7 @@ dotenv.config();
 
 import express from 'express';
 import cookieParser from 'cookie-parser';
+import crypto from 'crypto';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
@@ -91,11 +92,19 @@ getPusherServer();
 async function createServerApp(httpServer?: http.Server) {
   const app = express();
 
+  // Disable ETag globally so dynamic API responses never return cached 304 Not Modified payloads
+  app.set('etag', false);
+
   // Trust reverse proxies (Google Cloud Run / load balancers) so req.secure and req.protocol accurately reflect HTTPS
   app.set('trust proxy', 1);
 
-  // CORS & Security headers to allow HttpOnly cookies and credentials in iframes and cross-site requests
+  // Request correlation ID + CORS & anti-cache headers for dynamic API endpoints
   app.use((req, res, next) => {
+    const incomingReqId = String(req.headers['x-request-id'] || '').replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 64);
+    const requestId = incomingReqId || `req_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+    (req as any).requestId = requestId;
+    res.setHeader('X-Request-Id', requestId);
+
     const origin = req.headers.origin;
     if (origin) {
       res.setHeader('Access-Control-Allow-Origin', origin);
@@ -107,14 +116,17 @@ async function createServerApp(httpServer?: http.Server) {
       res.setHeader('Access-Control-Allow-Credentials', 'true');
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-auth-token, x-session-token, x-admin-token, x-admin-key');
-    res.setHeader('Access-Control-Expose-Headers', 'Set-Cookie');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Request-Id, x-auth-token, x-session-token, x-admin-token, x-admin-key');
+    res.setHeader('Access-Control-Expose-Headers', 'Set-Cookie, X-Request-Id');
     res.setHeader('Vary', 'Origin, Cookie, Authorization');
 
     if (req.path.startsWith('/api') || req.path.startsWith('/auth')) {
-      res.setHeader('Cache-Control', 'private, no-cache, no-store, must-revalidate, max-age=0');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
       res.setHeader('Pragma', 'no-cache');
       res.setHeader('Expires', '0');
+      res.setHeader('Surrogate-Control', 'no-store');
+      res.setHeader('X-Accel-Expires', '0');
+      res.setHeader('X-LiteSpeed-Cache-Control', 'no-cache');
     }
 
     if (req.method === 'OPTIONS') {

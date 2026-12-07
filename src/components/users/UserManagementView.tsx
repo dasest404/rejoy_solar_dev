@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useCallback } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth, ROLE_DEFINITIONS } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
@@ -20,7 +20,8 @@ import {
   KeyRound,
   Lock,
   Trash2,
-  AlertTriangle
+  AlertTriangle,
+  Loader2
 } from 'lucide-react';
 
 interface EmployeeFormData {
@@ -38,8 +39,8 @@ interface EmployeeFormData {
 }
 
 export const UserManagementView: React.FC = () => {
-  const { showToast, triggerRefresh, refreshTrigger } = useApp();
-  const { currentUser, hasPermission } = useAuth();
+  const { showToast, triggerRefresh, refreshTrigger, bootstrapStatus } = useApp();
+  const { currentUser, hasPermission, isAuthenticated, loading: authLoading } = useAuth();
   const canManageUsers = hasPermission('users.manage');
 
   const loadMergedPersonnel = (): Employee[] => {
@@ -158,8 +159,46 @@ export const UserManagementView: React.FC = () => {
 
   const [formData, setFormData] = useState<EmployeeFormData>(defaultEmployeeForm);
 
+  const [isLoadingEmployees, setIsLoadingEmployees] = useState(false);
+  const [hasAuthoritativeFetch, setHasAuthoritativeFetch] = useState(false);
+  const [loadError, setLoadError] = useState<{ message: string; requestId?: string } | null>(null);
+  const fetchAbortRef = useRef<AbortController | null>(null);
+  const fetchSeqRef = useRef(0);
+
+  const fetchAuthoritativeEmployees = useCallback(async () => {
+    if (authLoading || !isAuthenticated) return;
+    if (fetchAbortRef.current) {
+      fetchAbortRef.current.abort();
+      fetchAbortRef.current = null;
+    }
+    const controller = new AbortController();
+    fetchAbortRef.current = controller;
+    const seq = ++fetchSeqRef.current;
+
+    setIsLoadingEmployees(true);
+    setLoadError(null);
+    try {
+      await storageService.fetchEmployeesAuthoritativeAsync({ signal: controller.signal });
+      if (seq !== fetchSeqRef.current) return;
+      setHasAuthoritativeFetch(true);
+      setEmployees(loadMergedPersonnel());
+    } catch (err: any) {
+      if (err?.name === 'AbortError' && err?.category !== 'TIMEOUT') return;
+      if (seq !== fetchSeqRef.current) return;
+      setLoadError({
+        message: err?.message || 'Failed to load personnel directory from MySQL.',
+        requestId: err?.requestId
+      });
+    } finally {
+      if (seq === fetchSeqRef.current) {
+        setIsLoadingEmployees(false);
+        fetchAbortRef.current = null;
+      }
+    }
+  }, [authLoading, isAuthenticated]);
+
   const reloadEmployees = () => {
-    setEmployees(loadMergedPersonnel());
+    void fetchAuthoritativeEmployees();
   };
 
   React.useEffect(() => {
@@ -167,11 +206,18 @@ export const UserManagementView: React.FC = () => {
   }, [refreshTrigger]);
 
   React.useEffect(() => {
-    // Initial fetch from backend to ensure latest MySQL records
-    storageService.hydrateFromBackend().then(() => {
-      setEmployees(loadMergedPersonnel());
-    }).catch(() => {});
+    if (!authLoading && isAuthenticated && bootstrapStatus !== 'loading') {
+      void fetchAuthoritativeEmployees();
+    }
+    return () => {
+      if (fetchAbortRef.current) {
+        fetchAbortRef.current.abort();
+        fetchAbortRef.current = null;
+      }
+    };
+  }, [authLoading, isAuthenticated, bootstrapStatus, fetchAuthoritativeEmployees]);
 
+  React.useEffect(() => {
     const handleStorageUpdate = () => {
       setEmployees(loadMergedPersonnel());
     };
@@ -647,13 +693,41 @@ export const UserManagementView: React.FC = () => {
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
               {filteredUsers.length === 0 ? (
-                <tr>
-                  <td colSpan={7} className="py-12 text-center text-slate-400">
-                    <Users className="w-8 h-8 mx-auto mb-2 opacity-40" />
-                    <p className="font-semibold text-slate-600">No employees match your search criteria</p>
-                    <p className="text-[11px] text-slate-400 mt-1">Try adjusting filters or adding a new employee</p>
-                  </td>
-                </tr>
+                (authLoading || bootstrapStatus === 'loading' || isLoadingEmployees || (!hasAuthoritativeFetch && !loadError)) ? (
+                  <tr>
+                    <td colSpan={7} className="py-12 text-center text-slate-500">
+                      <Loader2 className="w-7 h-7 mx-auto mb-2 animate-spin text-amber-600" />
+                      <p className="font-semibold text-slate-700">Loading personnel from MySQL...</p>
+                    </td>
+                  </tr>
+                ) : loadError ? (
+                  <tr>
+                    <td colSpan={7} className="py-12 text-center text-rose-600">
+                      <AlertTriangle className="w-8 h-8 mx-auto mb-2 text-rose-500" />
+                      <p className="font-semibold text-slate-900">Unable to Load Employees</p>
+                      <p className="text-[11px] text-slate-600 mt-1 max-w-md mx-auto">
+                        {loadError.message}
+                        {loadError.requestId ? ` (Ref: ${loadError.requestId})` : ''}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={reloadEmployees}
+                        className="mt-3 inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-slate-900 text-white rounded-lg text-xs font-bold hover:bg-slate-800 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        <span>Retry</span>
+                      </button>
+                    </td>
+                  </tr>
+                ) : (
+                  <tr>
+                    <td colSpan={7} className="py-12 text-center text-slate-400">
+                      <Users className="w-8 h-8 mx-auto mb-2 opacity-40" />
+                      <p className="font-semibold text-slate-600">No employees match your search criteria</p>
+                      <p className="text-[11px] text-slate-400 mt-1">Try adjusting filters or adding a new employee</p>
+                    </td>
+                  </tr>
+                )
               ) : (
                 filteredUsers.map(emp => {
                   const roleDef = ROLE_DEFINITIONS.find(

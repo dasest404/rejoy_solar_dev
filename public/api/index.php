@@ -54,9 +54,16 @@ function isRequestHttps() {
     return false;
 }
 
-// 2. Strict JSON Response & Dynamic CORS Headers (Enables HttpOnly Cookies & Credentialed Sessions)
+// Request correlation ID for tracing across frontend & backend logs
+$incomingReqId = preg_replace('/[^a-zA-Z0-9_.:-]/', '', (string)($_SERVER['HTTP_X_REQUEST_ID'] ?? ''));
+$requestId = !empty($incomingReqId)
+    ? substr($incomingReqId, 0, 64)
+    : ('req_' . base_convert((string)(int)(microtime(true) * 1000), 10, 36) . '_' . bin2hex(random_bytes(4)));
+
+// 2. Strict JSON Response, Anti-Cache, & Dynamic CORS Headers (Enables HttpOnly Cookies & Credentialed Sessions)
 header('Content-Type: application/json; charset=UTF-8');
 header('X-Content-Type-Options: nosniff');
+header("X-Request-Id: {$requestId}");
 
 $reqOrigin = str_replace(["\r", "\n"], '', (string)($_SERVER['HTTP_ORIGIN'] ?? ''));
 if (!empty($reqOrigin)) {
@@ -70,11 +77,15 @@ if (!empty($reqOrigin)) {
 }
 
 header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, OPTIONS');
-header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, x-auth-token, x-session-token, x-admin-token, x-admin-key');
-header('Access-Control-Expose-Headers: Set-Cookie');
+header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-Request-Id, x-auth-token, x-session-token, x-admin-token, x-admin-key');
+header('Access-Control-Expose-Headers: Set-Cookie, X-Request-Id');
 header('Vary: Origin, Cookie, Authorization');
-header('Cache-Control: private, no-cache, no-store, must-revalidate, max-age=0');
+header('Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
 header('Pragma: no-cache');
+header('Expires: 0');
+header('Surrogate-Control: no-store');
+header('X-Accel-Expires: 0');
+header('X-LiteSpeed-Cache-Control: no-cache');
 
 if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
     http_response_code(204);
@@ -82,12 +93,15 @@ if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
 }
 
 // 3. Global Exception Handler (Guarantees strict JSON, never HTML 500, never leaks SQL details)
-set_exception_handler(function ($e) {
-    error_log('Unhandled API Gateway Exception: ' . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine());
+set_exception_handler(function ($e) use ($requestId) {
+    error_log("[RejoyAPI][reqId={$requestId}] Unhandled Exception: " . $e->getMessage() . ' in ' . $e->getFile() . ':' . $e->getLine());
     http_response_code(500);
     echo json_encode([
         'success' => false,
-        'error' => 'Internal server error while processing API request: ' . $e->getMessage()
+        'code' => 'SERVER_ERROR',
+        'requestId' => $requestId,
+        'error' => 'Internal server error while processing API request. Please try again.',
+        'message' => 'Internal server error while processing API request. Please try again.'
     ]);
     exit;
 });
@@ -180,20 +194,44 @@ function getDbConnection($config) {
         }
     }
 
-    error_log("Database connection failed on host(s) " . implode(',', $hosts) . ": $lastError");
+    global $requestId;
+    error_log("[RejoyAPI][reqId={$requestId}] Database connection failed on host(s) " . implode(',', $hosts) . ": $lastError");
     http_response_code(503);
     echo json_encode([
         'success' => false,
-        'error' => 'Database connection failed. Please verify MySQL service and credentials in .env.',
+        'code' => 'DB_UNAVAILABLE',
+        'requestId' => $requestId,
+        'error' => 'Database connection temporarily unavailable. Please retry shortly.',
+        'message' => 'Database connection temporarily unavailable. Please retry shortly.',
         'allowPublicRegistration' => false
     ]);
     exit;
 }
 
-// 6. Ensure Core Database Tables Exist (Auto-Provisioning / Self-Healing)
-function ensureRequiredTables($pdo) {
+// 6. Ensure Core Database Tables Exist (Auto-Provisioning / Self-Healing without per-request DDL locks)
+function ensureRequiredTables($pdo, $force = false) {
     static $tablesVerified = false;
-    if ($tablesVerified) return;
+    if ($tablesVerified && !$force) return;
+
+    global $dbConfig;
+    $schemaStampVersion = md5(
+        __FILE__ . '|' .
+        (file_exists(__FILE__) ? filemtime(__FILE__) : 0) . '|' .
+        (file_exists(__DIR__ . '/schema.sql') ? filemtime(__DIR__ . '/schema.sql') : 0) . '|' .
+        ($dbConfig['host'] ?? '') . '|' .
+        ($dbConfig['name'] ?? '')
+    );
+    $stampPath = rtrim(sys_get_temp_dir(), '/\\') . '/rejoy_schema_ready_' . $schemaStampVersion . '.flag';
+
+    if (!$force && file_exists($stampPath)) {
+        try {
+            $pdo->query("SELECT 1 FROM `solar_users` LIMIT 1");
+            $tablesVerified = true;
+            return;
+        } catch (Exception $e) {
+            @unlink($stampPath);
+        }
+    }
 
     $schemaFiles = [
         __DIR__ . '/schema.sql',
@@ -1112,6 +1150,7 @@ function ensureRequiredTables($pdo) {
     require_once __DIR__ . '/accounting.php';
     ensureAccountingTablesPhp($pdo);
 
+    @file_put_contents($stampPath, date('c'));
     $tablesVerified = true;
 }
 
@@ -8463,7 +8502,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/db/migrate', '/db/migrate/']))
     if (!in_array($remoteIp, ['127.0.0.1', '::1'], true)) {
         requireAdminUserPhp($pdo);
     }
-    ensureRequiredTables($pdo);
+    ensureRequiredTables($pdo, true);
 
     $tables = [];
     try {
@@ -9358,8 +9397,74 @@ if (in_array($cleanPath, ['/employees', '/employee'])) {
     ensureRequiredTables($pdo);
     if ($method === 'GET') {
         $actor = requireAuthUserPhp($pdo);
-        $stmt = $pdo->query('SELECT * FROM `solar_employees` ORDER BY `created_at` ASC');
-        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        if (isCustomerUserPhp($actor)) {
+            http_response_code(403);
+            echo json_encode([
+                'success' => false,
+                'code' => 'FORBIDDEN',
+                'requestId' => $requestId,
+                'error' => 'Access denied: Customer accounts cannot access internal employee directory records.',
+                'message' => 'Access denied: Customer accounts cannot access internal employee directory records.'
+            ]);
+            exit;
+        }
+
+        $rows = [];
+        try {
+            $stmt = $pdo->query('SELECT * FROM `solar_employee` ORDER BY `created_at` ASC');
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } catch (Exception $empErr) {
+            $stmt = $pdo->query('SELECT * FROM `solar_employees` ORDER BY `created_at` ASC');
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        }
+
+        $existingIds = [];
+        $existingEmails = [];
+        foreach ($rows as $er) {
+            $existingIds[$er['id']] = true;
+            if (!empty($er['email'])) $existingEmails[strtolower(trim((string)$er['email']))] = true;
+        }
+
+        // Merge staff members from solar_users consistently with /bootstrap and Node backend
+        try {
+            $uStmt = $pdo->query("SELECT * FROM `solar_users` WHERE `role` != 'Customer'");
+            while ($u = $uStmt->fetch(PDO::FETCH_ASSOC)) {
+                $uEmail = strtolower(trim((string)($u['email'] ?? '')));
+                if (empty($existingIds[$u['id']]) && (empty($uEmail) || empty($existingEmails[$uEmail]))) {
+                    $rows[] = [
+                        'id' => $u['id'],
+                        'employee_code' => $u['employee_id'] ?: ('EMP-' . strtoupper(substr((string)$u['id'], -4))),
+                        'name' => $u['name'],
+                        'photo_url' => $u['photo_url'] ?? ($u['avatar'] ?? ''),
+                        'department' => $u['department'] ?: 'Operations',
+                        'designation' => $u['designation'] ?: ($u['role'] ?: 'Staff Member'),
+                        'phone' => $u['phone'] ?: '',
+                        'email' => $u['email'],
+                        'joining_date' => !empty($u['created_at']) ? substr((string)$u['created_at'], 0, 10) : '',
+                        'salary_monthly' => 0.00,
+                        'esic_number' => '',
+                        'bank_account_number' => '',
+                        'bank_name' => '',
+                        'ifsc_code' => '',
+                        'emergency_contact_person' => '',
+                        'emergency_contact_number' => '',
+                        'status' => $u['status'] ?: 'ACTIVE',
+                        'current_site_location' => '',
+                        'login_enabled' => ($u['status'] !== 'DISABLED') ? 1 : 0,
+                        'system_role' => $u['role'] ?: 'Admin',
+                        'assigned_role' => $u['role'] ?: 'Admin',
+                        'is_field_worker' => $u['is_field_worker'] ?? 0,
+                        'account_status' => ($u['status'] === 'DISABLED') ? 'DISABLED' : 'ACTIVE',
+                        'created_at' => $u['created_at'] ?? null
+                    ];
+                    $existingIds[$u['id']] = true;
+                    if (!empty($uEmail)) $existingEmails[$uEmail] = true;
+                }
+            }
+        } catch (Exception $ue) {
+            error_log("[RejoyAPI][reqId={$requestId}] Notice merging solar_users in /employees: " . $ue->getMessage());
+        }
+
         $docMap = [];
         try {
             $dStmt = $pdo->query('SELECT * FROM `solar_employee_documents` ORDER BY `uploaded_at` DESC');
@@ -9416,7 +9521,13 @@ if (in_array($cleanPath, ['/employees', '/employee'])) {
             ];
         }, $rows);
         http_response_code(200);
-        echo json_encode(['success' => true, 'count' => count($mapped), 'data' => $mapped]);
+        echo json_encode([
+            'success' => true,
+            'requestId' => $requestId,
+            'timestamp' => date('c'),
+            'count' => count($mapped),
+            'data' => $mapped
+        ]);
         exit;
     }
     if ($method === 'POST') {
@@ -11546,6 +11657,7 @@ if ($method === 'POST' && in_array($cleanPath, ['/sync/push', '/sync/push/'])) {
 if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    $bootActor = requireAuthUserPhp($pdo);
 
     $data = [];
     $bootstrapErrors = [];
@@ -11658,8 +11770,13 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
 
     // 5. Employees
     try {
-        $stmt = $pdo->query('SELECT * FROM `solar_employees` ORDER BY `created_at` ASC');
-        $rows = $stmt->fetchAll();
+        try {
+            $stmt = $pdo->query('SELECT * FROM `solar_employee` ORDER BY `created_at` ASC');
+            $rows = $stmt->fetchAll();
+        } catch (Exception $empTblErr) {
+            $stmt = $pdo->query('SELECT * FROM `solar_employees` ORDER BY `created_at` ASC');
+            $rows = $stmt->fetchAll();
+        }
         $existingEmpIds = [];
         $existingEmpEmails = [];
         foreach ($rows as $er) {
@@ -12423,12 +12540,24 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         error_log('Notice hydrating vendor_sales_invoices / returns in bootstrap: ' . $e->getMessage());
     }
 
+    if ($bootActor && isCustomerUserPhp($bootActor)) {
+        $data['employees'] = [];
+        $data['users'] = [];
+        $data['leads'] = [];
+        $data['vendors'] = [];
+        $data['expenses'] = [];
+        $data['acl_audit_logs'] = [];
+    }
+
     if (!empty($bootstrapErrors)) {
+        error_log("[RejoyAPI][reqId={$requestId}] /bootstrap failed modules: " . implode('; ', $bootstrapErrors));
         http_response_code(500);
         echo json_encode([
             'success' => false,
-            'error' => 'MySQL bootstrap query failed',
-            'failedModules' => $bootstrapErrors
+            'code' => 'BOOTSTRAP_QUERY_FAILED',
+            'requestId' => $requestId,
+            'error' => 'MySQL database query error while loading ERP data. Please retry.',
+            'message' => 'MySQL database query error while loading ERP data. Please retry.'
         ]);
         exit;
     }
@@ -12436,6 +12565,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     http_response_code(200);
     echo json_encode([
         'success' => true,
+        'requestId' => $requestId,
         'timestamp' => date('c'),
         'data' => $data
     ]);

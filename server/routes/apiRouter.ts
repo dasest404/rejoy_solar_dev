@@ -94,28 +94,35 @@ export function extractSessionToken(req: Request): string | null {
 export async function authenticateSessionMiddleware(req: Request, _res: Response, next: () => void) {
   try {
     const token = extractSessionToken(req);
+    if (!token) {
+      return next();
+    }
+
+    await dbManager.ensureConnected().catch(() => false);
     const pool = dbManager.getPool();
 
-    if (token && pool) {
-      const val = await authService.validateSession(pool, token);
-      if (val.valid && val.user) {
-        (req as any).user = val.user;
+    if (pool) {
+      try {
+        const val = await authService.validateSession(pool, token);
+        if (val.valid && val.user) {
+          (req as any).user = val.user;
+          return next();
+        }
+      } catch (sessErr: any) {
+        console.warn(`[Auth Middleware][reqId=${(req as any).requestId || 'n/a'}] Session lookup error:`, sessErr?.code || sessErr?.message || sessErr);
+      }
+    }
+
+    const jwtVal = verifyToken(token);
+    if (jwtVal.valid && jwtVal.payload) {
+      const u = await dbManager.findUserByIdOrEmail(jwtVal.payload.sub || jwtVal.payload.email);
+      if (u) {
+        (req as any).user = u;
         return next();
       }
     }
-
-    if (token) {
-      const jwtVal = verifyToken(token);
-      if (jwtVal.valid && jwtVal.payload) {
-        const u = await dbManager.findUserByIdOrEmail(jwtVal.payload.sub || jwtVal.payload.email);
-        if (u) {
-          (req as any).user = u;
-          return next();
-        }
-      }
-    }
   } catch (err: any) {
-    console.warn('[Auth Middleware] Verification notice:', err?.message || err);
+    console.warn(`[Auth Middleware][reqId=${(req as any).requestId || 'n/a'}] Verification notice:`, err?.message || err);
   }
   next();
 }
@@ -201,14 +208,18 @@ function requireVendorSalesInvoiceAdmin(req: Request, res: Response, next: () =>
 function sendApiError(res: Response, err: any, fallbackMessage: string, extra?: Record<string, any>) {
   const isUnavailable = err?.code === 'DB_UNAVAILABLE' || err?.statusCode === 503 || err?.name === 'DbConnectionError';
   const statusCode = isUnavailable ? 503 : (typeof err?.statusCode === 'number' ? err.statusCode : 500);
+  const requestId = res.getHeader('X-Request-Id') || undefined;
+  const isSqlDetail = statusCode >= 500 && !isUnavailable && /SQLSTATE|ER_|SELECT |INSERT |UPDATE |DELETE |mysql|ECONN|PROTOCOL_/i.test(String(err?.message || ''));
+  const safeMsg = isSqlDetail ? fallbackMessage : (err?.message || fallbackMessage);
   res.status(statusCode).json({
     success: false,
     code: err?.code || (isUnavailable ? 'DB_UNAVAILABLE' : 'SERVER_ERROR'),
+    ...(requestId ? { requestId } : {}),
     ...(err?.field ? { field: err.field } : {}),
     ...(err?.links ? { links: err.links } : {}),
     ...(typeof err?.totalLinked === 'number' ? { totalLinked: err.totalLinked } : {}),
-    error: err?.message || fallbackMessage,
-    message: err?.message || fallbackMessage,
+    error: safeMsg,
+    message: safeMsg,
     ...(extra || {})
   });
 }
@@ -309,25 +320,47 @@ apiRouter.get(['/db/dump.sql', '/db/export-sql'], checkAdminAuth, (_req: Request
 // ==========================================================
 
 apiRouter.get('/bootstrap', async (req: Request, res: Response) => {
+  const requestId = (req as any).requestId || String(res.getHeader('X-Request-Id') || '');
+  const startedAt = Date.now();
   try {
-    const data = await dbManager.getAllData();
     const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        code: 'AUTH_REQUIRED',
+        requestId,
+        error: 'Authentication required. Please log in to load workspace data.',
+        message: 'Authentication required. Please log in to load workspace data.'
+      });
+    }
+
+    const data = await dbManager.getAllData();
     const role = String(user?.role || '').trim().toUpperCase();
     if (role !== 'ADMIN' && role !== 'SUPER ADMIN') {
       data.vendor_sales_invoices = [];
     }
     if (isCustomerUser(user)) {
+      data.employees = [];
+      data.users = [];
+      data.leads = [];
+      data.vendors = [];
+      data.expenses = [];
       data.sales_returns = [];
       data.purchase_returns = [];
       data.purchase_orders = [];
       data.product_packages = [];
+      data.acl_audit_logs = [];
     }
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
     res.json({
       success: true,
+      requestId,
       timestamp: new Date().toISOString(),
+      durationMs: Date.now() - startedAt,
       data
     });
   } catch (err: any) {
+    console.error(`[API /bootstrap][reqId=${requestId}] Failed after ${Date.now() - startedAt}ms:`, err?.code || err?.message || err);
     sendApiError(res, err, 'Bootstrap load error');
   }
 });
@@ -694,14 +727,16 @@ apiRouter.post(['/auth/login', '/auth/login/'], async (req: Request, res: Respon
 
 // Session Verification & Current User Profile Endpoint (/api/auth/me & /api/auth/verify)
 apiRouter.get(['/auth/me', '/auth/me/', '/auth/verify', '/auth/verify/'], async (req: Request, res: Response) => {
+  const requestId = (req as any).requestId || String(res.getHeader('X-Request-Id') || '');
   try {
     const token = extractSessionToken(req);
 
     if (!token) {
-      res.status(401).json({ success: false, message: 'Authentication required. No session token provided.' });
+      res.status(401).json({ success: false, code: 'AUTH_REQUIRED', requestId, message: 'Authentication required. No session token provided.' });
       return;
     }
 
+    await dbManager.ensureConnected().catch(() => false);
     const pool = dbManager.getPool();
 
     // 1. Authoritative check via solar_auth_sessions table in MySQL
@@ -1701,12 +1736,48 @@ apiRouter.put(['/projects/:id/progress', '/projects/:id/progress/'], async (req:
 // 7. HRMS & WORKFORCE APIS
 // ==========================================================
 
-apiRouter.get(['/employees', '/employee'], async (_req: Request, res: Response) => {
+apiRouter.get(['/employees', '/employee'], async (req: Request, res: Response) => {
+  const requestId = (req as any).requestId || String(res.getHeader('X-Request-Id') || '');
+  const startedAt = Date.now();
   try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({
+        success: false,
+        code: 'AUTH_REQUIRED',
+        requestId,
+        error: 'Authentication required. Please log in to view employee records.',
+        message: 'Authentication required. Please log in to view employee records.'
+      });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({
+        success: false,
+        code: 'FORBIDDEN',
+        requestId,
+        error: 'Access denied: Customer accounts cannot access internal employee directory records.',
+        message: 'Access denied: Customer accounts cannot access internal employee directory records.'
+      });
+    }
+
     const items = await dbManager.getEmployees();
-    res.json({ success: true, count: items.length, data: items });
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    res.json({
+      success: true,
+      requestId,
+      timestamp: new Date().toISOString(),
+      count: items.length,
+      data: items
+    });
   } catch (err: any) {
-    sendApiError(res, err, 'Failed to fetch employees');
+    console.error(`[API /employees][reqId=${requestId}] Failed after ${Date.now() - startedAt}ms:`, {
+      code: err?.code,
+      name: err?.name,
+      message: err?.message
+    });
+    sendApiError(res, err, 'Failed to fetch employee records from MySQL.');
   }
 });
 

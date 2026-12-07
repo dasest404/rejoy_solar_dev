@@ -198,6 +198,7 @@ const COLLECTION_TO_KEY: Record<string, string> = Object.fromEntries(
 
 class StorageService {
   private memStore = new Map<string, any>();
+  private activeHydratePromise: Promise<void> | null = null;
   public isHydrated: boolean = false;
   public bootstrapStatus: 'idle' | 'loading' | 'ready' | 'error' = 'idle';
   public bootstrapError: string | null = null;
@@ -243,65 +244,80 @@ class StorageService {
 
   public async hydrateFromBackend(): Promise<void> {
     if (typeof window === 'undefined') return;
+    if (this.activeHydratePromise) {
+      return this.activeHydratePromise;
+    }
     this.bootstrapStatus = 'loading';
     this.bootstrapError = null;
-    try {
-      const data = await apiClient.getBootstrapData();
-      Object.entries(KEY_TO_COLLECTION).forEach(([storageKey, collectionKey]) => {
-        const backendItems = data[collectionKey];
-        if (backendItems !== undefined && backendItems !== null) {
-          if (Array.isArray(backendItems)) {
-            let cleaned = backendItems.filter(Boolean);
-            if (collectionKey === 'attendance') {
-              cleaned = cleaned.map((a: any) => ({
-                ...a,
-                date: a.date || a.attendanceDate || (a.createdAt ? String(a.createdAt).slice(0, 10) : ''),
-                attendanceDate: a.attendanceDate || a.date,
-                checkInGPS: a.checkInGPS || a.checkInGps,
-                checkInGps: a.checkInGps || a.checkInGPS,
-                checkOutGPS: a.checkOutGPS || a.checkOutGps,
-                checkOutGps: a.checkOutGps || a.checkOutGPS
-              }));
-            } else if (collectionKey === 'holidays') {
-              cleaned = cleaned.map((h: any) => ({
-                ...h,
-                date: h.date || h.holidayDate || '',
-                holidayDate: h.holidayDate || h.date || ''
-              }));
-            } else if (collectionKey === 'expenses') {
-              cleaned = cleaned.map((e: any) => ({
-                ...e,
-                date: e.date || e.expenseDate || (e.createdAt ? String(e.createdAt).slice(0, 10) : ''),
-                expenseDate: e.expenseDate || e.date || (e.createdAt ? String(e.createdAt).slice(0, 10) : '')
-              }));
-            } else if (collectionKey === 'quotations') {
-              cleaned = cleaned.map((q: any) => ({
-                ...q,
-                quotationDate: q.quotationDate || (q.createdAt ? String(q.createdAt).slice(0, 10) : '')
-              }));
+    this.activeHydratePromise = (async () => {
+      try {
+        const data = await apiClient.getBootstrapData();
+        Object.entries(KEY_TO_COLLECTION).forEach(([storageKey, collectionKey]) => {
+          const backendItems = data[collectionKey];
+          if (backendItems !== undefined && backendItems !== null) {
+            if (Array.isArray(backendItems)) {
+              let cleaned = backendItems.filter(Boolean);
+              if (collectionKey === 'attendance') {
+                cleaned = cleaned.map((a: any) => ({
+                  ...a,
+                  date: a.date || a.attendanceDate || (a.createdAt ? String(a.createdAt).slice(0, 10) : ''),
+                  attendanceDate: a.attendanceDate || a.date,
+                  checkInGPS: a.checkInGPS || a.checkInGps,
+                  checkInGps: a.checkInGps || a.checkInGPS,
+                  checkOutGPS: a.checkOutGPS || a.checkOutGps,
+                  checkOutGps: a.checkOutGps || a.checkOutGPS
+                }));
+              } else if (collectionKey === 'holidays') {
+                cleaned = cleaned.map((h: any) => ({
+                  ...h,
+                  date: h.date || h.holidayDate || '',
+                  holidayDate: h.holidayDate || h.date || ''
+                }));
+              } else if (collectionKey === 'expenses') {
+                cleaned = cleaned.map((e: any) => ({
+                  ...e,
+                  date: e.date || e.expenseDate || (e.createdAt ? String(e.createdAt).slice(0, 10) : ''),
+                  expenseDate: e.expenseDate || e.date || (e.createdAt ? String(e.createdAt).slice(0, 10) : '')
+                }));
+              } else if (collectionKey === 'quotations') {
+                cleaned = cleaned.map((q: any) => ({
+                  ...q,
+                  quotationDate: q.quotationDate || (q.createdAt ? String(q.createdAt).slice(0, 10) : '')
+                }));
+              }
+              this.memStore.set(storageKey, cleaned);
+            } else {
+              this.memStore.set(storageKey, backendItems);
             }
-            this.memStore.set(storageKey, cleaned);
-          } else {
-            this.memStore.set(storageKey, backendItems);
           }
+        });
+        this.isHydrated = true;
+        this.bootstrapStatus = 'ready';
+        this.bootstrapError = null;
+        this.lastSyncError = null;
+        window.dispatchEvent(new Event('solarpulse_storage_updated'));
+        this.notifyEmployeesUpdated({ action: 'hydrate' });
+      } catch (e: any) {
+        const errMsg = e?.message || 'Failed to load data from MySQL backend';
+        console.error(`[Storage][reqId=${e?.requestId || 'n/a'}] Backend MySQL bootstrap failed:`, errMsg);
+        if (!this.isHydrated) {
+          this.memStore.clear();
+          this.bootstrapStatus = 'error';
+          this.bootstrapError = errMsg;
+        } else {
+          // Preserve already-loaded in-memory records during transient background refresh errors
+          this.bootstrapStatus = 'ready';
+          this.lastSyncError = errMsg;
         }
-      });
-      this.isHydrated = true;
-      this.bootstrapStatus = 'ready';
-      this.bootstrapError = null;
-      this.lastSyncError = null;
-      window.dispatchEvent(new Event('solarpulse_storage_updated'));
-      this.notifyEmployeesUpdated({ action: 'hydrate' });
-    } catch (e: any) {
-      const errMsg = e?.message || 'Failed to load data from MySQL backend';
-      console.error('[Storage] Backend MySQL bootstrap failed:', errMsg);
-      this.memStore.clear();
-      this.isHydrated = false;
-      this.bootstrapStatus = 'error';
-      this.bootstrapError = errMsg;
-      window.dispatchEvent(new CustomEvent('solarpulse_storage_error', { detail: { collection: 'bootstrap', error: errMsg } }));
-      window.dispatchEvent(new Event('solarpulse_storage_updated'));
-    }
+        window.dispatchEvent(new CustomEvent('solarpulse_storage_error', {
+          detail: { collection: 'bootstrap', error: errMsg, status: e?.status, requestId: e?.requestId }
+        }));
+        window.dispatchEvent(new Event('solarpulse_storage_updated'));
+      } finally {
+        this.activeHydratePromise = null;
+      }
+    })();
+    return this.activeHydratePromise;
   }
 
   private get<T>(key: string, defaultValue: T): T {
@@ -2149,6 +2165,34 @@ class StorageService {
       }
     });
     return result;
+  }
+
+  hasEmployeesInMemory(): boolean {
+    return this.memStore.has(STORAGE_KEYS.EMPLOYEES);
+  }
+
+  setEmployeesFromBackend(employees: Employee[], notify: boolean = true): void {
+    const cleaned = Array.isArray(employees) ? employees.filter(Boolean) : [];
+    this.memStore.set(STORAGE_KEYS.EMPLOYEES, cleaned);
+    this.lastSyncError = null;
+    if (notify) {
+      this.notifyStorageUpdated();
+      this.notifyEmployeesUpdated({ action: 'fetch', count: cleaned.length });
+    }
+  }
+
+  async fetchEmployeesAuthoritativeAsync(options: { signal?: AbortSignal; requestId?: string; timeoutMs?: number } = {}): Promise<{
+    employees: Employee[];
+    requestId: string;
+    timestamp?: string;
+  }> {
+    const result = await apiClient.getEmployeesWithMeta(options);
+    this.setEmployeesFromBackend(result.data as Employee[], true);
+    return {
+      employees: this.getEmployees(),
+      requestId: result.requestId,
+      timestamp: result.timestamp
+    };
   }
 
   saveEmployee(emp: Employee): void {

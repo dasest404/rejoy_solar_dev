@@ -30,18 +30,30 @@
 </IfModule>
 
 # Security and MIME type headers
+<IfModule mod_setenvif.c>
+  SetEnvIf Request_URI "^/api(/.*)?$" IS_API=1
+</IfModule>
+
 <IfModule mod_headers.c>
   Header always set X-Content-Type-Options "nosniff"
   Header always set X-Frame-Options "SAMEORIGIN"
   Header always set Referrer-Policy "strict-origin-when-cross-origin"
 
-  # Prevent caching of API dynamic routes by Hostinger CDN / LiteSpeed
+  # Prevent caching of API dynamic routes by Hostinger CDN / LiteSpeed (both .php and rewritten /api/*)
   <FilesMatch "\.php$">
-    Header set Cache-Control "private, no-cache, no-store, must-revalidate, max-age=0"
-    Header set Pragma "no-cache"
-    Header set Expires "0"
-    Header set Vary "Origin, Cookie, Authorization"
+    Header always set Cache-Control "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0"
+    Header always set Pragma "no-cache"
+    Header always set Expires "0"
+    Header always set Surrogate-Control "no-store"
+    Header always set X-LiteSpeed-Cache-Control "no-cache"
+    Header always set Vary "Origin, Cookie, Authorization"
   </FilesMatch>
+
+  Header always set Cache-Control "no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0" env=IS_API
+  Header always set Pragma "no-cache" env=IS_API
+  Header always set Expires "0" env=IS_API
+  Header always set Surrogate-Control "no-store" env=IS_API
+  Header always set X-LiteSpeed-Cache-Control "no-cache" env=IS_API
 </IfModule>
 
 # Protect sensitive files from web access

@@ -191,10 +191,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
         // If first attempt fails and it is not an explicit credential refusal, retry with backoff
         let retries = 0;
-        while (!verifyRes.success && retries < 2) {
-          const isExplicitAuthFailure = 
-            verifyRes.message?.includes('401') || 
-            verifyRes.message?.includes('403') || 
+        while (!verifyRes.success && retries < 3) {
+          const isExplicitAuthFailure =
+            verifyRes.status === 401 ||
+            verifyRes.status === 403 ||
+            verifyRes.message?.includes('401') ||
+            verifyRes.message?.includes('403') ||
             verifyRes.message?.includes('No session token') ||
             verifyRes.message?.includes('Authentication required');
 
@@ -202,7 +204,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             break; // No cookie or explicitly terminated session
           }
           retries++;
-          await new Promise(r => setTimeout(r, 250 * retries));
+          await new Promise(r => setTimeout(r, 300 * Math.pow(2, retries - 1)));
           verifyRes = await apiClient.verifySession();
         }
 

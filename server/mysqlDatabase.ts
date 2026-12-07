@@ -60,6 +60,7 @@ export class DbConnectionError extends Error {
 class MySqlDatabaseManager {
   private pool: mysql.Pool | null = null;
   private isConnected: boolean = false;
+  private reconnectPromise: Promise<boolean> | null = null;
   private collections: Map<string, any[]> = new Map();
   private settingsStore: Record<string, any> = {};
   private config: DbConfig;
@@ -112,12 +113,19 @@ class MySqlDatabaseManager {
           user: this.config.user,
           password: this.config.password,
           charset: 'utf8mb4_unicode_ci',
-          connectTimeout: 5000
+          connectTimeout: 10000
         });
         await adminConn.query(`CREATE DATABASE IF NOT EXISTS \`${this.config.database}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci`);
         await adminConn.end();
       } catch (adminErr: any) {
         console.warn('[MySQL] Notice during database creation check:', adminErr?.message || adminErr);
+      }
+
+      if (this.pool) {
+        try {
+          await this.pool.end();
+        } catch {}
+        this.pool = null;
       }
 
       this.pool = mysql.createPool({
@@ -131,8 +139,20 @@ class MySqlDatabaseManager {
         connectionLimit: 15,
         queueLimit: 0,
         multipleStatements: true,
-        connectTimeout: 5000
+        connectTimeout: 10000,
+        enableKeepAlive: true,
+        keepAliveInitialDelay: 10000
       });
+
+      const underlyingPool = (this.pool as any)?.pool;
+      if (underlyingPool && typeof underlyingPool.on === 'function') {
+        underlyingPool.on('error', (poolErr: any) => {
+          console.error('[MySQL Pool Error]:', poolErr?.code || poolErr?.message || poolErr);
+          if (this.isFatalPoolError(poolErr)) {
+            this.isConnected = false;
+          }
+        });
+      }
 
       const connection = await this.pool.getConnection();
       await connection.ping();
@@ -1182,6 +1202,89 @@ class MySqlDatabaseManager {
     return this.isConnected ? this.pool : null;
   }
 
+  private isFatalPoolError(err: any): boolean {
+    const code = String(err?.code || '').toUpperCase();
+    const msg = String(err?.message || '').toLowerCase();
+    return (
+      code === 'PROTOCOL_CONNECTION_LOST' ||
+      code === 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR' ||
+      code === 'PROTOCOL_ENQUEUE_AFTER_QUIT' ||
+      code === 'ECONNRESET' ||
+      code === 'ECONNREFUSED' ||
+      code === 'EPIPE' ||
+      code === 'CR_SERVER_GONE_ERROR' ||
+      code === 'CR_SERVER_LOST' ||
+      msg.includes('closed state') ||
+      msg.includes('connection lost') ||
+      msg.includes('server has gone away')
+    );
+  }
+
+  private isTransientDbError(err: any): boolean {
+    if (this.isFatalPoolError(err)) return true;
+    const code = String(err?.code || '').toUpperCase();
+    const msg = String(err?.message || '').toLowerCase();
+    return (
+      code === 'ETIMEDOUT' ||
+      code === 'ER_NET_READ_INTERRUPTED' ||
+      code === 'ER_NET_WRITE_INTERRUPTED' ||
+      code === 'ER_CON_COUNT_ERROR' ||
+      code === 'ER_LOCK_WAIT_TIMEOUT' ||
+      code === 'ER_LOCK_DEADLOCK' ||
+      msg.includes('etimedout') ||
+      msg.includes('timeout')
+    );
+  }
+
+  public async ensureConnected(): Promise<boolean> {
+    if (this.isConnected && this.pool) {
+      return true;
+    }
+    if (!this.reconnectPromise) {
+      this.reconnectPromise = this.init()
+        .then(res => Boolean(res?.connected))
+        .catch(() => false)
+        .finally(() => {
+          this.reconnectPromise = null;
+        });
+    }
+    return this.reconnectPromise;
+  }
+
+  public async executeWithRetry<T>(
+    operationName: string,
+    fn: (pool: mysql.Pool) => Promise<T>,
+    maxRetries: number = 2
+  ): Promise<T> {
+    let lastErr: any = null;
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      await this.ensureConnected();
+      this.assertDbConnected();
+      try {
+        return await fn(this.pool!);
+      } catch (err: any) {
+        lastErr = err;
+        if (!this.isTransientDbError(err) || attempt === maxRetries) {
+          if (this.isFatalPoolError(err)) {
+            this.isConnected = false;
+            throw new DbConnectionError(
+              `MySQL connection was temporarily interrupted during ${operationName}. Please retry shortly.`
+            );
+          }
+          throw err;
+        }
+        console.warn(
+          `[MySQL Retry] ${operationName} attempt ${attempt + 1}/${maxRetries} failed (${err?.code || err?.message || 'unknown'}). Reconnecting pool...`
+        );
+        if (this.isFatalPoolError(err)) {
+          this.isConnected = false;
+        }
+        await new Promise(resolve => setTimeout(resolve, 150 * (attempt + 1)));
+      }
+    }
+    throw lastErr;
+  }
+
   private assertDbConnected(): void {
     if (!this.isConnected || !this.pool) {
       throw new DbConnectionError(
@@ -1208,9 +1311,10 @@ class MySqlDatabaseManager {
   }
 
   public async query<T = any>(sql: string, params: any[] = []): Promise<T[]> {
-    this.assertDbConnected();
-    const [rows] = await this.pool!.query(sql, params);
-    return rows as T[];
+    return this.executeWithRetry('query', async (pool) => {
+      const [rows] = await pool.query(sql, params);
+      return rows as T[];
+    });
   }
 
   private async getExistingRow(table: string, id: string): Promise<any | null> {
@@ -5022,125 +5126,143 @@ class MySqlDatabaseManager {
   // CRUD: EMPLOYEES
   // ==========================================================
   public async getEmployees(): Promise<any[]> {
-    if (!this.isConnected) return this.getFallbackItems('employees');
-    this.assertDbConnected();
-    const [rows] = await this.pool!.query('SELECT * FROM `solar_employee` ORDER BY `created_at` ASC');
-    const existingIds = new Set((rows as any[]).map(r => r.id));
-    const existingEmails = new Set((rows as any[]).map(r => (r.email || '').toLowerCase()).filter(Boolean));
+    return this.executeWithRetry('getEmployees', async (pool) => {
+      let rows: any[] = [];
+      try {
+        const [empRows] = await pool.query('SELECT * FROM `solar_employee` ORDER BY `created_at` ASC');
+        rows = Array.isArray(empRows) ? [...empRows] : [];
+      } catch (empErr: any) {
+        if (empErr?.code === 'ER_NO_SUCH_TABLE') {
+          const [viewRows] = await pool.query('SELECT * FROM `solar_employees` ORDER BY `created_at` ASC');
+          rows = Array.isArray(viewRows) ? [...viewRows] : [];
+        } else {
+          throw empErr;
+        }
+      }
 
-    try {
-      const [userRows]: any = await this.pool!.query("SELECT * FROM `solar_users` WHERE `role` != 'Customer'");
-      if (Array.isArray(userRows)) {
-        for (const u of userRows) {
-          const uEmail = (u.email || '').toLowerCase().trim();
-          if (!existingIds.has(u.id) && (!uEmail || !existingEmails.has(uEmail))) {
-            (rows as any[]).push({
-              id: u.id,
-              employee_code: u.employee_id || `EMP-${u.id.slice(-4).toUpperCase()}`,
-              name: u.name,
-              photo_url: u.photo_url || u.avatar || '',
-              department: u.department || 'Operations',
-              designation: u.designation || u.role || 'Staff Member',
-              phone: u.phone || '',
-              email: u.email,
-              joining_date: u.created_at ? String(u.created_at).slice(0, 10) : null,
-              salary_monthly: 0,
-              status: u.status || 'ACTIVE',
-              current_site_location: '',
-              login_enabled: u.status !== 'DISABLED',
-              auth_uid: u.id,
-              system_role: u.role || 'Admin',
-              assigned_role: u.role || 'Admin',
-              is_field_worker: Boolean(u.is_field_worker),
-              account_status: u.status === 'DISABLED' ? 'DISABLED' : 'ACTIVE',
-              created_at: u.created_at
-            });
-            existingIds.add(u.id);
-            if (uEmail) existingEmails.add(uEmail);
+      const existingIds = new Set(rows.map(r => r.id));
+      const existingEmails = new Set(rows.map(r => (r.email || '').toLowerCase()).filter(Boolean));
+
+      try {
+        const [userRows]: any = await pool.query("SELECT * FROM `solar_users` WHERE `role` != 'Customer'");
+        if (Array.isArray(userRows)) {
+          for (const u of userRows) {
+            const uEmail = (u.email || '').toLowerCase().trim();
+            if (!existingIds.has(u.id) && (!uEmail || !existingEmails.has(uEmail))) {
+              rows.push({
+                id: u.id,
+                employee_code: u.employee_id || `EMP-${String(u.id || '').slice(-4).toUpperCase()}`,
+                name: u.name,
+                photo_url: u.photo_url || u.avatar || '',
+                department: u.department || 'Operations',
+                designation: u.designation || u.role || 'Staff Member',
+                phone: u.phone || '',
+                email: u.email,
+                joining_date: u.created_at ? String(u.created_at).slice(0, 10) : null,
+                salary_monthly: 0,
+                status: u.status || 'ACTIVE',
+                current_site_location: '',
+                login_enabled: u.status !== 'DISABLED',
+                auth_uid: u.id,
+                system_role: u.role || 'Admin',
+                assigned_role: u.role || 'Admin',
+                is_field_worker: Boolean(u.is_field_worker),
+                account_status: u.status === 'DISABLED' ? 'DISABLED' : 'ACTIVE',
+                created_at: u.created_at
+              });
+              existingIds.add(u.id);
+              if (uEmail) existingEmails.add(uEmail);
+            }
           }
         }
-      }
-    } catch {}
-
-    const docMap = new Map<string, any[]>();
-    try {
-      const [docRows]: any = await this.pool!.query('SELECT * FROM `solar_employee_documents` ORDER BY `uploaded_at` DESC');
-      if (Array.isArray(docRows)) {
-        for (const d of docRows) {
-          const list = docMap.get(d.employee_id) || [];
-          list.push({
-            id: d.id,
-            category: d.category,
-            name: d.name,
-            fileName: d.file_name,
-            filePath: d.file_path,
-            fileUrl: d.file_url,
-            mimeType: d.mime_type,
-            fileSize: Number(d.file_size) || 0,
-            uploadedAt: d.uploaded_at ? new Date(d.uploaded_at).toISOString() : new Date().toISOString(),
-            uploadedBy: d.uploaded_by,
-            notes: d.notes
-          });
-          docMap.set(d.employee_id, list);
+      } catch (uErr: any) {
+        if (this.isTransientDbError(uErr)) throw uErr;
+        if (uErr?.code !== 'ER_NO_SUCH_TABLE') {
+          console.warn('[MySQL getEmployees] Notice merging solar_users:', uErr?.message || uErr);
         }
       }
-    } catch {}
 
-    const formatSqlDate = (val: any): string | null => {
-      if (!val) return null;
-      if (typeof val === 'string') return val.slice(0, 10);
-      if (val instanceof Date) {
-        const y = val.getFullYear();
-        const m = String(val.getMonth() + 1).padStart(2, '0');
-        const d = String(val.getDate()).padStart(2, '0');
-        return `${y}-${m}-${d}`;
+      const docMap = new Map<string, any[]>();
+      try {
+        const [docRows]: any = await pool.query('SELECT * FROM `solar_employee_documents` ORDER BY `uploaded_at` DESC');
+        if (Array.isArray(docRows)) {
+          for (const d of docRows) {
+            const list = docMap.get(d.employee_id) || [];
+            list.push({
+              id: d.id,
+              category: d.category,
+              name: d.name,
+              fileName: d.file_name,
+              filePath: d.file_path,
+              fileUrl: d.file_url,
+              mimeType: d.mime_type,
+              fileSize: Number(d.file_size) || 0,
+              uploadedAt: d.uploaded_at ? new Date(d.uploaded_at).toISOString() : new Date().toISOString(),
+              uploadedBy: d.uploaded_by,
+              notes: d.notes
+            });
+            docMap.set(d.employee_id, list);
+          }
+        }
+      } catch (dErr: any) {
+        if (this.isTransientDbError(dErr)) throw dErr;
       }
-      return String(val).slice(0, 10);
-    };
 
-    const mapped = (rows as any[]).map(r => {
-      let docs: any[] = docMap.get(r.id) || [];
-      if (docs.length === 0 && r.documents_json) {
-        try {
-          const parsed = JSON.parse(r.documents_json);
-          if (Array.isArray(parsed)) docs = parsed;
-        } catch {}
-      }
-
-      return {
-        id: r.id,
-        employeeCode: r.employee_code || r.employeeCode || `EMP-${r.id.slice(-4).toUpperCase()}`,
-        name: r.name,
-        photoUrl: r.photo_url || r.photoUrl || '',
-        documents: docs,
-        department: r.department || 'Operations',
-        designation: r.designation || 'Staff',
-        assignedRole: r.assigned_role || r.assignedRole || r.system_role || 'Staff',
-        phone: r.phone || '',
-        email: r.email,
-        joiningDate: formatSqlDate(r.joining_date || r.joiningDate),
-        salaryMonthly: Number(r.salary_monthly ?? r.salaryMonthly) || 0,
-        status: r.status || 'ACTIVE',
-        currentSiteLocation: r.current_site_location || r.currentSiteLocation || '',
-        esicNumber: r.esic_number || r.esicNumber || '',
-        bankAccountNumber: r.bank_account_number || r.bankAccountNumber || '',
-        bankName: r.bank_name || r.bankName || '',
-        ifscCode: r.ifsc_code || r.ifscCode || '',
-        emergencyContactPerson: r.emergency_contact_person || r.emergencyContactPerson || '',
-        emergencyContactNumber: r.emergency_contact_number || r.emergencyContactNumber || '',
-        loginEnabled: Boolean(r.login_enabled ?? r.loginEnabled ?? true),
-        authUid: r.auth_uid || r.authUid || r.id,
-        systemRole: r.system_role || r.systemRole || 'Staff',
-        isFieldWorker: Boolean(r.is_field_worker ?? r.isFieldWorker),
-        accountStatus: r.account_status || r.accountStatus || 'ACTIVE',
-        accountCreatedAt: r.account_created_at || r.accountCreatedAt,
-        accountCreatedBy: r.account_created_by || r.accountCreatedBy,
-        createdAt: r.created_at || r.createdAt,
-        updatedAt: r.updated_at || r.updatedAt
+      const formatSqlDate = (val: any): string | null => {
+        if (!val) return null;
+        if (typeof val === 'string') return val.slice(0, 10);
+        if (val instanceof Date) {
+          const y = val.getFullYear();
+          const m = String(val.getMonth() + 1).padStart(2, '0');
+          const d = String(val.getDate()).padStart(2, '0');
+          return `${y}-${m}-${d}`;
+        }
+        return String(val).slice(0, 10);
       };
+
+      const mapped = rows.map(r => {
+        let docs: any[] = docMap.get(r.id) || [];
+        if (docs.length === 0 && r.documents_json) {
+          try {
+            const parsed = JSON.parse(r.documents_json);
+            if (Array.isArray(parsed)) docs = parsed;
+          } catch {}
+        }
+
+        return {
+          id: r.id,
+          employeeCode: r.employee_code || r.employeeCode || `EMP-${String(r.id || '').slice(-4).toUpperCase()}`,
+          name: r.name,
+          photoUrl: r.photo_url || r.photoUrl || '',
+          documents: docs,
+          department: r.department || 'Operations',
+          designation: r.designation || 'Staff',
+          assignedRole: r.assigned_role || r.assignedRole || r.system_role || 'Staff',
+          phone: r.phone || '',
+          email: r.email,
+          joiningDate: formatSqlDate(r.joining_date || r.joiningDate),
+          salaryMonthly: Number(r.salary_monthly ?? r.salaryMonthly) || 0,
+          status: r.status || 'ACTIVE',
+          currentSiteLocation: r.current_site_location || r.currentSiteLocation || '',
+          esicNumber: r.esic_number || r.esicNumber || '',
+          bankAccountNumber: r.bank_account_number || r.bankAccountNumber || '',
+          bankName: r.bank_name || r.bankName || '',
+          ifscCode: r.ifsc_code || r.ifscCode || '',
+          emergencyContactPerson: r.emergency_contact_person || r.emergencyContactPerson || '',
+          emergencyContactNumber: r.emergency_contact_number || r.emergencyContactNumber || '',
+          loginEnabled: Boolean(r.login_enabled ?? r.loginEnabled ?? true),
+          authUid: r.auth_uid || r.authUid || r.id,
+          systemRole: r.system_role || r.systemRole || 'Staff',
+          isFieldWorker: Boolean(r.is_field_worker ?? r.isFieldWorker),
+          accountStatus: r.account_status || r.accountStatus || 'ACTIVE',
+          accountCreatedAt: r.account_created_at || r.accountCreatedAt,
+          accountCreatedBy: r.account_created_by || r.accountCreatedBy,
+          createdAt: r.created_at || r.createdAt,
+          updatedAt: r.updated_at || r.updatedAt
+        };
+      });
+      return mapped;
     });
-    this.setFallbackItems('employees', mapped);
-    return mapped;
   }
 
   public async saveEmployee(emp: any): Promise<any> {
@@ -12927,32 +13049,25 @@ class MySqlDatabaseManager {
   // CRUD: USERS
   // ==========================================================
   public async getUsers(): Promise<any[]> {
-    if (!this.isConnected) {
-      return (this.getFallbackItems('users') || []).map(u => {
-        const { password, ...rest } = u;
-        return rest;
-      });
-    }
-    this.assertDbConnected();
-    const [rows] = await this.pool!.query(
-      'SELECT id, name, email, role, phone, department, designation, employee_id, is_field_worker, status, created_at, updated_at FROM `solar_users` ORDER BY `created_at` ASC'
-    );
-    const mapped = (rows as any[]).map(r => ({
-      id: r.id,
-      name: r.name,
-      email: r.email,
-      role: r.role,
-      phone: r.phone || '',
-      department: r.department || 'Operations',
-      designation: r.designation || '',
-      employeeId: r.employee_id || '',
-      isFieldWorker: Boolean(r.is_field_worker),
-      status: r.status || 'ACTIVE',
-      createdAt: r.created_at,
-      updatedAt: r.updated_at
-    }));
-    this.setFallbackItems('users', mapped);
-    return mapped;
+    return this.executeWithRetry('getUsers', async (pool) => {
+      const [rows] = await pool.query(
+        'SELECT id, name, email, role, phone, department, designation, employee_id, is_field_worker, status, created_at, updated_at FROM `solar_users` ORDER BY `created_at` ASC'
+      );
+      return (rows as any[]).map(r => ({
+        id: r.id,
+        name: r.name,
+        email: r.email,
+        role: r.role,
+        phone: r.phone || '',
+        department: r.department || 'Operations',
+        designation: r.designation || '',
+        employeeId: r.employee_id || '',
+        isFieldWorker: Boolean(r.is_field_worker),
+        status: r.status || 'ACTIVE',
+        createdAt: r.created_at,
+        updatedAt: r.updated_at
+      }));
+    });
   }
 
   public async saveUser(item: any, options?: { updateOnly?: boolean }): Promise<any> {
@@ -14699,6 +14814,7 @@ class MySqlDatabaseManager {
   }
 
   public async getAllData(): Promise<Record<string, any>> {
+    await this.ensureConnected();
     this.assertDbConnected();
     const [
       customers,
