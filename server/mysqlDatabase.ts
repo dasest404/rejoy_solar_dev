@@ -3562,7 +3562,7 @@ class MySqlDatabaseManager {
           customerType: 'Commercial',
           phone: raw.phone || '+91 98000 00000',
           email: raw.email || `${normCust.replace(/[^a-z0-9]/g, '') || 'client'}@example.com`,
-          password: '$2y$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi',
+          password: '',
           siteAddress,
           city,
           state: 'Gujarat',
@@ -14165,12 +14165,27 @@ class MySqlDatabaseManager {
     ).catch(() => [[]]);
     const matchedEmp = Array.isArray(empRows) && empRows.length > 0 ? empRows[0] : null;
 
+    const [credRows]: any = await this.pool!.query(
+      'SELECT status FROM `solar_auth_credentials` WHERE user_id = ? OR LOWER(email) = ? LIMIT 1',
+      [idOrEmail, clean]
+    ).catch(() => [[]]);
+    const matchedCred = Array.isArray(credRows) && credRows.length > 0 ? credRows[0] : null;
+    const isCredDisabled = matchedCred
+      ? ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'].includes(String(matchedCred.status || 'ACTIVE').toUpperCase())
+      : false;
+    const isMatchedEmpDisabled = matchedEmp
+      ? (matchedEmp.login_enabled === 0 || matchedEmp.login_enabled === false
+        || ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'].includes(String(matchedEmp.status || 'ACTIVE').toUpperCase())
+        || String(matchedEmp.account_status || 'ACTIVE').toUpperCase() === 'DISABLED')
+      : false;
+
     const [users]: any = await this.pool!.query(
       'SELECT id, name, email, role, phone, department, designation, employee_id, is_field_worker, status FROM `solar_users` WHERE id = ? OR LOWER(email) = ?',
       [idOrEmail, clean]
     );
     if (Array.isArray(users) && users.length > 0) {
       const u = users[0];
+      const isUserDisabled = ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'].includes(String(u.status || 'ACTIVE').toUpperCase());
       return {
         id: u.id,
         name: u.name,
@@ -14181,14 +14196,11 @@ class MySqlDatabaseManager {
         designation: u.designation,
         employeeId: u.employee_id,
         isFieldWorker: matchedEmp ? Boolean(matchedEmp.is_field_worker) : Boolean(u.is_field_worker),
-        status: u.status || 'ACTIVE'
+        status: (isCredDisabled || isMatchedEmpDisabled || isUserDisabled) ? 'DISABLED' : (u.status || 'ACTIVE')
       };
     }
 
     if (matchedEmp) {
-      const isDisabledEmp = matchedEmp.login_enabled === 0 || matchedEmp.login_enabled === false
-        || ['DISABLED', 'INACTIVE', 'TERMINATED'].includes(String(matchedEmp.status || 'ACTIVE').toUpperCase())
-        || String(matchedEmp.account_status || 'ACTIVE').toUpperCase() === 'DISABLED';
       return {
         id: matchedEmp.id,
         userId: matchedEmp.auth_uid || matchedEmp.id,
@@ -14200,16 +14212,17 @@ class MySqlDatabaseManager {
         designation: matchedEmp.designation,
         employeeId: matchedEmp.employee_code || matchedEmp.id,
         isFieldWorker: Boolean(matchedEmp.is_field_worker),
-        status: isDisabledEmp ? 'DISABLED' : (matchedEmp.status || 'ACTIVE')
+        status: (isCredDisabled || isMatchedEmpDisabled) ? 'DISABLED' : (matchedEmp.status || 'ACTIVE')
       };
     }
 
     const [customers]: any = await this.pool!.query(
-      'SELECT id, customer_code, name, email, phone FROM `solar_customers` WHERE id = ? OR LOWER(email) = ?',
+      'SELECT id, customer_code, name, email, phone, status FROM `solar_customers` WHERE id = ? OR LOWER(email) = ?',
       [cleanCustId, clean]
     );
     if (Array.isArray(customers) && customers.length > 0) {
       const c = customers[0];
+      const isCustDisabled = ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'].includes(String(c.status || 'ACTIVE').toUpperCase());
       return {
         id: `usr-${c.id}`,
         customerId: c.id,
@@ -14220,7 +14233,7 @@ class MySqlDatabaseManager {
         department: 'Customer',
         designation: 'Customer',
         isFieldWorker: false,
-        status: 'ACTIVE'
+        status: (isCredDisabled || isCustDisabled) ? 'DISABLED' : (c.status || 'ACTIVE')
       };
     }
 

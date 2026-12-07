@@ -248,6 +248,9 @@ async function createServerApp(httpServer?: http.Server) {
     console.warn('[Server Startup] Notice creating uploads directory:', err?.message || err);
   }
 
+  const isAccountDisabled = (status: unknown): boolean =>
+    ['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'].includes(String(status || 'ACTIVE').trim().toUpperCase());
+
   // Helper to resolve an authenticated user session on direct Express routes
   const resolveSessionUser = async (req: express.Request): Promise<any | null> => {
     const token = extractSessionToken(req);
@@ -255,12 +258,15 @@ async function createServerApp(httpServer?: http.Server) {
     await dbManager.ensureConnected().catch(() => false);
     const pool = dbManager.getPool();
     if (pool) {
-      const val = await authService.validateSession(pool, token).catch(() => ({ valid: false, user: null }));
+      const val = await authService.validateSession(pool, token).catch(() => ({ valid: false, user: null, reason: undefined }));
       if (val.valid && val.user) return val.user;
+      if (val.reason === 'DISABLED' || val.reason === 'EXPIRED') return null;
     }
     const jwtVal = verifyToken(token);
     if (jwtVal.valid && jwtVal.payload) {
-      return await dbManager.findUserByIdOrEmail(jwtVal.payload.sub || jwtVal.payload.email).catch(() => null);
+      const user = await dbManager.findUserByIdOrEmail(jwtVal.payload.sub || jwtVal.payload.email).catch(() => null);
+      if (user && isAccountDisabled(user.status)) return null;
+      return user;
     }
     return null;
   };
@@ -273,7 +279,7 @@ async function createServerApp(httpServer?: http.Server) {
         res.status(401).json({ success: false, error: 'Authentication required to access uploaded files.' });
         return;
       }
-      if (['DISABLED', 'INACTIVE'].includes(String(actor.status || 'ACTIVE').toUpperCase())) {
+      if (isAccountDisabled(actor.status)) {
         res.status(403).json({ success: false, error: 'Account is disabled.' });
         return;
       }
@@ -309,6 +315,27 @@ async function createServerApp(httpServer?: http.Server) {
         if (!owns) {
           res.status(403).json({ success: false, error: 'Forbidden: You do not have permission to access this project file.' });
           return;
+        }
+      } else {
+        const empMatch = relPath.match(/^\/employees\/([^/]+)\/([^/]+)\//i);
+        if (empMatch) {
+          const targetEmpId = empMatch[1];
+          const category = empMatch[2].toLowerCase();
+          if (category === 'documents') {
+            const roleUpper = String(actor.role || '').trim().toUpperCase();
+            const isPriv = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER'].includes(roleUpper);
+            const actorCandidates = [actor.id, actor.userId, actor.employeeId]
+              .filter(Boolean)
+              .flatMap((v) => {
+                const raw = String(v).trim();
+                const san = raw.replace(/[^a-zA-Z0-9_-]/g, '_');
+                return raw === san ? [raw] : [raw, san];
+              });
+            if (!isPriv && !actorCandidates.includes(targetEmpId)) {
+              res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to access employee documents.' });
+              return;
+            }
+          }
         }
       }
 
@@ -504,8 +531,15 @@ async function createServerApp(httpServer?: http.Server) {
     let user: any = null;
     const pool = dbManager.getPool();
     if (pool) {
-      const val = await authService.validateSession(pool, token).catch(() => ({ valid: false, user: null }));
+      const val = await authService.validateSession(pool, token).catch(() => ({ valid: false, user: null, reason: undefined }));
       if (val.valid && val.user) user = val.user;
+      else if (val.reason === 'DISABLED') {
+        res.status(403).json({ success: false, error: 'Account is disabled.' });
+        return null;
+      } else if (val.reason === 'EXPIRED') {
+        res.status(401).json({ success: false, error: 'Invalid or expired session.' });
+        return null;
+      }
     }
     if (!user) {
       const jwtVal = verifyToken(token);
@@ -521,7 +555,7 @@ async function createServerApp(httpServer?: http.Server) {
       res.status(403).json({ success: false, error: 'Customer accounts cannot access workforce tracking.' });
       return null;
     }
-    if (['DISABLED', 'INACTIVE'].includes(String(user.status || 'ACTIVE').toUpperCase())) {
+    if (isAccountDisabled(user.status)) {
       res.status(403).json({ success: false, error: 'Account is disabled.' });
       return null;
     }
@@ -1128,8 +1162,15 @@ async function createServerApp(httpServer?: http.Server) {
     let user: any = null;
     const pool = dbManager.getPool();
     if (pool) {
-      const val = await authService.validateSession(pool, token).catch(() => ({ valid: false, user: null }));
+      const val = await authService.validateSession(pool, token).catch(() => ({ valid: false, user: null, reason: undefined }));
       if (val.valid && val.user) user = val.user;
+      else if (val.reason === 'DISABLED') {
+        res.status(403).json({ success: false, message: 'Account has been disabled.' });
+        return null;
+      } else if (val.reason === 'EXPIRED') {
+        res.status(401).json({ success: false, message: 'Invalid or expired session.' });
+        return null;
+      }
     }
     if (!user) {
       const jwtVal = verifyToken(token);
@@ -1139,6 +1180,10 @@ async function createServerApp(httpServer?: http.Server) {
     }
     if (!user) {
       res.status(401).json({ success: false, message: 'Invalid or expired session.' });
+      return null;
+    }
+    if (isAccountDisabled(user.status)) {
+      res.status(403).json({ success: false, message: 'Account has been disabled.' });
       return null;
     }
     if (!['Admin', 'Super Admin', 'HR Manager'].includes(user.role)) {
@@ -1332,9 +1377,9 @@ async function createServerApp(httpServer?: http.Server) {
       res.status(404).type('text/plain').send('Not Found');
     });
   } else {
-    // Determine the production dist path checking all candidate root and container paths
+    // Determine the production dist path checking compiled dist directories first
     const candidates = [
-      currentDirPath,
+      ...(currentDirPath.endsWith(`${path.sep}dist`) || currentDirPath.endsWith('/dist') ? [currentDirPath] : []),
       path.resolve(process.cwd(), 'dist'),
       path.resolve(process.cwd(), 'applet', 'dist'),
       path.resolve(currentDirPath, 'dist'),
@@ -1349,6 +1394,22 @@ async function createServerApp(httpServer?: http.Server) {
       }
     }
     console.log(`[Production Server] Serving dist from: ${distPath}`);
+
+    // Block static access to server bundles, source maps, PHP scripts, SQL dumps, dotfiles, or logs inside dist/
+    app.use((req, res, next) => {
+      const cleanReqPath = (req.path || '').toLowerCase();
+      if (
+        cleanReqPath.startsWith('/api/') ||
+        cleanReqPath === '/api' ||
+        cleanReqPath.startsWith('/server.') ||
+        /\/\./.test(cleanReqPath) ||
+        /\.(sql|php|cjs|map|ts|md|bak|log|env|ini|sh)$/i.test(cleanReqPath)
+      ) {
+        res.status(404).type('text/plain').send('Not Found');
+        return;
+      }
+      next();
+    });
 
     // Serve static assets from dist/ with proper caching
     app.use(express.static(distPath, {

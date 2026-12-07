@@ -1676,12 +1676,12 @@ function isCustomerUserPhp($user) {
 function getUploadRootCandidatesPhp() {
     $candidates = [];
     $webRoot = dirname(__DIR__);
-    if (!empty($webRoot)) {
-        $candidates[] = rtrim($webRoot, '/\\') . '/uploads';
-    }
     $parentRoot = dirname(__DIR__, 2);
     if (!empty($parentRoot) && $parentRoot !== $webRoot) {
         $candidates[] = rtrim($parentRoot, '/\\') . '/rejoy_uploads';
+    }
+    if (!empty($webRoot)) {
+        $candidates[] = rtrim($webRoot, '/\\') . '/uploads';
     }
     $tmpRoot = sys_get_temp_dir();
     if (!empty($tmpRoot)) {
@@ -1880,6 +1880,57 @@ function userCanAccessProjectPhp($pdo, $actor, $projectId) {
             return true;
         }
     }
+    return false;
+}
+
+function getCustomerScopeContextPhp($pdo, $actor) {
+    $userId = trim((string)($actor['id'] ?? ($actor['userId'] ?? '')));
+    $linkedCustId = trim((string)($actor['customerId'] ?? ($actor['linkedEntityId'] ?? ($actor['linked_entity_id'] ?? ''))));
+    $actorEmail = strtolower(trim((string)($actor['email'] ?? '')));
+    $customerIds = [];
+    if ($linkedCustId !== '') {
+        $customerIds[$linkedCustId] = true;
+    }
+    if ($actorEmail !== '') {
+        try {
+            $cStmt = $pdo->prepare('SELECT `id` FROM `solar_customers` WHERE LOWER(`email`) = ?');
+            $cStmt->execute([$actorEmail]);
+            foreach (($cStmt->fetchAll(PDO::FETCH_COLUMN, 0) ?: []) as $cid) {
+                $cid = trim((string)$cid);
+                if ($cid !== '') {
+                    $customerIds[$cid] = true;
+                }
+            }
+        } catch (Exception $e) {}
+    }
+    $projectIds = [];
+    if (!empty($customerIds)) {
+        try {
+            $custKeys = array_keys($customerIds);
+            $ph = implode(',', array_fill(0, count($custKeys), '?'));
+            $pStmt = $pdo->prepare("SELECT `id` FROM `solar_projects` WHERE `customer_id` IN ($ph)");
+            $pStmt->execute($custKeys);
+            foreach (($pStmt->fetchAll(PDO::FETCH_COLUMN, 0) ?: []) as $pid) {
+                $pid = trim((string)$pid);
+                if ($pid !== '') {
+                    $projectIds[$pid] = true;
+                }
+            }
+        } catch (Exception $e) {}
+    }
+    return [
+        'customerIds' => $customerIds,
+        'projectIds' => $projectIds,
+        'userId' => $userId
+    ];
+}
+
+function recordMatchesCustomerScopePhp($rec, $scope) {
+    if (!is_array($rec)) return false;
+    $cid = trim((string)($rec['customerId'] ?? ($rec['customer_id'] ?? '')));
+    if ($cid !== '' && isset($scope['customerIds'][$cid])) return true;
+    $pid = trim((string)($rec['projectId'] ?? ($rec['project_id'] ?? '')));
+    if ($pid !== '' && isset($scope['projectIds'][$pid])) return true;
     return false;
 }
 
@@ -10055,6 +10106,24 @@ if ($method === 'GET' && preg_match('#^/uploads/employees/([^/]+)/([^/]+)/([^/]+
     $safeEmpId = preg_replace('/[^a-zA-Z0-9_-]/', '_', basename($rawEmp));
     $safeCat = preg_replace('/[^a-zA-Z0-9_-]/', '_', basename($rawCat));
     $safeName = basename($rawFile);
+    if (strtolower($safeCat) === 'documents') {
+        $actorRoleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+        $isPriv = in_array($actorRoleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER'], true);
+        $actorCandidates = [];
+        foreach ([$actor['id'] ?? '', $actor['userId'] ?? '', $actor['employeeId'] ?? ''] as $candVal) {
+            $rawCand = trim((string)$candVal);
+            if ($rawCand === '') continue;
+            $actorCandidates[] = $rawCand;
+            $sanCand = preg_replace('/[^a-zA-Z0-9_-]/', '_', $rawCand);
+            if ($sanCand !== '') $actorCandidates[] = $sanCand;
+        }
+        $isSelf = in_array($safeEmpId, $actorCandidates, true) || in_array($rawEmp, $actorCandidates, true);
+        if (!$isPriv && !$isSelf) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'error' => 'Forbidden: Insufficient permissions to access employee documents.']);
+            exit;
+        }
+    }
     $fullPath = resolveUploadFilePathPhp('employees/' . $safeEmpId . '/' . $safeCat . '/' . $safeName);
     if (!$fullPath) {
         $baseDir = @realpath(dirname(__DIR__) . '/uploads/employees');
@@ -11924,6 +11993,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     ensureRequiredTables($pdo);
     $bootActor = requireAuthUserPhp($pdo);
     $isCustomerBoot = isCustomerUserPhp($bootActor);
+    $bootCustomerScope = $isCustomerBoot ? getCustomerScopeContextPhp($pdo, $bootActor) : null;
 
     $data = [];
     $bootstrapErrors = [];
@@ -11932,7 +12002,14 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_customers` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
-        $data['customers'] = array_map('mapCustomerRowPhp', $rows ?: []);
+        $custList = array_map('mapCustomerRowPhp', $rows ?: []);
+        if ($isCustomerBoot && $bootCustomerScope) {
+            $custList = array_values(array_filter($custList, function ($c) use ($bootCustomerScope) {
+                $cid = trim((string)($c['id'] ?? ''));
+                return $cid !== '' && isset($bootCustomerScope['customerIds'][$cid]);
+            }));
+        }
+        $data['customers'] = $custList;
     } catch (Exception $e) { $bootstrapErrors[] = 'customers: ' . $e->getMessage(); }
 
     // 2. Leads
@@ -12036,6 +12113,11 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
                 'updatedAt' => $r['updated_at']
             ];
         }, $rows ?: []);
+        if ($isCustomerBoot && $bootCustomerScope) {
+            $data['projects'] = array_values(array_filter($data['projects'], function ($p) use ($bootCustomerScope) {
+                return recordMatchesCustomerScopePhp($p, $bootCustomerScope);
+            }));
+        }
     } catch (Exception $e) { $bootstrapErrors[] = 'projects: ' . $e->getMessage(); }
 
     // 5. Employees
@@ -12176,6 +12258,11 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
                 'createdAt' => $r['created_at']
             ];
         }, $rows ?: []);
+        if ($isCustomerBoot && $bootCustomerScope) {
+            $data['payments'] = array_values(array_filter($data['payments'], function ($p) use ($bootCustomerScope) {
+                return recordMatchesCustomerScopePhp($p, $bootCustomerScope);
+            }));
+        }
     } catch (Exception $e) { $bootstrapErrors[] = 'payments: ' . $e->getMessage(); }
 
     // 7. Expenses
@@ -12308,7 +12395,13 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_boms` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
-        $data['boms'] = array_map('mapBomRowPhp', $rows ?: []);
+        $bomList = array_map('mapBomRowPhp', $rows ?: []);
+        if ($isCustomerBoot && $bootCustomerScope) {
+            $bomList = array_values(array_filter($bomList, function ($b) use ($bootCustomerScope) {
+                return recordMatchesCustomerScopePhp($b, $bootCustomerScope);
+            }));
+        }
+        $data['boms'] = $bomList;
     } catch (Exception $e) { $bootstrapErrors[] = 'boms: ' . $e->getMessage(); }
 
     // 12. Sales Invoices
@@ -12380,9 +12473,17 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
                 'updatedAt' => $r['updated_at'] ?? $r['created_at']
             ];
         }, $rows ?: []);
+        if ($isCustomerBoot && $bootCustomerScope) {
+            $data['sales_invoices'] = array_values(array_filter($data['sales_invoices'], function ($inv) use ($bootCustomerScope) {
+                return recordMatchesCustomerScopePhp($inv, $bootCustomerScope);
+            }));
+        }
     } catch (Exception $e) { $bootstrapErrors[] = 'sales_invoices: ' . $e->getMessage(); }
 
     // 13. Attendance
+    if ($isCustomerBoot) {
+        $data['attendance'] = [];
+    } else {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_attendance` ORDER BY `attendance_date` DESC');
         $rows = $stmt->fetchAll();
@@ -12421,8 +12522,12 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             ];
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'attendance: ' . $e->getMessage(); }
+    }
 
     // 14. Payslips
+    if ($isCustomerBoot) {
+        $data['payslips'] = [];
+    } else {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_payslips` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -12469,6 +12574,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             ];
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'payslips: ' . $e->getMessage(); }
+    }
 
     // 15. Holidays
     try {
@@ -12520,6 +12626,11 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
                 'createdAt' => $r['created_at']
             ];
         }, $rows ?: []);
+        if ($isCustomerBoot && $bootCustomerScope) {
+            $data['quotations'] = array_values(array_filter($data['quotations'], function ($q) use ($bootCustomerScope) {
+                return recordMatchesCustomerScopePhp($q, $bootCustomerScope);
+            }));
+        }
     } catch (Exception $e) { $bootstrapErrors[] = 'quotations: ' . $e->getMessage(); }
 
     // 17. Surveys
@@ -12562,6 +12673,11 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
                 'createdAt' => $r['created_at']
             ];
         }, $rows ?: []);
+        if ($isCustomerBoot && $bootCustomerScope) {
+            $data['surveys'] = array_values(array_filter($data['surveys'], function ($s) use ($bootCustomerScope) {
+                return recordMatchesCustomerScopePhp($s, $bootCustomerScope);
+            }));
+        }
     } catch (Exception $e) { $bootstrapErrors[] = 'surveys: ' . $e->getMessage(); }
 
     // 18. Warehouses
@@ -12679,6 +12795,11 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         $data['service_tickets'] = array_map(function ($r) use ($historyByTicket) {
             return mapServiceTicketRowPhp($r, $historyByTicket[$r['id']] ?? []);
         }, $rows ?: []);
+        if ($isCustomerBoot && $bootCustomerScope) {
+            $data['service_tickets'] = array_values(array_filter($data['service_tickets'], function ($t) use ($bootCustomerScope) {
+                return recordMatchesCustomerScopePhp($t, $bootCustomerScope);
+            }));
+        }
     } catch (Exception $e) { $bootstrapErrors[] = 'service_tickets: ' . $e->getMessage(); }
 
     // 22. AMC Contracts
@@ -12704,6 +12825,11 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
                 'createdAt' => $r['created_at']
             ];
         }, $rows ?: []);
+        if ($isCustomerBoot && $bootCustomerScope) {
+            $data['amc_contracts'] = array_values(array_filter($data['amc_contracts'], function ($a) use ($bootCustomerScope) {
+                return recordMatchesCustomerScopePhp($a, $bootCustomerScope);
+            }));
+        }
     } catch (Exception $e) { $bootstrapErrors[] = 'amc_contracts: ' . $e->getMessage(); }
 
     // 23. Notifications
@@ -12725,6 +12851,15 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
                 'createdAt' => $r['created_at']
             ];
         }, $rows ?: []);
+        if ($isCustomerBoot && $bootCustomerScope) {
+            $data['notifications'] = array_values(array_filter($data['notifications'], function ($n) use ($bootCustomerScope) {
+                $uid = trim((string)($n['userId'] ?? ''));
+                if ($bootCustomerScope['userId'] !== '' && $uid === $bootCustomerScope['userId']) {
+                    return true;
+                }
+                return recordMatchesCustomerScopePhp($n, $bootCustomerScope);
+            }));
+        }
     } catch (Exception $e) { $bootstrapErrors[] = 'notifications: ' . $e->getMessage(); }
 
     // 24. Users
@@ -13580,36 +13715,39 @@ if ($method === 'POST' && in_array($cleanPath, ['/presence/offline', '/presence/
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
 
-    $authUser = getAuthenticatedUserPhp($pdo);
-    if ($authUser) {
-        $targetId = $authUser['id'] ?? '';
-        $targetEmail = strtolower(trim((string)($authUser['email'] ?? '')));
-        $verified = resolveVerifiedFieldStaffPhp($pdo, $targetId, $targetEmail, $authUser['employeeId'] ?? '');
-        $canonId = $verified ? $verified['id'] : $targetId;
-        try {
-            $stmt = $pdo->prepare("
-                UPDATE `solar_workforce_locations`
-                SET `is_online` = 0, `is_sharing_location` = 0, `status` = 'offline', `last_seen_at` = NOW()
-                WHERE `user_id` = ? OR `employee_id` = ? OR LOWER(`email`) = ?
-            ");
-            $stmt->execute([$canonId, $canonId, $targetEmail]);
-        } catch (Exception $e) {}
-        if ($verified) {
-            triggerPusherPhp($dbConfig, 'presence.updated', [
-                'userId' => $verified['id'],
-                'employeeId' => $verified['id'],
-                'employeeCode' => $verified['employeeCode'] ?: $verified['id'],
-                'name' => $verified['name'],
-                'email' => $verified['email'],
-                'role' => $verified['role'],
-                'isFieldWorker' => true,
-                'isOnline' => false,
-                'isSharingLocation' => false,
-                'signalState' => 'offline',
-                'status' => 'offline',
-                'lastSeenAt' => gmdate('Y-m-d\TH:i:s.000\Z')
-            ]);
-        }
+    $authUser = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($authUser)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Customer accounts cannot access workforce tracking.']);
+        exit;
+    }
+    $targetId = $authUser['id'] ?? '';
+    $targetEmail = strtolower(trim((string)($authUser['email'] ?? '')));
+    $verified = resolveVerifiedFieldStaffPhp($pdo, $targetId, $targetEmail, $authUser['employeeId'] ?? '');
+    $canonId = $verified ? $verified['id'] : $targetId;
+    try {
+        $stmt = $pdo->prepare("
+            UPDATE `solar_workforce_locations`
+            SET `is_online` = 0, `is_sharing_location` = 0, `status` = 'offline', `last_seen_at` = NOW()
+            WHERE `user_id` = ? OR `employee_id` = ? OR LOWER(`email`) = ?
+        ");
+        $stmt->execute([$canonId, $canonId, $targetEmail]);
+    } catch (Exception $e) {}
+    if ($verified) {
+        triggerPusherPhp($dbConfig, 'presence.updated', [
+            'userId' => $verified['id'],
+            'employeeId' => $verified['id'],
+            'employeeCode' => $verified['employeeCode'] ?: $verified['id'],
+            'name' => $verified['name'],
+            'email' => $verified['email'],
+            'role' => $verified['role'],
+            'isFieldWorker' => true,
+            'isOnline' => false,
+            'isSharingLocation' => false,
+            'signalState' => 'offline',
+            'status' => 'offline',
+            'lastSeenAt' => gmdate('Y-m-d\TH:i:s.000\Z')
+        ]);
     }
 
     http_response_code(200);
@@ -13996,6 +14134,7 @@ if (preg_match('#^/customers/([^/]+)/?$#', $cleanPath, $matches)) {
 if (in_array($cleanPath, ['/quotations', '/quotations/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
 
     if ($method === 'GET') {
         $stmt = $pdo->query('SELECT * FROM `solar_quotations` ORDER BY `created_at` DESC');
@@ -14032,12 +14171,23 @@ if (in_array($cleanPath, ['/quotations', '/quotations/'])) {
                 'acceptedAt' => $r['accepted_at']
             ];
         }, $rows ?: []);
+        if (isCustomerUserPhp($actor)) {
+            $scope = getCustomerScopeContextPhp($pdo, $actor);
+            $quotations = array_values(array_filter($quotations, function ($q) use ($scope) {
+                return recordMatchesCustomerScopePhp($q, $scope);
+            }));
+        }
         http_response_code(200);
         echo json_encode(['success' => true, 'count' => count($quotations), 'data' => $quotations]);
         exit;
     }
 
     if ($method === 'POST') {
+        if (isCustomerUserPhp($actor)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'error' => 'Forbidden: Customers have read-only access to quotations.']);
+            exit;
+        }
         $saved = saveQuotationToDb($pdo, $body);
         http_response_code(201);
         echo json_encode(['success' => true, 'data' => $saved]);
@@ -14049,6 +14199,12 @@ if (preg_match('#^/quotations/([^/]+)/?$#', $cleanPath, $matches)) {
     $quoteId = urldecode($matches[1]);
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Forbidden: Customers have read-only access to quotations.']);
+        exit;
+    }
 
     if ($method === 'PUT') {
         $body['id'] = $quoteId;
@@ -14059,7 +14215,7 @@ if (preg_match('#^/quotations/([^/]+)/?$#', $cleanPath, $matches)) {
     }
 
     if ($method === 'DELETE') {
-        deleteItemFromDb($pdo, 'quotations', $quoteId);
+        deleteItemFromDb($pdo, 'quotations', $quoteId, $actor);
         http_response_code(200);
         echo json_encode(['success' => true, 'message' => 'Quotation deleted from MySQL.']);
         exit;
@@ -14257,10 +14413,13 @@ if (preg_match('#^/service-tickets/([^/]+)(?:/details)?/?$#', $cleanPath, $match
 // ==========================================================
 
 function deriveEmailEncryptionKeyPhp($config) {
-    $secretMaterial = !empty($config['emailEncryptionKey'])
+    $secretMaterial = trim((string)(!empty($config['emailEncryptionKey'])
         ? $config['emailEncryptionKey']
-        : (!empty($config['sessionSecret']) ? $config['sessionSecret'] : 'rejoy-solar-epc-erp-email-kms-2026');
-    return hash('sha256', (string)$secretMaterial, true);
+        : ($config['sessionSecret'] ?? '')));
+    if ($secretMaterial === '') {
+        throw new Exception('EMAIL_ENCRYPTION_KEY or SESSION_SECRET environment variable must be configured for SMTP credential encryption.', 500);
+    }
+    return hash('sha256', $secretMaterial, true);
 }
 
 function encryptEmailSecretPhp($plaintext, $config) {
@@ -15075,6 +15234,12 @@ if ($method === 'POST' && in_array($cleanPath, ['/email/send', '/email/send/'], 
 if (in_array($cleanPath, ['/products/search', '/products/search/'], true)) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: Customer accounts cannot search internal catalog.']);
+        exit;
+    }
 
     if ($method === 'GET') {
         $q = trim((string)($_GET['q'] ?? ''));
@@ -15131,6 +15296,7 @@ if (in_array($cleanPath, ['/products', '/products/'], true)) {
     ensureRequiredTables($pdo);
 
     if ($method === 'GET') {
+        $actor = requireAuthUserPhp($pdo);
         $stmt = $pdo->query('SELECT * FROM `solar_products` ORDER BY `created_at` DESC');
         $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
         $items = array_map('mapProductRowPhp', $rows);
@@ -15302,6 +15468,11 @@ if (in_array($cleanPath, ['/stock-movements', '/stock-movements/'], true)) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
     $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Forbidden: Customer accounts cannot access internal stock movements.']);
+        exit;
+    }
     if ($method === 'GET') {
         $stmt = $pdo->query('SELECT * FROM `solar_stock_movements` ORDER BY `timestamp` DESC LIMIT 200');
         $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
@@ -15354,6 +15525,12 @@ if (in_array($cleanPath, ['/stock-movements', '/stock-movements/'], true)) {
 if (in_array($cleanPath, ['/vendors/search', '/vendors/search/'], true)) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Forbidden: Customer accounts cannot access vendor records.']);
+        exit;
+    }
 
     if ($method === 'GET') {
         $q = trim((string)($_GET['q'] ?? ''));
@@ -15422,6 +15599,12 @@ if (in_array($cleanPath, ['/vendors', '/vendors/'], true)) {
     ensureRequiredTables($pdo);
 
     if ($method === 'GET') {
+        $actor = requireAuthUserPhp($pdo);
+        if (isCustomerUserPhp($actor)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Forbidden: Customer accounts cannot access vendor records.']);
+            exit;
+        }
         $stmt = $pdo->query('SELECT * FROM `solar_vendors` ORDER BY `created_at` DESC');
         $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
         $items = array_map('mapVendorRowPhp', $rows);
@@ -15691,6 +15874,11 @@ if (in_array($cleanPath, ['/attendance', '/attendance/'], true)) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
     $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Access denied: Customer accounts cannot access attendance records.']);
+        exit;
+    }
 
     if ($method === 'GET') {
         $stmt = $pdo->query('SELECT * FROM `solar_attendance` ORDER BY `attendance_date` DESC, `check_in_time` DESC');
@@ -15742,6 +15930,11 @@ if (preg_match('#^/attendance/([^/]+)/?$#', $cleanPath, $matches)) {
         $pdo = getDbConnection($dbConfig);
         ensureRequiredTables($pdo);
         $actor = requireAuthUserPhp($pdo);
+        if (isCustomerUserPhp($actor)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Access denied: Customers cannot modify attendance.']);
+            exit;
+        }
 
         if ($method === 'PUT' || $method === 'POST') {
             $body['id'] = $attId;
@@ -15751,6 +15944,7 @@ if (preg_match('#^/attendance/([^/]+)/?$#', $cleanPath, $matches)) {
             exit;
         }
         if ($method === 'DELETE') {
+            $actor = requireAdminOrHrUserPhp($pdo);
             deleteItemFromDb($pdo, 'attendance', $attId, $actor);
             http_response_code(200);
             echo json_encode(['success' => true, 'message' => 'Attendance record deleted from MySQL.']);
@@ -15764,6 +15958,12 @@ if (in_array($cleanPath, ['/payslips', '/payslips/'], true)) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
     $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Access denied: Customer accounts cannot access payroll records.']);
+        exit;
+    }
+    $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
 
     if ($method === 'GET') {
         $stmt = $pdo->query('SELECT * FROM `solar_payslips` ORDER BY `year` DESC, `month` DESC, `created_at` DESC');
@@ -15809,12 +16009,29 @@ if (in_array($cleanPath, ['/payslips', '/payslips/'], true)) {
                 'createdAt' => $r['created_at']
             ];
         }, $rows);
+        if (!in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'], true)) {
+            $uid = trim((string)($actor['id'] ?? ''));
+            $eid = trim((string)($actor['employeeId'] ?? ''));
+            $email = strtolower(trim((string)($actor['email'] ?? '')));
+            $items = array_values(array_filter($items, function ($p) use ($uid, $eid, $email) {
+                $pEmpId = trim((string)($p['employeeId'] ?? ''));
+                $pEmail = strtolower(trim((string)($p['employeeEmail'] ?? ($p['email'] ?? ''))));
+                return ($uid !== '' && $pEmpId === $uid)
+                    || ($eid !== '' && $pEmpId === $eid)
+                    || ($email !== '' && $pEmail === $email);
+            }));
+        }
         http_response_code(200);
         echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
         exit;
     }
 
     if ($method === 'POST') {
+        if (!in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'], true)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Access denied: Insufficient privileges to create payslips.']);
+            exit;
+        }
         $saved = savePayslipToDb($pdo, $body);
         http_response_code(201);
         echo json_encode(['success' => true, 'data' => $saved]);
@@ -15828,6 +16045,12 @@ if (preg_match('#^/payslips/([^/]+)/?$#', $cleanPath, $matches)) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
     $actor = requireAuthUserPhp($pdo);
+    $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+    if (!in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'], true)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Access denied: Insufficient privileges to modify payslips.']);
+        exit;
+    }
 
     if ($method === 'PUT' || $method === 'POST') {
         $body['id'] = $psId;
@@ -15870,6 +16093,7 @@ if (in_array($cleanPath, ['/holidays', '/holidays/'], true)) {
     }
 
     if ($method === 'POST') {
+        $actor = requireAdminOrHrUserPhp($pdo);
         $saved = saveHolidayToDb($pdo, $body);
         http_response_code(201);
         echo json_encode(['success' => true, 'data' => $saved]);
@@ -15882,7 +16106,7 @@ if (preg_match('#^/holidays/([^/]+)/?$#', $cleanPath, $matches)) {
     $holId = urldecode($matches[1]);
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
-    $actor = requireAuthUserPhp($pdo);
+    $actor = requireAdminOrHrUserPhp($pdo);
 
     if ($method === 'PUT' || $method === 'POST') {
         $body['id'] = $holId;
@@ -16445,6 +16669,11 @@ if (in_array($cleanPath, ['/expenses', '/expenses/'], true)) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
     $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Forbidden: Customer accounts cannot access internal expenses.']);
+        exit;
+    }
 
     if ($method === 'GET') {
         $stmt = $pdo->query('SELECT * FROM `solar_expenses` ORDER BY `created_at` DESC');
@@ -16502,6 +16731,11 @@ if (preg_match('#^/expenses/([^/]+)/?$#', $cleanPath, $matches)) {
         $pdo = getDbConnection($dbConfig);
         ensureRequiredTables($pdo);
         $actor = requireAuthUserPhp($pdo);
+        if (isCustomerUserPhp($actor)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'error' => 'Forbidden: Customer accounts cannot modify internal expenses.']);
+            exit;
+        }
 
         if ($method === 'PUT' || $method === 'POST') {
             $body['id'] = $expId;
@@ -16511,6 +16745,12 @@ if (preg_match('#^/expenses/([^/]+)/?$#', $cleanPath, $matches)) {
             exit;
         }
         if ($method === 'DELETE') {
+            $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+            if (!in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'], true)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'error' => 'Access denied: Insufficient privileges to delete expenses.']);
+                exit;
+            }
             deleteItemFromDb($pdo, 'expenses', $expId, $actor);
             http_response_code(200);
             echo json_encode(['success' => true, 'message' => 'Expense deleted from MySQL.']);
@@ -16843,6 +17083,12 @@ if (in_array($cleanPath, ['/projects', '/projects/'], true)) {
 
     if ($method === 'GET') {
         $items = getProjectsListPhp($pdo);
+        if (isCustomerUserPhp($actor)) {
+            $scope = getCustomerScopeContextPhp($pdo, $actor);
+            $items = array_values(array_filter($items, function ($p) use ($scope) {
+                return recordMatchesCustomerScopePhp($p, $scope);
+            }));
+        }
         http_response_code(200);
         echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
         exit;
@@ -17192,6 +17438,11 @@ if (preg_match('#^/projects/([^/]+)/?$#', $cleanPath, $matches)) {
                 echo json_encode(['success' => false, 'error' => 'Project not found']);
                 exit;
             }
+            if (isCustomerUserPhp($actor) && !userCanAccessProjectPhp($pdo, $actor, $projId)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'error' => 'Forbidden: You do not have permission to view this project.']);
+                exit;
+            }
             http_response_code(200);
             echo json_encode(['success' => true, 'data' => $list[0]]);
             exit;
@@ -17240,6 +17491,12 @@ if (in_array($cleanPath, ['/payments', '/payments/'], true)) {
 
     if ($method === 'GET') {
         $items = getPaymentsListPhp($pdo);
+        if (isCustomerUserPhp($actor)) {
+            $scope = getCustomerScopeContextPhp($pdo, $actor);
+            $items = array_values(array_filter($items, function ($p) use ($scope) {
+                return recordMatchesCustomerScopePhp($p, $scope);
+            }));
+        }
         http_response_code(200);
         echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
         exit;
@@ -17271,6 +17528,12 @@ if (preg_match('#^/payments/([^/]+)/?$#', $cleanPath, $matches)) {
                 echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot delete payment records.']);
                 exit;
             }
+            $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+            if (!in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'], true)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'error' => 'Access denied: Insufficient privileges to delete payments.']);
+                exit;
+            }
             deleteItemFromDb($pdo, 'payments', $payId, $actor);
             http_response_code(200);
             echo json_encode(['success' => true, 'message' => 'Payment deleted from MySQL.']);
@@ -17285,9 +17548,16 @@ if (in_array($cleanPath, ['/boms', '/boms/'], true)) {
     ensureRequiredTables($pdo);
 
     if ($method === 'GET') {
+        $actor = requireAuthUserPhp($pdo);
         $stmt = $pdo->query('SELECT * FROM `solar_boms` ORDER BY `created_at` DESC');
         $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
         $items = array_map('mapBomRowPhp', $rows);
+        if (isCustomerUserPhp($actor)) {
+            $scope = getCustomerScopeContextPhp($pdo, $actor);
+            $items = array_values(array_filter($items, function ($b) use ($scope) {
+                return recordMatchesCustomerScopePhp($b, $scope);
+            }));
+        }
         http_response_code(200);
         echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
         exit;
@@ -17339,6 +17609,13 @@ if (in_array($cleanPath, ['/purchase-orders', '/purchase-orders/'], true)) {
     ensureRequiredTables($pdo);
 
     if ($method === 'GET') {
+        $actor = requireAuthUserPhp($pdo);
+        if (isCustomerUserPhp($actor)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot access purchase orders.']);
+            exit;
+        }
+
         $bankMap = getBankAccountNameMapPhp($pdo);
         $mapPoRow = function ($r) use ($bankMap) {
             $receipts = json_decode($r['receipts_json'] ?? '[]', true) ?: [];
@@ -17400,12 +17677,6 @@ if (in_array($cleanPath, ['/purchase-orders', '/purchase-orders/'], true)) {
 
         $isPaginated = isset($_GET['page']) || isset($_GET['limit']) || (($_GET['paginated'] ?? '') === '1') || (($_GET['export'] ?? '') === '1') || (($_GET['eligibleForReturn'] ?? '') === '1');
         if ($isPaginated) {
-            $actor = requireAuthUserPhp($pdo);
-            if (isCustomerUserPhp($actor)) {
-                http_response_code(403);
-                echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot access purchase orders.']);
-                exit;
-            }
 
             $forExport = (($_GET['export'] ?? '') === '1');
             $maxLimit = $forExport ? 5000 : 100;
@@ -17961,6 +18232,7 @@ if (in_array($cleanPath, ['/sales-invoices', '/sales-invoices/'], true)) {
     ensureRequiredTables($pdo);
 
     if ($method === 'GET') {
+        $actor = requireAuthUserPhp($pdo);
         $bankMap = getBankAccountNameMapPhp($pdo);
         $mapSalesInvoiceRow = function ($r) use ($bankMap) {
             $status = $r['payment_status'] ?? 'ISSUED';
@@ -18030,7 +18302,6 @@ if (in_array($cleanPath, ['/sales-invoices', '/sales-invoices/'], true)) {
 
         $isPaginated = isset($_GET['page']) || isset($_GET['limit']) || (($_GET['paginated'] ?? '') === '1') || (($_GET['eligibleForReturn'] ?? '') === '1') || isset($_GET['q']);
         if ($isPaginated) {
-            $actor = requireAuthUserPhp($pdo);
             if (isCustomerUserPhp($actor)) {
                 http_response_code(403);
                 echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot access internal sales invoice search.']);
@@ -18091,6 +18362,12 @@ if (in_array($cleanPath, ['/sales-invoices', '/sales-invoices/'], true)) {
         $stmt = $pdo->query('SELECT * FROM `solar_sales_invoices` ORDER BY `created_at` DESC');
         $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
         $items = array_map($mapSalesInvoiceRow, $rows);
+        if (isCustomerUserPhp($actor)) {
+            $scope = getCustomerScopeContextPhp($pdo, $actor);
+            $items = array_values(array_filter($items, function ($inv) use ($scope) {
+                return recordMatchesCustomerScopePhp($inv, $scope);
+            }));
+        }
         http_response_code(200);
         echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
         exit;

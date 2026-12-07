@@ -147,6 +147,9 @@ export async function authenticateSessionMiddleware(req: Request, _res: Response
           (req as any).user = val.user;
           return next();
         }
+        if (val.reason === 'DISABLED' || val.reason === 'EXPIRED') {
+          return next();
+        }
       } catch (sessErr: any) {
         console.warn(`[Auth Middleware][reqId=${(req as any).requestId || 'n/a'}] Session lookup error:`, sessErr?.code || sessErr?.message || sessErr);
       }
@@ -155,7 +158,7 @@ export async function authenticateSessionMiddleware(req: Request, _res: Response
     const jwtVal = verifyToken(token);
     if (jwtVal.valid && jwtVal.payload) {
       const u = await dbManager.findUserByIdOrEmail(jwtVal.payload.sub || jwtVal.payload.email);
-      if (u) {
+      if (u && !['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'].includes(String(u.status || 'ACTIVE').trim().toUpperCase())) {
         (req as any).user = u;
         return next();
       }
@@ -817,6 +820,14 @@ apiRouter.get(['/auth/me', '/auth/me/', '/auth/verify', '/auth/verify/'], async 
         });
         return;
       }
+      if (sessVerification.reason === 'DISABLED') {
+        res.status(403).json({ success: false, message: sessVerification.error || 'Account has been disabled. Please contact system administrator.' });
+        return;
+      }
+      if (sessVerification.reason === 'EXPIRED') {
+        res.status(401).json({ success: false, message: sessVerification.error || 'Session expired or invalid.' });
+        return;
+      }
     }
 
     // 2. Fallback verification via HMAC token
@@ -832,7 +843,7 @@ apiRouter.get(['/auth/me', '/auth/me/', '/auth/verify', '/auth/verify/'], async 
       return;
     }
 
-    if (user.status && user.status === 'DISABLED') {
+    if (['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'].includes(String(user.status || 'ACTIVE').trim().toUpperCase())) {
       res.status(403).json({ success: false, message: 'Account has been disabled. Please contact system administrator.' });
       return;
     }
@@ -2132,6 +2143,21 @@ apiRouter.get('/uploads/employees/:employeeId/:category/:filename', (req: Reques
     const safeEmpId = path.basename(employeeId).replace(/[^a-zA-Z0-9_-]/g, '_');
     const safeCat = path.basename(category).replace(/[^a-zA-Z0-9_-]/g, '_');
     const safeName = path.basename(filename);
+
+    if (safeCat.toLowerCase() === 'documents') {
+      const roleUpper = String(actor.role || '').trim().toUpperCase();
+      const isPriv = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER'].includes(roleUpper);
+      const actorCandidates = [actor.id, actor.userId, actor.employeeId]
+        .filter(Boolean)
+        .flatMap((v) => {
+          const raw = String(v).trim();
+          const san = raw.replace(/[^a-zA-Z0-9_-]/g, '_');
+          return raw === san ? [raw] : [raw, san];
+        });
+      if (!isPriv && !actorCandidates.includes(safeEmpId) && !actorCandidates.includes(employeeId)) {
+        return res.status(403).json({ success: false, error: 'Forbidden: Insufficient permissions to access employee documents.' });
+      }
+    }
 
     const uploadsBase = path.resolve(process.cwd(), 'uploads', 'employees');
     const fullPath = path.resolve(uploadsBase, safeEmpId, safeCat, safeName);

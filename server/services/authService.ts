@@ -596,9 +596,9 @@ export class AuthService {
   /**
    * Validate server session from solar_auth_sessions
    */
-  public async validateSession(pool: mysql.Pool, sessionToken: string): Promise<{ valid: boolean; user?: SanitizedUser; error?: string }> {
+  public async validateSession(pool: mysql.Pool, sessionToken: string): Promise<{ valid: boolean; user?: SanitizedUser; reason?: 'NOT_FOUND' | 'EXPIRED' | 'DISABLED'; error?: string }> {
     if (!sessionToken || typeof sessionToken !== 'string') {
-      return { valid: false, error: 'No session token provided.' };
+      return { valid: false, reason: 'NOT_FOUND', error: 'No session token provided.' };
     }
 
     const cleanToken = sessionToken.trim();
@@ -608,7 +608,7 @@ export class AuthService {
     );
 
     if (!Array.isArray(rows) || rows.length === 0) {
-      return { valid: false, error: 'Session not found or expired.' };
+      return { valid: false, reason: 'NOT_FOUND', error: 'Session not found or expired.' };
     }
 
     const sess = rows[0];
@@ -617,7 +617,7 @@ export class AuthService {
 
     if (expiresUnix > 0 && nowUnix > 0 && nowUnix > expiresUnix) {
       await pool.query('DELETE FROM `solar_auth_sessions` WHERE `id` = ?', [cleanToken]).catch(() => {});
-      return { valid: false, error: 'Session has expired.' };
+      return { valid: false, reason: 'EXPIRED', error: 'Session has expired.' };
     }
 
     // Touch last_active_at
@@ -646,12 +646,12 @@ export class AuthService {
         };
 
     if (['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'].includes(String(cred.status || 'ACTIVE').toUpperCase())) {
-      return { valid: false, error: 'Account has been disabled.' };
+      return { valid: false, reason: 'DISABLED', error: 'Account has been disabled.' };
     }
 
     const userProfile = await this.fetchUserProfile(pool, cred);
     if (['DISABLED', 'INACTIVE', 'TERMINATED', 'SUSPENDED'].includes(String(userProfile.status || 'ACTIVE').toUpperCase())) {
-      return { valid: false, error: 'Account has been disabled.' };
+      return { valid: false, reason: 'DISABLED', error: 'Account has been disabled.' };
     }
 
     return { valid: true, user: userProfile };
