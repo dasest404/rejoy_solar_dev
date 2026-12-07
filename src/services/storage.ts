@@ -249,6 +249,7 @@ class StorageService {
     }
     this.bootstrapStatus = 'loading';
     this.bootstrapError = null;
+    window.dispatchEvent(new Event('solarpulse_storage_updated'));
     this.activeHydratePromise = (async () => {
       try {
         const data = await apiClient.getBootstrapData();
@@ -4399,11 +4400,13 @@ class StorageService {
     return this.get<VendorSalesInvoice[]>(STORAGE_KEYS.VENDOR_SALES_INVOICES, initialVendorSalesInvoices);
   }
 
-  async fetchVendorSalesInvoicesAsync(): Promise<VendorSalesInvoice[]> {
+  async fetchVendorSalesInvoicesAsync(options?: { notify?: boolean }): Promise<VendorSalesInvoice[]> {
     const list = await apiClient.getVendorSalesInvoices();
     const cleaned = Array.isArray(list) ? list : [];
     this.memStore.set(STORAGE_KEYS.VENDOR_SALES_INVOICES, cleaned);
-    this.notifyStorageUpdated();
+    if (options?.notify !== false) {
+      this.notifyStorageUpdated();
+    }
     return cleaned;
   }
 
@@ -4539,11 +4542,13 @@ class StorageService {
     return this.get<SalesReturn[]>(STORAGE_KEYS.SALES_RETURNS, initialSalesReturns);
   }
 
-  async fetchSalesReturnsAsync(): Promise<SalesReturn[]> {
+  async fetchSalesReturnsAsync(options?: { notify?: boolean }): Promise<SalesReturn[]> {
     const list = await apiClient.getSalesReturns();
     const cleaned = Array.isArray(list) ? list : [];
     this.memStore.set(STORAGE_KEYS.SALES_RETURNS, cleaned);
-    this.notifyStorageUpdated();
+    if (options?.notify !== false) {
+      this.notifyStorageUpdated();
+    }
     return cleaned;
   }
 
@@ -4598,11 +4603,13 @@ class StorageService {
     return this.get<PurchaseReturn[]>(STORAGE_KEYS.PURCHASE_RETURNS, initialPurchaseReturns);
   }
 
-  async fetchPurchaseReturnsAsync(): Promise<PurchaseReturn[]> {
+  async fetchPurchaseReturnsAsync(options?: { notify?: boolean }): Promise<PurchaseReturn[]> {
     const list = await apiClient.getPurchaseReturns();
     const cleaned = Array.isArray(list) ? list : [];
     this.memStore.set(STORAGE_KEYS.PURCHASE_RETURNS, cleaned);
-    this.notifyStorageUpdated();
+    if (options?.notify !== false) {
+      this.notifyStorageUpdated();
+    }
     return cleaned;
   }
 

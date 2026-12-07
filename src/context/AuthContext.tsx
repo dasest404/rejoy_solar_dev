@@ -227,7 +227,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
           if (isMounted) {
             saveUserProfile(verifiedProfile, verifyRes.token || undefined);
-            await storageService.hydrateFromBackend().catch((syncErr) => {
+            void storageService.hydrateFromBackend().catch((syncErr) => {
               console.error('[Auth] Initial MySQL bootstrap sync failed:', syncErr);
             });
           }
@@ -284,7 +284,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
 
       saveUserProfile(authenticatedProfile, data.token);
-      await storageService.hydrateFromBackend().catch((syncErr) => {
+      void storageService.hydrateFromBackend().catch((syncErr) => {
         console.error('[Auth] Post-login MySQL bootstrap sync failed:', syncErr);
       });
     } catch (err: any) {
@@ -360,7 +360,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
 
       saveUserProfile(newProfile, data.token);
-      await storageService.hydrateFromBackend().catch((syncErr) => {
+      void storageService.hydrateFromBackend().catch((syncErr) => {
         console.error('[Auth] Post-registration MySQL bootstrap sync failed:', syncErr);
       });
     } catch (err: any) {

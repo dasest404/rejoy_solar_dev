@@ -47,6 +47,30 @@ import {
   Legend
 } from 'recharts';
 
+const LiveRelativeTime: React.FC<{ timestamp?: string | number | null }> = React.memo(({ timestamp }) => {
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    if (!timestamp) return;
+    const timer = window.setInterval(() => setTick((t) => t + 1), 10000);
+    return () => window.clearInterval(timer);
+  }, [timestamp]);
+
+  if (!timestamp) {
+    return <>No timestamp</>;
+  }
+
+  return (
+    <>
+      {`${formatRelativeTime(String(timestamp))} (${new Date(timestamp).toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit'
+      })})`}
+    </>
+  );
+});
+
 export const AdminDashboard: React.FC = () => {
   const { openCustomerControlCenter, setActiveView, setStageFilterKey, openImportExportModal, refreshTrigger } = useApp();
   const { currentUser } = useAuth();
@@ -87,7 +111,6 @@ export const AdminDashboard: React.FC = () => {
   const [selectedWorker, setSelectedWorker] = useState<LiveEmployeeLocation | null>(null);
   const [isDetailsModalOpen, setIsDetailsModalOpen] = useState(false);
   const [followSelectedWorker, setFollowSelectedWorker] = useState(false);
-  const [, setTimeTick] = useState(0);
 
   useEffect(() => {
     liveLocationService.setTrackingEnabled(true);
@@ -105,12 +128,10 @@ export const AdminDashboard: React.FC = () => {
     const unsubPusher = pusherService.onConnectionChange((state) => {
       setPusherState(state);
     });
-    const tickTimer = setInterval(() => setTimeTick((t) => t + 1), 5000);
     return () => {
       unsub();
       unsubErr();
       unsubPusher();
-      clearInterval(tickTimer);
     };
   }, [refreshTrigger]);
 
@@ -487,13 +508,7 @@ export const AdminDashboard: React.FC = () => {
                     <div className="mt-2 flex items-center justify-between text-[10px] text-slate-500">
                       <span className="flex items-center gap-1 truncate">
                         <Clock className="w-3 h-3 shrink-0" />
-                        {lastTime
-                          ? `${formatRelativeTime(lastTime)} (${new Date(lastTime).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                              second: '2-digit'
-                            })})`
-                          : 'No timestamp'}
+                        <LiveRelativeTime timestamp={lastTime} />
                       </span>
                       <button
                         type="button"

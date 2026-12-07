@@ -54,6 +54,31 @@
   Header always set Expires "0" env=IS_API
   Header always set Surrogate-Control "no-store" env=IS_API
   Header always set X-LiteSpeed-Cache-Control "no-cache" env=IS_API
+
+  # Always revalidate SPA HTML entrypoint so updated Vite asset hashes deploy immediately
+  <FilesMatch "^index\.html$">
+    Header always set Cache-Control "no-cache, no-store, must-revalidate"
+    Header always set Pragma "no-cache"
+    Header always set Expires "0"
+  </FilesMatch>
+
+  # Long-lived immutable caching for Vite hashed JS/CSS chunks and static images/fonts
+  <FilesMatch "\.(js|css|woff2?|ttf|eot|png|jpe?g|gif|webp|svg|ico)$">
+    Header set Cache-Control "public, max-age=31536000, immutable" env=!IS_API
+  </FilesMatch>
+</IfModule>
+
+<IfModule mod_expires.c>
+  ExpiresActive On
+  ExpiresByType text/html "access plus 0 seconds"
+  ExpiresByType application/javascript "access plus 1 year"
+  ExpiresByType text/css "access plus 1 year"
+  ExpiresByType image/svg+xml "access plus 1 year"
+  ExpiresByType image/png "access plus 1 year"
+  ExpiresByType image/jpeg "access plus 1 year"
+  ExpiresByType image/webp "access plus 1 year"
+  ExpiresByType font/woff2 "access plus 1 year"
+  ExpiresByType font/woff "access plus 1 year"
 </IfModule>
 
 # Protect sensitive files from web access

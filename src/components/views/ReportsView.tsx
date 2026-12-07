@@ -92,22 +92,24 @@ export const ReportsView: React.FC = () => {
   useEffect(() => {
     let cancelled = false;
     Promise.all([
-      storageService.fetchSalesReturnsAsync().catch(() => null),
-      storageService.fetchPurchaseReturnsAsync().catch(() => null),
-      storageService.fetchVendorSalesInvoicesAsync().catch(() => null),
+      storageService.fetchSalesReturnsAsync({ notify: false }).catch(() => null),
+      storageService.fetchPurchaseReturnsAsync({ notify: false }).catch(() => null),
+      storageService.fetchVendorSalesInvoicesAsync({ notify: false }).catch(() => null),
       apiClient.getAccountingWorkspace().catch(() => null)
     ]).then(([, , , ws]) => {
-      if (!cancelled && ws) {
+      if (cancelled) return;
+      if (ws) {
         setAccountingData({
           vendorBills: Array.isArray(ws.vendorBills) ? ws.vendorBills : [],
           vendorPayments: Array.isArray(ws.vendorPayments) ? ws.vendorPayments : []
         });
       }
+      setLocalSyncCounter(c => c + 1);
     });
     return () => {
       cancelled = true;
     };
-  }, [refreshTrigger]);
+  }, []);
 
   // Data fetching from central storageService
   const salesInvoices = useMemo(() => storageService.getSalesInvoices(), [refreshTrigger, localSyncCounter]);

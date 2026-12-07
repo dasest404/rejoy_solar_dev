@@ -25,6 +25,15 @@ export default defineConfig(() => {
               if (id.includes('lucide-react')) {
                 return 'vendor-lucide';
               }
+              if (id.includes('jspdf')) {
+                return 'vendor-pdf';
+              }
+              if (id.includes('leaflet')) {
+                return 'vendor-leaflet';
+              }
+              if (id.includes('pusher-js')) {
+                return 'vendor-pusher';
+              }
             }
           }
         }

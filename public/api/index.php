@@ -54,11 +54,36 @@ function isRequestHttps() {
     return false;
 }
 
+// Request start time & correlation ID for performance monitoring and tracing
+$reqStartedAt = microtime(true);
+$rawReqPathEarly = (string)(parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/');
+$acceptEnc = strtolower((string)($_SERVER['HTTP_ACCEPT_ENCODING'] ?? ''));
+if (
+    strpos($acceptEnc, 'gzip') !== false
+    && !ini_get('zlib.output_compression')
+    && extension_loaded('zlib')
+    && strpos($rawReqPathEarly, '/events') === false
+    && strpos($rawReqPathEarly, '/stream') === false
+    && strpos($rawReqPathEarly, '/uploads/') === false
+    && strpos($rawReqPathEarly, '/dump.sql') === false
+    && strpos($rawReqPathEarly, '/export-sql') === false
+) {
+    @ob_start('ob_gzhandler');
+}
+
 // Request correlation ID for tracing across frontend & backend logs
 $incomingReqId = preg_replace('/[^a-zA-Z0-9_.:-]/', '', (string)($_SERVER['HTTP_X_REQUEST_ID'] ?? ''));
 $requestId = !empty($incomingReqId)
     ? substr($incomingReqId, 0, 64)
     : ('req_' . base_convert((string)(int)(microtime(true) * 1000), 10, 36) . '_' . bin2hex(random_bytes(4)));
+
+register_shutdown_function(function () use ($reqStartedAt, $requestId, $rawReqPathEarly) {
+    $elapsedMs = (microtime(true) - $reqStartedAt) * 1000;
+    if ($elapsedMs > 500) {
+        $m = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+        error_log(sprintf('[Perf Slow PHP API] %s %s in %.1fms (reqId=%s)', $m, $rawReqPathEarly, $elapsedMs, $requestId));
+    }
+});
 
 // 2. Strict JSON Response, Anti-Cache, & Dynamic CORS Headers (Enables HttpOnly Cookies & Credentialed Sessions)
 header('Content-Type: application/json; charset=UTF-8');
@@ -78,8 +103,8 @@ if (!empty($reqOrigin)) {
 
 header('Access-Control-Allow-Methods: GET, POST, PUT, DELETE, PATCH, OPTIONS');
 header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-Request-Id, x-auth-token, x-session-token, x-admin-token, x-admin-key');
-header('Access-Control-Expose-Headers: Set-Cookie, X-Request-Id');
-header('Vary: Origin, Cookie, Authorization');
+header('Access-Control-Expose-Headers: Set-Cookie, X-Request-Id, X-Response-Time');
+header('Vary: Origin, Cookie, Authorization, Accept-Encoding');
 header('Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
 header('Pragma: no-cache');
 header('Expires: 0');
@@ -1148,10 +1173,73 @@ function ensureRequiredTables($pdo, $force = false) {
     }
 
     require_once __DIR__ . '/accounting.php';
-    ensureAccountingTablesPhp($pdo);
+    ensureAccountingTablesPhp($pdo, $force);
+
+    // Ensure high-value query indexes exist (runs once per schema version / migration)
+    try {
+        $idxDefs = [
+            ['solar_customers', 'idx_customers_created', '`created_at`'],
+            ['solar_leads', 'idx_leads_created', '`created_at`'],
+            ['solar_projects', 'idx_projects_created', '`created_at`'],
+            ['solar_project_stages', 'idx_stages_proj_order', '`project_id`, `stage_order`'],
+            ['solar_quotations', 'idx_quotations_created', '`created_at`'],
+            ['solar_payments', 'idx_payments_customer', '`customer_id`'],
+            ['solar_payments', 'idx_payments_invoice', '`invoice_id`'],
+            ['solar_payments', 'idx_payments_created', '`created_at`'],
+            ['solar_expenses', 'idx_expenses_date', '`expense_date`'],
+            ['solar_expenses', 'idx_expenses_status', '`status`'],
+            ['solar_expenses', 'idx_expenses_emp', '`employee_id`'],
+            ['solar_expenses', 'idx_expenses_created', '`created_at`'],
+            ['solar_sales_invoices', 'idx_si_project', '`project_id`'],
+            ['solar_sales_invoices', 'idx_si_date', '`invoice_date`'],
+            ['solar_sales_invoices', 'idx_si_created', '`created_at`'],
+            ['solar_purchase_orders', 'idx_po_project', '`project_id`'],
+            ['solar_purchase_orders', 'idx_po_date', '`po_date`'],
+            ['solar_purchase_orders', 'idx_po_created', '`created_at`'],
+            ['solar_attendance', 'idx_att_date', '`attendance_date`'],
+            ['solar_stock_movements', 'idx_sm_ts', '`timestamp`'],
+            ['solar_service_tickets', 'idx_st_created', '`created_at`'],
+            ['solar_acc_journal_entries', 'idx_je_created', '`created_at`'],
+            ['solar_acc_vendor_bills', 'idx_vb_date', '`bill_date`'],
+        ];
+        $dbName = $dbConfig['name'] ?? '';
+        $statStmt = $pdo->prepare("SELECT LOWER(TABLE_NAME) AS tbl, LOWER(INDEX_NAME) AS idx FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = ?");
+        $statStmt->execute([$dbName]);
+        $existingIdx = [];
+        foreach ($statStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $sr) {
+            $existingIdx[$sr['tbl'] . ':' . $sr['idx']] = true;
+        }
+        $tblStmt = $pdo->prepare("SELECT LOWER(TABLE_NAME) AS tbl, TABLE_TYPE AS ttype FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ?");
+        $tblStmt->execute([$dbName]);
+        $baseTbls = [];
+        foreach ($tblStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $tr) {
+            if (strtoupper((string)$tr['ttype']) === 'BASE TABLE') {
+                $baseTbls[$tr['tbl']] = true;
+            }
+        }
+        foreach ($idxDefs as $def) {
+            list($tbl, $idxName, $cols) = $def;
+            $key = strtolower($tbl) . ':' . strtolower($idxName);
+            if (!empty($baseTbls[strtolower($tbl)]) && empty($existingIdx[$key])) {
+                try { $pdo->exec("ALTER TABLE `{$tbl}` ADD INDEX `{$idxName}` ({$cols})"); } catch (Exception $ie) {}
+            }
+        }
+    } catch (Exception $e) {}
 
     @file_put_contents($stampPath, date('c'));
     $tablesVerified = true;
+}
+
+function getEmployeeTablePhp($pdo) {
+    static $empTbl = null;
+    if ($empTbl !== null) return $empTbl;
+    try {
+        $chk = $pdo->query("SHOW TABLES LIKE 'solar_employee'")->fetchAll();
+        $empTbl = !empty($chk) ? 'solar_employee' : 'solar_employees';
+    } catch (Exception $e) {
+        $empTbl = 'solar_employees';
+    }
+    return $empTbl;
 }
 
 // Helper: Set production-grade HttpOnly session cookie across all environments
@@ -9410,13 +9498,9 @@ if (in_array($cleanPath, ['/employees', '/employee'])) {
         }
 
         $rows = [];
-        try {
-            $stmt = $pdo->query('SELECT * FROM `solar_employee` ORDER BY `created_at` ASC');
-            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
-        } catch (Exception $empErr) {
-            $stmt = $pdo->query('SELECT * FROM `solar_employees` ORDER BY `created_at` ASC');
-            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
-        }
+        $empTbl = getEmployeeTablePhp($pdo);
+        $stmt = $pdo->query("SELECT * FROM `{$empTbl}` ORDER BY `created_at` ASC");
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
         $existingIds = [];
         $existingEmails = [];
@@ -11658,6 +11742,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
     $bootActor = requireAuthUserPhp($pdo);
+    $isCustomerBoot = isCustomerUserPhp($bootActor);
 
     $data = [];
     $bootstrapErrors = [];
@@ -11670,6 +11755,9 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     } catch (Exception $e) { $bootstrapErrors[] = 'customers: ' . $e->getMessage(); }
 
     // 2. Leads
+    if ($isCustomerBoot) {
+        $data['leads'] = [];
+    } else {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_leads` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -11695,6 +11783,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             ];
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'leads: ' . $e->getMessage(); }
+    }
 
     // 3. Project Stages Map
     $stagesByProject = [];
@@ -11769,14 +11858,13 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     } catch (Exception $e) { $bootstrapErrors[] = 'projects: ' . $e->getMessage(); }
 
     // 5. Employees
+    if ($isCustomerBoot) {
+        $data['employees'] = [];
+    } else {
     try {
-        try {
-            $stmt = $pdo->query('SELECT * FROM `solar_employee` ORDER BY `created_at` ASC');
-            $rows = $stmt->fetchAll();
-        } catch (Exception $empTblErr) {
-            $stmt = $pdo->query('SELECT * FROM `solar_employees` ORDER BY `created_at` ASC');
-            $rows = $stmt->fetchAll();
-        }
+        $empTblBoot = getEmployeeTablePhp($pdo);
+        $stmt = $pdo->query("SELECT * FROM `{$empTblBoot}` ORDER BY `created_at` ASC");
+        $rows = $stmt->fetchAll();
         $existingEmpIds = [];
         $existingEmpEmails = [];
         foreach ($rows as $er) {
@@ -11877,6 +11965,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             ];
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'employees: ' . $e->getMessage(); }
+    }
 
     // 6. Payments
     try {
@@ -11909,6 +11998,9 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     } catch (Exception $e) { $bootstrapErrors[] = 'payments: ' . $e->getMessage(); }
 
     // 7. Expenses
+    if ($isCustomerBoot) {
+        $data['expenses'] = [];
+    } else {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_expenses` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -11946,6 +12038,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             ];
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'expenses: ' . $e->getMessage(); }
+    }
 
     // 8. Products
     try {
@@ -11954,7 +12047,11 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         $data['products'] = array_map('mapProductRowPhp', $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'products: ' . $e->getMessage(); }
 
-    // 9. Vendors
+    // 9. Vendors & 10. Purchase Orders
+    if ($isCustomerBoot) {
+        $data['vendors'] = [];
+        $data['purchase_orders'] = [];
+    } else {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_vendors` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -12024,6 +12121,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             ];
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'purchase_orders: ' . $e->getMessage(); }
+    }
 
     // 11. BOMs
     try {
@@ -12318,7 +12416,11 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'warehouses: ' . $e->getMessage(); }
 
-    // 19. Stock Movements
+    // 19. Stock Movements & 20. Stock Audits
+    if ($isCustomerBoot) {
+        $data['stock_movements'] = [];
+        $data['stock_audits'] = [];
+    } else {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_stock_movements` ORDER BY `timestamp` DESC LIMIT 200');
         $rows = $stmt->fetchAll();
@@ -12378,6 +12480,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             ];
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'stock_audits: ' . $e->getMessage(); }
+    }
 
     // 21. Service Tickets
     try {
@@ -12444,6 +12547,9 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     } catch (Exception $e) { $bootstrapErrors[] = 'notifications: ' . $e->getMessage(); }
 
     // 24. Users
+    if ($isCustomerBoot) {
+        $data['users'] = [];
+    } else {
     try {
         $stmt = $pdo->query('SELECT id, name, email, role, phone, department, designation, employee_id, is_field_worker, status, created_at FROM `solar_users` ORDER BY `created_at` ASC');
         $rows = $stmt->fetchAll();
@@ -12463,6 +12569,7 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             ];
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'users: ' . $e->getMessage(); }
+    }
 
     // 25. Settings
     try {
@@ -12496,6 +12603,9 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     } catch (Exception $e) { $bootstrapErrors[] = 'acl_config: ' . $e->getMessage(); }
 
     // 27. ACL Audit Logs
+    if ($isCustomerBoot) {
+        $data['acl_audit_logs'] = [];
+    } else {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_acl_audit_logs` ORDER BY `timestamp` DESC LIMIT 100');
         $rows = $stmt->fetchAll();
@@ -12512,17 +12622,18 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             ];
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'acl_audit_logs: ' . $e->getMessage(); }
+    }
 
     // 28. Vendor Sales Invoices (Admin / Super Admin Only) + Sales/Purchase Returns
     try {
-        $bootUser = getAuthenticatedUserPhp($pdo);
+        $bootUser = $bootActor;
         $bootRole = strtoupper(trim((string)($bootUser['role'] ?? '')));
         if ($bootUser && in_array($bootRole, ['ADMIN', 'SUPER ADMIN'], true)) {
             $data['vendor_sales_invoices'] = getVendorSalesInvoicesPhp($pdo);
         } else {
             $data['vendor_sales_invoices'] = [];
         }
-        if ($bootUser && !isCustomerUserPhp($bootUser)) {
+        if ($bootUser && !$isCustomerBoot) {
             require_once __DIR__ . '/accounting.php';
             $data['product_packages'] = getProductPackagesPhp($pdo);
             $data['sales_returns'] = accGetSalesReturnsPhp($pdo);
@@ -12540,15 +12651,6 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         error_log('Notice hydrating vendor_sales_invoices / returns in bootstrap: ' . $e->getMessage());
     }
 
-    if ($bootActor && isCustomerUserPhp($bootActor)) {
-        $data['employees'] = [];
-        $data['users'] = [];
-        $data['leads'] = [];
-        $data['vendors'] = [];
-        $data['expenses'] = [];
-        $data['acl_audit_logs'] = [];
-    }
-
     if (!empty($bootstrapErrors)) {
         error_log("[RejoyAPI][reqId={$requestId}] /bootstrap failed modules: " . implode('; ', $bootstrapErrors));
         http_response_code(500);
@@ -12562,11 +12664,14 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         exit;
     }
 
+    $durationMs = round((microtime(true) - $reqStartedAt) * 1000, 1);
+    header("X-Response-Time: {$durationMs}ms");
     http_response_code(200);
     echo json_encode([
         'success' => true,
         'requestId' => $requestId,
         'timestamp' => date('c'),
+        'durationMs' => $durationMs,
         'data' => $data
     ]);
     exit;

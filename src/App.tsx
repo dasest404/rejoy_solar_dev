@@ -142,6 +142,14 @@ const MainLayout: React.FC = () => {
 
         {/* Primary Operational Stage Canvas */}
         <main className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 pb-24 md:pb-8 lg:ml-64">
+          {bootstrapStatus === 'loading' && (
+            <div className="mb-3 rounded-xl border border-amber-200/80 bg-amber-50/80 px-3.5 py-2 text-amber-900 flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2">
+                <RefreshCw className="w-3.5 h-3.5 text-amber-600 animate-spin shrink-0" />
+                <span className="font-semibold">Syncing latest workspace records from MySQL...</span>
+              </div>
+            </div>
+          )}
           {(bootstrapStatus === 'error' || syncError) && (
             <div className="mb-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-rose-900 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="flex items-start gap-2.5 text-xs">

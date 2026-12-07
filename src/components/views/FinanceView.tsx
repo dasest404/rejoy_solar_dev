@@ -108,9 +108,7 @@ export const FinanceView: React.FC = () => {
   const refreshAll = useCallback(async () => {
     await Promise.all([
       loadWorkspace(),
-      storageService.hydrateFromBackend().catch(() => undefined),
-      storageService.fetchSalesReturnsAsync().catch(() => null),
-      storageService.fetchPurchaseReturnsAsync().catch(() => null)
+      storageService.hydrateFromBackend().catch(() => undefined)
     ]);
     triggerRefresh();
   }, [loadWorkspace, triggerRefresh]);

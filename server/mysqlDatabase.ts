@@ -61,6 +61,7 @@ class MySqlDatabaseManager {
   private pool: mysql.Pool | null = null;
   private isConnected: boolean = false;
   private reconnectPromise: Promise<boolean> | null = null;
+  private employeeTableName: 'solar_employee' | 'solar_employees' | null = null;
   private collections: Map<string, any[]> = new Map();
   private settingsStore: Record<string, any> = {};
   private config: DbConfig;
@@ -128,6 +129,7 @@ class MySqlDatabaseManager {
         this.pool = null;
       }
 
+      const poolLimit = Math.max(15, Number(process.env.DB_POOL_LIMIT) || 25);
       this.pool = mysql.createPool({
         host: this.config.host,
         port: this.config.port,
@@ -136,8 +138,10 @@ class MySqlDatabaseManager {
         database: this.config.database,
         charset: 'utf8mb4_unicode_ci',
         waitForConnections: true,
-        connectionLimit: 15,
-        queueLimit: 0,
+        connectionLimit: poolLimit,
+        maxIdle: Math.min(poolLimit, 12),
+        idleTimeout: 60000,
+        queueLimit: 200,
         multipleStatements: true,
         connectTimeout: 10000,
         enableKeepAlive: true,
@@ -1108,12 +1112,77 @@ class MySqlDatabaseManager {
         console.warn('[MySQL Migration] Notice ensuring workforce location tables:', err.message);
       }
 
+      await this.ensurePerformanceIndexes();
       await this.ensureHashedPasswords();
       await authService.initAuthSchema(this.pool);
       await accountingService.ensureAccountingSchema(this.pool);
     } catch (err: any) {
       console.error('[MySQL] Schema execution notice:', err?.message || err);
       throw err;
+    }
+  }
+
+  private async ensurePerformanceIndexes(): Promise<void> {
+    if (!this.pool || !this.isConnected) return;
+    const indexDefs: Array<[string, string, string]> = [
+      ['solar_customers', 'idx_customers_created', '`created_at`'],
+      ['solar_leads', 'idx_leads_created', '`created_at`'],
+      ['solar_projects', 'idx_projects_created', '`created_at`'],
+      ['solar_project_stages', 'idx_stages_proj_order', '`project_id`, `stage_order`'],
+      ['solar_quotations', 'idx_quotations_created', '`created_at`'],
+      ['solar_payments', 'idx_payments_customer', '`customer_id`'],
+      ['solar_payments', 'idx_payments_invoice', '`invoice_id`'],
+      ['solar_payments', 'idx_payments_created', '`created_at`'],
+      ['solar_expenses', 'idx_expenses_date', '`expense_date`'],
+      ['solar_expenses', 'idx_expenses_status', '`status`'],
+      ['solar_expenses', 'idx_expenses_emp', '`employee_id`'],
+      ['solar_expenses', 'idx_expenses_created', '`created_at`'],
+      ['solar_sales_invoices', 'idx_si_project', '`project_id`'],
+      ['solar_sales_invoices', 'idx_si_date', '`invoice_date`'],
+      ['solar_sales_invoices', 'idx_si_created', '`created_at`'],
+      ['solar_purchase_orders', 'idx_po_project', '`project_id`'],
+      ['solar_purchase_orders', 'idx_po_date', '`po_date`'],
+      ['solar_purchase_orders', 'idx_po_created', '`created_at`'],
+      ['solar_attendance', 'idx_att_date', '`attendance_date`'],
+      ['solar_stock_movements', 'idx_sm_ts', '`timestamp`'],
+      ['solar_service_tickets', 'idx_st_created', '`created_at`'],
+      ['solar_acc_journal_entries', 'idx_je_created', '`created_at`'],
+      ['solar_acc_vendor_bills', 'idx_vb_date', '`bill_date`']
+    ];
+
+    try {
+      const [statRows]: any = await this.pool.query(
+        `SELECT LOWER(TABLE_NAME) AS tbl, LOWER(INDEX_NAME) AS idx
+         FROM INFORMATION_SCHEMA.STATISTICS
+         WHERE TABLE_SCHEMA = ?`,
+        [this.config.database]
+      );
+      const existing = new Set<string>(
+        (statRows || []).map((r: any) => `${r.tbl}:${r.idx}`)
+      );
+      const [tblRows]: any = await this.pool.query(
+        `SELECT LOWER(TABLE_NAME) AS tbl, TABLE_TYPE AS ttype
+         FROM INFORMATION_SCHEMA.TABLES
+         WHERE TABLE_SCHEMA = ?`,
+        [this.config.database]
+      );
+      const baseTables = new Set<string>(
+        (tblRows || [])
+          .filter((r: any) => String(r.ttype || '').toUpperCase() === 'BASE TABLE')
+          .map((r: any) => String(r.tbl))
+      );
+
+      for (const [table, indexName, cols] of indexDefs) {
+        const key = `${table.toLowerCase()}:${indexName.toLowerCase()}`;
+        if (!baseTables.has(table.toLowerCase()) || existing.has(key)) continue;
+        try {
+          await this.pool.query(`ALTER TABLE \`${table}\` ADD INDEX \`${indexName}\` (${cols})`);
+        } catch {
+          // Ignore duplicate/concurrent index creation notice
+        }
+      }
+    } catch (err: any) {
+      console.warn('[MySQL Index Migration] Notice checking performance indexes:', err?.message || err);
     }
   }
 
@@ -1260,8 +1329,14 @@ class MySqlDatabaseManager {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       await this.ensureConnected();
       this.assertDbConnected();
+      const startedAt = Date.now();
       try {
-        return await fn(this.pool!);
+        const result = await fn(this.pool!);
+        const elapsed = Date.now() - startedAt;
+        if (elapsed > 450) {
+          console.warn(`[MySQL Slow] ${operationName} took ${elapsed}ms`);
+        }
+        return result;
       } catch (err: any) {
         lastErr = err;
         if (!this.isTransientDbError(err) || attempt === maxRetries) {
@@ -5127,13 +5202,18 @@ class MySqlDatabaseManager {
   // ==========================================================
   public async getEmployees(): Promise<any[]> {
     return this.executeWithRetry('getEmployees', async (pool) => {
+      if (!this.employeeTableName) {
+        const [tblRows]: any = await pool.query("SHOW TABLES LIKE 'solar_employee'").catch(() => [[]]);
+        this.employeeTableName = Array.isArray(tblRows) && tblRows.length > 0 ? 'solar_employee' : 'solar_employees';
+      }
       let rows: any[] = [];
       try {
-        const [empRows] = await pool.query('SELECT * FROM `solar_employee` ORDER BY `created_at` ASC');
+        const [empRows] = await pool.query(`SELECT * FROM \`${this.employeeTableName}\` ORDER BY \`created_at\` ASC`);
         rows = Array.isArray(empRows) ? [...empRows] : [];
       } catch (empErr: any) {
         if (empErr?.code === 'ER_NO_SUCH_TABLE') {
-          const [viewRows] = await pool.query('SELECT * FROM `solar_employees` ORDER BY `created_at` ASC');
+          this.employeeTableName = this.employeeTableName === 'solar_employee' ? 'solar_employees' : 'solar_employee';
+          const [viewRows] = await pool.query(`SELECT * FROM \`${this.employeeTableName}\` ORDER BY \`created_at\` ASC`);
           rows = Array.isArray(viewRows) ? [...viewRows] : [];
         } else {
           throw empErr;
@@ -14813,71 +14893,82 @@ class MySqlDatabaseManager {
     return await accountingService.getPurchaseReturns(this.pool);
   }
 
-  public async getAllData(): Promise<Record<string, any>> {
+  public async getAllData(options?: { role?: string }): Promise<Record<string, any>> {
     await this.ensureConnected();
     this.assertDbConnected();
+
+    const normalizedRole = String(options?.role || '').trim().toUpperCase();
+    const isCustomer = normalizedRole === 'CUSTOMER';
+    const isAdminRole = normalizedRole === 'ADMIN' || normalizedRole === 'SUPER ADMIN';
+
+    // Execute in 4 bounded waves (<=8 concurrent queries) to avoid exhausting pool connections
+    // and skip internal-only collections at the SQL level for restricted roles.
+    const [customers, projects, payments, quotations, surveys, boms, service_tickets, amc_contracts] =
+      await Promise.all([
+        this.getCustomers(),
+        this.getProjects(),
+        this.getPayments(),
+        this.getQuotations(),
+        this.getSurveys(),
+        this.getBOMs(),
+        this.getServiceTickets(),
+        this.getAMCContracts()
+      ]);
+
     const [
-      customers,
-      leads,
-      projects,
-      employees,
-      payments,
-      expenses,
+      notifications,
+      settings,
+      acl_config,
       products,
-      product_packages,
+      holidays,
+      attendance,
+      payslips,
+      warehouses
+    ] = await Promise.all([
+      this.getNotifications(),
+      this.getSettings(),
+      this.getAclConfig(),
+      this.getProducts(),
+      this.getHolidays(),
+      this.getAttendance(),
+      this.getPayslips(),
+      this.getWarehouses()
+    ]);
+
+    const [
+      leads,
+      employees,
+      expenses,
       vendors,
       purchase_orders,
       sales_invoices,
+      stock_movements,
+      stock_audits
+    ] = await Promise.all([
+      isCustomer ? Promise.resolve([]) : this.getLeads(),
+      isCustomer ? Promise.resolve([]) : this.getEmployees(),
+      isCustomer ? Promise.resolve([]) : this.getExpenses(),
+      isCustomer ? Promise.resolve([]) : this.getVendors(),
+      isCustomer ? Promise.resolve([]) : this.getPurchaseOrders(),
+      this.getSalesInvoices(),
+      isCustomer ? Promise.resolve([]) : this.getStockMovements(),
+      isCustomer ? Promise.resolve([]) : this.getStockAudits()
+    ]);
+
+    const [
+      product_packages,
       vendor_sales_invoices,
       sales_returns,
       purchase_returns,
-      attendance,
-      payslips,
-      holidays,
-      quotations,
-      surveys,
-      boms,
-      warehouses,
-      stock_movements,
-      stock_audits,
-      service_tickets,
-      amc_contracts,
-      notifications,
       users,
-      settings,
-      acl_config,
       acl_audit_logs
     ] = await Promise.all([
-      this.getCustomers(),
-      this.getLeads(),
-      this.getProjects(),
-      this.getEmployees(),
-      this.getPayments(),
-      this.getExpenses(),
-      this.getProducts(),
-      this.getProductPackages().catch(() => []),
-      this.getVendors(),
-      this.getPurchaseOrders(),
-      this.getSalesInvoices(),
-      this.getVendorSalesInvoices(),
-      this.getSalesReturns().catch(() => []),
-      this.getPurchaseReturns().catch(() => []),
-      this.getAttendance(),
-      this.getPayslips(),
-      this.getHolidays(),
-      this.getQuotations(),
-      this.getSurveys(),
-      this.getBOMs(),
-      this.getWarehouses(),
-      this.getStockMovements(),
-      this.getStockAudits(),
-      this.getServiceTickets(),
-      this.getAMCContracts(),
-      this.getNotifications(),
-      this.getUsers(),
-      this.getSettings(),
-      this.getAclConfig(),
-      this.getAclAuditLogs()
+      isCustomer ? Promise.resolve([]) : this.getProductPackages().catch(() => []),
+      isAdminRole ? this.getVendorSalesInvoices() : Promise.resolve([]),
+      isCustomer ? Promise.resolve([]) : this.getSalesReturns().catch(() => []),
+      isCustomer ? Promise.resolve([]) : this.getPurchaseReturns().catch(() => []),
+      isCustomer ? Promise.resolve([]) : this.getUsers(),
+      isCustomer ? Promise.resolve([]) : this.getAclAuditLogs()
     ]);
 
     return {

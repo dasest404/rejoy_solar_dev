@@ -334,7 +334,7 @@ apiRouter.get('/bootstrap', async (req: Request, res: Response) => {
       });
     }
 
-    const data = await dbManager.getAllData();
+    const data = await dbManager.getAllData({ role: user?.role });
     const role = String(user?.role || '').trim().toUpperCase();
     if (role !== 'ADMIN' && role !== 'SUPER ADMIN') {
       data.vendor_sales_invoices = [];

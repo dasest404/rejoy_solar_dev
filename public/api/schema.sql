@@ -60,7 +60,8 @@ CREATE TABLE IF NOT EXISTS `solar_customers` (
   `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_customers_status` (`status`),
   INDEX `idx_customers_phone` (`phone`),
-  INDEX `idx_customers_email` (`email`)
+  INDEX `idx_customers_email` (`email`),
+  INDEX `idx_customers_created` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -85,7 +86,8 @@ CREATE TABLE IF NOT EXISTS `solar_leads` (
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_leads_status` (`status`),
-  INDEX `idx_leads_followup` (`next_follow_up_date`)
+  INDEX `idx_leads_followup` (`next_follow_up_date`),
+  INDEX `idx_leads_created` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -118,7 +120,8 @@ CREATE TABLE IF NOT EXISTS `solar_projects` (
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_projects_customer` (`customer_id`),
-  INDEX `idx_projects_status` (`status`)
+  INDEX `idx_projects_status` (`status`),
+  INDEX `idx_projects_created` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -149,7 +152,8 @@ CREATE TABLE IF NOT EXISTS `solar_project_stages` (
   `rejection_reason` TEXT,
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_stages_project` (`project_id`),
-  INDEX `idx_stages_status` (`status`)
+  INDEX `idx_stages_status` (`status`),
+  INDEX `idx_stages_proj_order` (`project_id`, `stage_order`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -217,7 +221,8 @@ CREATE TABLE IF NOT EXISTS `solar_quotations` (
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   `accepted_at` DATETIME DEFAULT NULL,
   INDEX `idx_quotations_customer` (`customer_id`),
-  INDEX `idx_quotations_status` (`status`)
+  INDEX `idx_quotations_status` (`status`),
+  INDEX `idx_quotations_created` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -241,7 +246,9 @@ CREATE TABLE IF NOT EXISTS `solar_payments` (
   `tally_reference` VARCHAR(128) DEFAULT '',
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_payments_project` (`project_id`),
-  INDEX `idx_payments_status` (`status`)
+  INDEX `idx_payments_customer` (`customer_id`),
+  INDEX `idx_payments_status` (`status`),
+  INDEX `idx_payments_created` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -343,7 +350,8 @@ CREATE TABLE IF NOT EXISTS `solar_attendance` (
   `status` VARCHAR(32) DEFAULT 'PRESENT',
   `fuel_expense_json` LONGTEXT DEFAULT NULL,
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  INDEX `idx_attendance_emp_date` (`employee_id`, `attendance_date`)
+  INDEX `idx_attendance_emp_date` (`employee_id`, `attendance_date`),
+  INDEX `idx_att_date` (`attendance_date`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -413,7 +421,8 @@ CREATE TABLE IF NOT EXISTS `solar_service_tickets` (
   `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_tickets_customer` (`customer_id`),
   INDEX `idx_tickets_status` (`status`),
-  INDEX `idx_tickets_technician` (`assigned_technician_id`)
+  INDEX `idx_tickets_technician` (`assigned_technician_id`),
+  INDEX `idx_st_created` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -628,7 +637,10 @@ CREATE TABLE IF NOT EXISTS `solar_purchase_orders` (
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_po_vendor` (`vendor_id`),
-  INDEX `idx_po_status` (`status`)
+  INDEX `idx_po_project` (`project_id`),
+  INDEX `idx_po_status` (`status`),
+  INDEX `idx_po_date` (`po_date`),
+  INDEX `idx_po_created` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -713,7 +725,10 @@ CREATE TABLE IF NOT EXISTS `solar_sales_invoices` (
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_invoices_customer` (`customer_id`),
-  INDEX `idx_invoices_status` (`payment_status`)
+  INDEX `idx_invoices_status` (`payment_status`),
+  INDEX `idx_si_project` (`project_id`),
+  INDEX `idx_si_date` (`invoice_date`),
+  INDEX `idx_si_created` (`created_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -767,7 +782,8 @@ CREATE TABLE IF NOT EXISTS `solar_stock_movements` (
   `timestamp` DATETIME NOT NULL,
   `performed_by` VARCHAR(128) DEFAULT '',
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-  INDEX `idx_sm_product` (`product_id`)
+  INDEX `idx_sm_product` (`product_id`),
+  INDEX `idx_sm_ts` (`timestamp`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------

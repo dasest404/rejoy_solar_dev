@@ -36,22 +36,48 @@ function accToSqlDate($val) {
     return strlen($s) >= 10 ? substr($s, 0, 10) : $s;
 }
 
-function accAddColumnIfMissing($pdo, $table, $col, $def) {
+function accEnsureTableColumnsPhp($pdo, $table, $colDefs) {
+    if (empty($colDefs)) return;
     try {
-        $colsRes = $pdo->query("SHOW COLUMNS FROM `{$table}`")->fetchAll(PDO::FETCH_ASSOC);
-        $exists = false;
-        foreach ($colsRes ?: [] as $cr) {
+        $colsRes = $pdo->query("SHOW COLUMNS FROM `{$table}`")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $existing = [];
+        foreach ($colsRes as $cr) {
+            if (isset($cr['Field'])) {
+                $existing[strtolower((string)$cr['Field'])] = true;
+            }
+        }
+        foreach ($colDefs as $col => $def) {
+            if (!isset($existing[strtolower((string)$col)])) {
+                try {
+                    $pdo->exec("ALTER TABLE `{$table}` ADD COLUMN `{$col}` {$def}");
+                    $existing[strtolower((string)$col)] = true;
+                } catch (Exception $e) {
+                    error_log("Notice adding {$table}.{$col}: " . $e->getMessage());
+                }
+            }
+        }
+    } catch (Exception $e) {
+        error_log("Notice inspecting {$table}: " . $e->getMessage());
+    }
+}
+
+function accEnsureColumnTypePhp($pdo, $table, $col, $expectedTypeMarker, $def) {
+    try {
+        $colsRes = $pdo->query("SHOW COLUMNS FROM `{$table}`")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        foreach ($colsRes as $cr) {
             if (isset($cr['Field']) && strcasecmp((string)$cr['Field'], (string)$col) === 0) {
-                $exists = true;
+                $currentType = strtolower((string)($cr['Type'] ?? ''));
+                if ($currentType !== '' && strpos($currentType, strtolower((string)$expectedTypeMarker)) === false) {
+                    $pdo->exec("ALTER TABLE `{$table}` MODIFY COLUMN `{$col}` {$def}");
+                }
                 break;
             }
         }
-        if (!$exists) {
-            $pdo->exec("ALTER TABLE `{$table}` ADD COLUMN `{$col}` {$def}");
-        }
-    } catch (Exception $e) {
-        error_log("Notice adding {$table}.{$col}: " . $e->getMessage());
-    }
+    } catch (Exception $e) {}
+}
+
+function accAddColumnIfMissing($pdo, $table, $col, $def) {
+    accEnsureTableColumnsPhp($pdo, $table, [$col => $def]);
 }
 
 function accGetTableColumnsPhp($pdo, $table) {
@@ -242,9 +268,28 @@ function accGetRegisterBaseBehaviorPhp($pdo, $accountType) {
     return 'BANK';
 }
 
-function ensureAccountingTablesPhp($pdo) {
+function ensureAccountingTablesPhp($pdo, $force = false) {
     static $accReady = false;
-    if ($accReady) return;
+    if ($accReady && !$force) return;
+
+    global $dbConfig;
+    $accStampVersion = md5(
+        __FILE__ . '|' .
+        (file_exists(__FILE__) ? filemtime(__FILE__) : 0) . '|' .
+        ($dbConfig['host'] ?? '') . '|' .
+        ($dbConfig['name'] ?? '')
+    );
+    $accStampPath = rtrim(sys_get_temp_dir(), '/\\') . '/rejoy_acc_schema_ready_' . $accStampVersion . '.flag';
+
+    if (!$force && file_exists($accStampPath)) {
+        try {
+            $pdo->query("SELECT 1 FROM `solar_acc_master_options` LIMIT 1");
+            $accReady = true;
+            return;
+        } catch (Exception $e) {
+            @unlink($accStampPath);
+        }
+    }
 
     $pdo->exec("CREATE TABLE IF NOT EXISTS `solar_acc_accounts` (
         `id` VARCHAR(64) PRIMARY KEY,
@@ -551,53 +596,62 @@ function ensureAccountingTablesPhp($pdo) {
         INDEX `idx_acc_audit_created` (`created_at`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
-    accAddColumnIfMissing($pdo, 'solar_acc_fixed_assets', 'payment_bank_account_id', "VARCHAR(64) DEFAULT ''");
-
-    accAddColumnIfMissing($pdo, 'solar_payments', 'invoice_id', "VARCHAR(64) DEFAULT ''");
-    accAddColumnIfMissing($pdo, 'solar_payments', 'invoice_number', "VARCHAR(64) DEFAULT ''");
-    accAddColumnIfMissing($pdo, 'solar_payments', 'bank_account_id', "VARCHAR(64) DEFAULT ''");
-    accAddColumnIfMissing($pdo, 'solar_payments', 'journal_entry_id', "VARCHAR(64) DEFAULT ''");
-
-    accAddColumnIfMissing($pdo, 'solar_expenses', 'expense_type', "VARCHAR(32) DEFAULT 'DIRECT_EXPENSE'");
-    accAddColumnIfMissing($pdo, 'solar_expenses', 'status', "VARCHAR(32) DEFAULT 'PAID'");
-    accAddColumnIfMissing($pdo, 'solar_expenses', 'employee_id', "VARCHAR(64) DEFAULT ''");
-    accAddColumnIfMissing($pdo, 'solar_expenses', 'employee_name', "VARCHAR(255) DEFAULT ''");
-    accAddColumnIfMissing($pdo, 'solar_expenses', 'gst_amount', "DECIMAL(14,2) DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_expenses', 'itc_eligible', "TINYINT(1) DEFAULT 0");
-    accAddColumnIfMissing($pdo, 'solar_expenses', 'bank_account_id', "VARCHAR(64) DEFAULT ''");
-    accAddColumnIfMissing($pdo, 'solar_expenses', 'expense_account_id', "VARCHAR(64) DEFAULT ''");
-    accAddColumnIfMissing($pdo, 'solar_expenses', 'journal_entry_id', "VARCHAR(64) DEFAULT ''");
-    accAddColumnIfMissing($pdo, 'solar_expenses', 'approved_at', "VARCHAR(64) DEFAULT NULL");
-    accAddColumnIfMissing($pdo, 'solar_expenses', 'rejection_reason', "TEXT");
-    accAddColumnIfMissing($pdo, 'solar_expenses', 'paid_at', "VARCHAR(64) DEFAULT NULL");
-    accAddColumnIfMissing($pdo, 'solar_expenses', 'paid_by', "VARCHAR(255) DEFAULT ''");
-
-    accAddColumnIfMissing($pdo, 'solar_sales_invoices', 'cgst_amount', "DECIMAL(14,2) DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_sales_invoices', 'sgst_amount', "DECIMAL(14,2) DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_sales_invoices', 'igst_amount', "DECIMAL(14,2) DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_sales_invoices', 'einvoice_irn', "VARCHAR(128) DEFAULT ''");
-    accAddColumnIfMissing($pdo, 'solar_sales_invoices', 'einvoice_ack_no', "VARCHAR(64) DEFAULT ''");
-    accAddColumnIfMissing($pdo, 'solar_sales_invoices', 'einvoice_ack_date', "VARCHAR(64) DEFAULT ''");
-    accAddColumnIfMissing($pdo, 'solar_sales_invoices', 'einvoice_status', "VARCHAR(32) DEFAULT 'NOT_GENERATED'");
-    accAddColumnIfMissing($pdo, 'solar_sales_invoices', 'returned_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_sales_invoices', 'refunded_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_sales_invoices', 'bank_account_id', "VARCHAR(64) DEFAULT ''");
-
-    accAddColumnIfMissing($pdo, 'solar_vendor_sales_invoices', 'returned_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_vendor_sales_invoices', 'refunded_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_vendor_sales_invoices', 'bank_account_id', "VARCHAR(64) DEFAULT ''");
-
-    accAddColumnIfMissing($pdo, 'solar_vendor_sales_payments', 'bank_account_id', "VARCHAR(64) DEFAULT ''");
-    accAddColumnIfMissing($pdo, 'solar_vendor_sales_payments', 'journal_entry_id', "VARCHAR(64) DEFAULT ''");
-
-    accAddColumnIfMissing($pdo, 'solar_purchase_orders', 'paid_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_purchase_orders', 'returned_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_purchase_orders', 'refunded_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_purchase_orders', 'balance_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_purchase_orders', 'bank_account_id', "VARCHAR(64) DEFAULT ''");
-
-    accAddColumnIfMissing($pdo, 'solar_acc_vendor_bills', 'returned_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_acc_vendor_bills', 'refunded_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
+    accEnsureTableColumnsPhp($pdo, 'solar_acc_fixed_assets', [
+        'payment_bank_account_id' => "VARCHAR(64) DEFAULT ''"
+    ]);
+    accEnsureTableColumnsPhp($pdo, 'solar_payments', [
+        'invoice_id' => "VARCHAR(64) DEFAULT ''",
+        'invoice_number' => "VARCHAR(64) DEFAULT ''",
+        'bank_account_id' => "VARCHAR(64) DEFAULT ''",
+        'journal_entry_id' => "VARCHAR(64) DEFAULT ''"
+    ]);
+    accEnsureTableColumnsPhp($pdo, 'solar_expenses', [
+        'expense_type' => "VARCHAR(32) DEFAULT 'DIRECT_EXPENSE'",
+        'status' => "VARCHAR(32) DEFAULT 'PAID'",
+        'employee_id' => "VARCHAR(64) DEFAULT ''",
+        'employee_name' => "VARCHAR(255) DEFAULT ''",
+        'gst_amount' => "DECIMAL(14,2) DEFAULT 0.00",
+        'itc_eligible' => "TINYINT(1) DEFAULT 0",
+        'bank_account_id' => "VARCHAR(64) DEFAULT ''",
+        'expense_account_id' => "VARCHAR(64) DEFAULT ''",
+        'journal_entry_id' => "VARCHAR(64) DEFAULT ''",
+        'approved_at' => "VARCHAR(64) DEFAULT NULL",
+        'rejection_reason' => "TEXT",
+        'paid_at' => "VARCHAR(64) DEFAULT NULL",
+        'paid_by' => "VARCHAR(255) DEFAULT ''"
+    ]);
+    accEnsureTableColumnsPhp($pdo, 'solar_sales_invoices', [
+        'cgst_amount' => "DECIMAL(14,2) DEFAULT 0.00",
+        'sgst_amount' => "DECIMAL(14,2) DEFAULT 0.00",
+        'igst_amount' => "DECIMAL(14,2) DEFAULT 0.00",
+        'einvoice_irn' => "VARCHAR(128) DEFAULT ''",
+        'einvoice_ack_no' => "VARCHAR(64) DEFAULT ''",
+        'einvoice_ack_date' => "VARCHAR(64) DEFAULT ''",
+        'einvoice_status' => "VARCHAR(32) DEFAULT 'NOT_GENERATED'",
+        'returned_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'refunded_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'bank_account_id' => "VARCHAR(64) DEFAULT ''"
+    ]);
+    accEnsureTableColumnsPhp($pdo, 'solar_vendor_sales_invoices', [
+        'returned_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'refunded_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'bank_account_id' => "VARCHAR(64) DEFAULT ''"
+    ]);
+    accEnsureTableColumnsPhp($pdo, 'solar_vendor_sales_payments', [
+        'bank_account_id' => "VARCHAR(64) DEFAULT ''",
+        'journal_entry_id' => "VARCHAR(64) DEFAULT ''"
+    ]);
+    accEnsureTableColumnsPhp($pdo, 'solar_purchase_orders', [
+        'paid_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'returned_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'refunded_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'balance_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'bank_account_id' => "VARCHAR(64) DEFAULT ''"
+    ]);
+    accEnsureTableColumnsPhp($pdo, 'solar_acc_vendor_bills', [
+        'returned_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'refunded_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00"
+    ]);
 
     $pdo->exec("CREATE TABLE IF NOT EXISTS `solar_sales_returns` (
         `id` VARCHAR(64) PRIMARY KEY,
@@ -674,26 +728,30 @@ function ensureAccountingTablesPhp($pdo) {
         CONSTRAINT `fk_sri_return` FOREIGN KEY (`return_id`) REFERENCES `solar_sales_returns` (`id`) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
-    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'return_mode', "VARCHAR(32) NOT NULL DEFAULT 'PRODUCT_ONLY'");
-    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'reason_category', "VARCHAR(64) DEFAULT 'OTHER'");
-    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'product_subtotal', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'product_tax_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'product_total_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'adjustment_subtotal', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'adjustment_cgst_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'adjustment_sgst_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'adjustment_igst_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'adjustment_tax_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
-    accAddColumnIfMissing($pdo, 'solar_sales_returns', 'adjustment_total_amount', "DECIMAL(14,2) NOT NULL DEFAULT 0.00");
+    accEnsureTableColumnsPhp($pdo, 'solar_sales_returns', [
+        'return_mode' => "VARCHAR(32) NOT NULL DEFAULT 'PRODUCT_ONLY'",
+        'reason_category' => "VARCHAR(64) DEFAULT 'OTHER'",
+        'product_subtotal' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'product_tax_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'product_total_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'adjustment_subtotal' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'adjustment_cgst_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'adjustment_sgst_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'adjustment_igst_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'adjustment_tax_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'adjustment_total_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00"
+    ]);
 
-    accAddColumnIfMissing($pdo, 'solar_sales_return_items', 'package_id', "VARCHAR(64) DEFAULT NULL");
-    accAddColumnIfMissing($pdo, 'solar_sales_return_items', 'is_package', "TINYINT(1) NOT NULL DEFAULT 0");
-    accAddColumnIfMissing($pdo, 'solar_sales_return_items', 'base_quantity', "DECIMAL(14,4) DEFAULT NULL");
-    accAddColumnIfMissing($pdo, 'solar_sales_return_items', 'base_unit', "VARCHAR(32) DEFAULT ''");
-    accAddColumnIfMissing($pdo, 'solar_sales_return_items', 'conversion_factor', "DECIMAL(14,6) NOT NULL DEFAULT 1.000000");
-    accAddColumnIfMissing($pdo, 'solar_sales_return_items', 'package_components_json', "LONGTEXT DEFAULT NULL");
-    try { $pdo->exec("ALTER TABLE `solar_sales_return_items` MODIFY COLUMN `original_quantity` DECIMAL(14,4) NOT NULL DEFAULT 0.0000"); } catch (Exception $e) {}
-    try { $pdo->exec("ALTER TABLE `solar_sales_return_items` MODIFY COLUMN `quantity` DECIMAL(14,4) NOT NULL DEFAULT 0.0000"); } catch (Exception $e) {}
+    accEnsureTableColumnsPhp($pdo, 'solar_sales_return_items', [
+        'package_id' => "VARCHAR(64) DEFAULT NULL",
+        'is_package' => "TINYINT(1) NOT NULL DEFAULT 0",
+        'base_quantity' => "DECIMAL(14,4) DEFAULT NULL",
+        'base_unit' => "VARCHAR(32) DEFAULT ''",
+        'conversion_factor' => "DECIMAL(14,6) NOT NULL DEFAULT 1.000000",
+        'package_components_json' => "LONGTEXT DEFAULT NULL"
+    ]);
+    accEnsureColumnTypePhp($pdo, 'solar_sales_return_items', 'original_quantity', '(14,4)', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000');
+    accEnsureColumnTypePhp($pdo, 'solar_sales_return_items', 'quantity', '(14,4)', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000');
 
     $pdo->exec("CREATE TABLE IF NOT EXISTS `solar_purchase_returns` (
         `id` VARCHAR(64) PRIMARY KEY,
@@ -810,15 +868,16 @@ function ensureAccountingTablesPhp($pdo) {
         INDEX `idx_master_group_active` (`option_group`, `is_active`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
-    try { $pdo->exec("ALTER TABLE `solar_acc_accounts` MODIFY COLUMN `account_type` VARCHAR(64) NOT NULL"); } catch (Exception $e) {}
-    try { $pdo->exec("ALTER TABLE `solar_acc_bank_accounts` MODIFY COLUMN `account_type` VARCHAR(64) NOT NULL DEFAULT 'BANK'"); } catch (Exception $e) {}
-    try { $pdo->exec("ALTER TABLE `solar_expenses` MODIFY COLUMN `expense_type` VARCHAR(64) DEFAULT 'DIRECT_EXPENSE'"); } catch (Exception $e) {}
+    accEnsureColumnTypePhp($pdo, 'solar_acc_accounts', 'account_type', 'varchar(64)', 'VARCHAR(64) NOT NULL');
+    accEnsureColumnTypePhp($pdo, 'solar_acc_bank_accounts', 'account_type', 'varchar(64)', "VARCHAR(64) NOT NULL DEFAULT 'BANK'");
+    accEnsureColumnTypePhp($pdo, 'solar_expenses', 'expense_type', 'varchar(64)', "VARCHAR(64) DEFAULT 'DIRECT_EXPENSE'");
 
     $moIns = $pdo->prepare("INSERT IGNORE INTO `solar_acc_master_options` (`id`, `option_group`, `code`, `label`, `metadata_json`, `is_system`, `is_active`, `created_by`) VALUES (?, ?, ?, ?, ?, 1, 1, 'System')");
     foreach (accGetDefaultMasterOptionsPhp() as $defMo) {
         $moIns->execute([$defMo['id'], $defMo['option_group'], $defMo['code'], $defMo['label'], json_encode($defMo['metadata'])]);
     }
 
+    @file_put_contents($accStampPath, date('c'));
     $accReady = true;
 }
 

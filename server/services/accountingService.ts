@@ -91,21 +91,54 @@ const createHttpError = (message: string, statusCode = 400): Error => {
 
 class AccountingService {
   private schemaReady = false;
+  private schemaPromise: Promise<void> | null = null;
 
-  private async addColumnIfMissing(
+  private async ensureTableColumns(
+    pool: mysql.Pool,
+    table: string,
+    columnDefs: Array<[string, string]>
+  ): Promise<void> {
+    if (!columnDefs.length) return;
+    try {
+      const [cols]: any = await pool.query(`SHOW COLUMNS FROM \`${table}\``);
+      const existing = new Set(
+        Array.isArray(cols)
+          ? cols.map((c: any) => String(c?.Field || '').toLowerCase())
+          : []
+      );
+      for (const [column, definition] of columnDefs) {
+        if (!existing.has(column.toLowerCase())) {
+          try {
+            await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${column}\` ${definition}`);
+            existing.add(column.toLowerCase());
+          } catch (err: any) {
+            console.warn(`[Accounting Schema] Notice adding ${table}.${column}:`, err?.message || err);
+          }
+        }
+      }
+    } catch (err: any) {
+      console.warn(`[Accounting Schema] Notice inspecting ${table}:`, err?.message || err);
+    }
+  }
+
+  private async ensureColumnType(
     pool: mysql.Pool,
     table: string,
     column: string,
+    expectedTypeMarker: string,
     definition: string
   ): Promise<void> {
     try {
       const [cols]: any = await pool.query(`SHOW COLUMNS FROM \`${table}\``);
-      const exists = Array.isArray(cols) && cols.some((c: any) => String(c?.Field || '').toLowerCase() === column.toLowerCase());
-      if (!exists) {
-        await pool.query(`ALTER TABLE \`${table}\` ADD COLUMN \`${column}\` ${definition}`);
+      const matchCol = Array.isArray(cols)
+        ? cols.find((c: any) => String(c?.Field || '').toLowerCase() === column.toLowerCase())
+        : null;
+      const currentType = String(matchCol?.Type || '').toLowerCase();
+      if (currentType && !currentType.includes(expectedTypeMarker.toLowerCase())) {
+        await pool.query(`ALTER TABLE \`${table}\` MODIFY COLUMN \`${column}\` ${definition}`);
       }
-    } catch (err: any) {
-      console.warn(`[Accounting Schema] Notice adding ${table}.${column}:`, err?.message || err);
+    } catch {
+      // Ignore non-fatal schema check notice
     }
   }
 
@@ -118,8 +151,18 @@ class AccountingService {
     }
   }
 
-  public async ensureAccountingSchema(pool: mysql.Pool): Promise<void> {
-    if (this.schemaReady) return;
+  public async ensureAccountingSchema(pool: mysql.Pool, force = false): Promise<void> {
+    if (this.schemaReady && !force) return;
+    if (this.schemaPromise && !force) {
+      return this.schemaPromise;
+    }
+    this.schemaPromise = this.runEnsureAccountingSchema(pool).finally(() => {
+      this.schemaPromise = null;
+    });
+    return this.schemaPromise;
+  }
+
+  private async runEnsureAccountingSchema(pool: mysql.Pool): Promise<void> {
 
     await pool.query(`
       CREATE TABLE IF NOT EXISTS \`solar_acc_accounts\` (
@@ -453,54 +496,65 @@ class AccountingService {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
-    // Safe column extensions on existing ERP tables
-    await this.addColumnIfMissing(pool, 'solar_payments', 'invoice_id', "VARCHAR(64) DEFAULT ''");
-    await this.addColumnIfMissing(pool, 'solar_payments', 'invoice_number', "VARCHAR(64) DEFAULT ''");
-    await this.addColumnIfMissing(pool, 'solar_payments', 'bank_account_id', "VARCHAR(64) DEFAULT ''");
-    await this.addColumnIfMissing(pool, 'solar_payments', 'journal_entry_id', "VARCHAR(64) DEFAULT ''");
-
-    await this.addColumnIfMissing(pool, 'solar_expenses', 'expense_type', "VARCHAR(32) DEFAULT 'DIRECT_EXPENSE'");
-    await this.addColumnIfMissing(pool, 'solar_expenses', 'status', "VARCHAR(32) DEFAULT 'PAID'");
-    await this.addColumnIfMissing(pool, 'solar_expenses', 'employee_id', "VARCHAR(64) DEFAULT ''");
-    await this.addColumnIfMissing(pool, 'solar_expenses', 'employee_name', "VARCHAR(255) DEFAULT ''");
-    await this.addColumnIfMissing(pool, 'solar_expenses', 'gst_amount', 'DECIMAL(14,2) DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_expenses', 'itc_eligible', 'TINYINT(1) DEFAULT 0');
-    await this.addColumnIfMissing(pool, 'solar_expenses', 'bank_account_id', "VARCHAR(64) DEFAULT ''");
-    await this.addColumnIfMissing(pool, 'solar_expenses', 'expense_account_id', "VARCHAR(64) DEFAULT ''");
-    await this.addColumnIfMissing(pool, 'solar_expenses', 'journal_entry_id', "VARCHAR(64) DEFAULT ''");
-    await this.addColumnIfMissing(pool, 'solar_expenses', 'approved_at', 'VARCHAR(64) DEFAULT NULL');
-    await this.addColumnIfMissing(pool, 'solar_expenses', 'rejection_reason', 'TEXT');
-    await this.addColumnIfMissing(pool, 'solar_expenses', 'paid_at', 'VARCHAR(64) DEFAULT NULL');
-    await this.addColumnIfMissing(pool, 'solar_expenses', 'paid_by', "VARCHAR(255) DEFAULT ''");
-
-    await this.addColumnIfMissing(pool, 'solar_sales_invoices', 'cgst_amount', 'DECIMAL(14,2) DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_sales_invoices', 'sgst_amount', 'DECIMAL(14,2) DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_sales_invoices', 'igst_amount', 'DECIMAL(14,2) DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_sales_invoices', 'einvoice_irn', "VARCHAR(128) DEFAULT ''");
-    await this.addColumnIfMissing(pool, 'solar_sales_invoices', 'einvoice_ack_no', "VARCHAR(64) DEFAULT ''");
-    await this.addColumnIfMissing(pool, 'solar_sales_invoices', 'einvoice_ack_date', "VARCHAR(64) DEFAULT ''");
-    await this.addColumnIfMissing(pool, 'solar_sales_invoices', 'einvoice_status', "VARCHAR(32) DEFAULT 'NOT_GENERATED'");
-    await this.addColumnIfMissing(pool, 'solar_sales_invoices', 'returned_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_sales_invoices', 'refunded_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_sales_invoices', 'bank_account_id', "VARCHAR(64) DEFAULT ''");
-
-    await this.addColumnIfMissing(pool, 'solar_vendor_sales_invoices', 'returned_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_vendor_sales_invoices', 'refunded_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_vendor_sales_invoices', 'bank_account_id', "VARCHAR(64) DEFAULT ''");
-
-    await this.addColumnIfMissing(pool, 'solar_vendor_sales_payments', 'bank_account_id', "VARCHAR(64) DEFAULT ''");
-    await this.addColumnIfMissing(pool, 'solar_vendor_sales_payments', 'journal_entry_id', "VARCHAR(64) DEFAULT ''");
-
-    await this.addColumnIfMissing(pool, 'solar_purchase_orders', 'paid_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_purchase_orders', 'returned_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_purchase_orders', 'refunded_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_purchase_orders', 'balance_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_purchase_orders', 'bank_account_id', "VARCHAR(64) DEFAULT ''");
-
-    await this.addColumnIfMissing(pool, 'solar_acc_vendor_bills', 'returned_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_acc_vendor_bills', 'refunded_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-
-    await this.addColumnIfMissing(pool, 'solar_acc_fixed_assets', 'payment_bank_account_id', "VARCHAR(64) DEFAULT ''");
+    // Safe batched column extensions on existing ERP tables (1 SHOW COLUMNS per table)
+    await Promise.all([
+      this.ensureTableColumns(pool, 'solar_payments', [
+        ['invoice_id', "VARCHAR(64) DEFAULT ''"],
+        ['invoice_number', "VARCHAR(64) DEFAULT ''"],
+        ['bank_account_id', "VARCHAR(64) DEFAULT ''"],
+        ['journal_entry_id', "VARCHAR(64) DEFAULT ''"]
+      ]),
+      this.ensureTableColumns(pool, 'solar_expenses', [
+        ['expense_type', "VARCHAR(32) DEFAULT 'DIRECT_EXPENSE'"],
+        ['status', "VARCHAR(32) DEFAULT 'PAID'"],
+        ['employee_id', "VARCHAR(64) DEFAULT ''"],
+        ['employee_name', "VARCHAR(255) DEFAULT ''"],
+        ['gst_amount', 'DECIMAL(14,2) DEFAULT 0.00'],
+        ['itc_eligible', 'TINYINT(1) DEFAULT 0'],
+        ['bank_account_id', "VARCHAR(64) DEFAULT ''"],
+        ['expense_account_id', "VARCHAR(64) DEFAULT ''"],
+        ['journal_entry_id', "VARCHAR(64) DEFAULT ''"],
+        ['approved_at', 'VARCHAR(64) DEFAULT NULL'],
+        ['rejection_reason', 'TEXT'],
+        ['paid_at', 'VARCHAR(64) DEFAULT NULL'],
+        ['paid_by', "VARCHAR(255) DEFAULT ''"]
+      ]),
+      this.ensureTableColumns(pool, 'solar_sales_invoices', [
+        ['cgst_amount', 'DECIMAL(14,2) DEFAULT 0.00'],
+        ['sgst_amount', 'DECIMAL(14,2) DEFAULT 0.00'],
+        ['igst_amount', 'DECIMAL(14,2) DEFAULT 0.00'],
+        ['einvoice_irn', "VARCHAR(128) DEFAULT ''"],
+        ['einvoice_ack_no', "VARCHAR(64) DEFAULT ''"],
+        ['einvoice_ack_date', "VARCHAR(64) DEFAULT ''"],
+        ['einvoice_status', "VARCHAR(32) DEFAULT 'NOT_GENERATED'"],
+        ['returned_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['refunded_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['bank_account_id', "VARCHAR(64) DEFAULT ''"]
+      ]),
+      this.ensureTableColumns(pool, 'solar_vendor_sales_invoices', [
+        ['returned_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['refunded_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['bank_account_id', "VARCHAR(64) DEFAULT ''"]
+      ]),
+      this.ensureTableColumns(pool, 'solar_vendor_sales_payments', [
+        ['bank_account_id', "VARCHAR(64) DEFAULT ''"],
+        ['journal_entry_id', "VARCHAR(64) DEFAULT ''"]
+      ]),
+      this.ensureTableColumns(pool, 'solar_purchase_orders', [
+        ['paid_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['returned_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['refunded_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['balance_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['bank_account_id', "VARCHAR(64) DEFAULT ''"]
+      ]),
+      this.ensureTableColumns(pool, 'solar_acc_vendor_bills', [
+        ['returned_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['refunded_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00']
+      ]),
+      this.ensureTableColumns(pool, 'solar_acc_fixed_assets', [
+        ['payment_bank_account_id', "VARCHAR(64) DEFAULT ''"]
+      ])
+    ]);
 
     await pool.query(`
       CREATE TABLE IF NOT EXISTS \`solar_sales_returns\` (
@@ -581,32 +635,37 @@ class AccountingService {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
-    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'return_mode', "VARCHAR(32) NOT NULL DEFAULT 'PRODUCT_ONLY'");
-    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'reason_category', "VARCHAR(64) DEFAULT 'OTHER'");
-    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'product_subtotal', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'product_tax_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'product_total_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'adjustment_subtotal', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'adjustment_cgst_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'adjustment_sgst_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'adjustment_igst_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'adjustment_tax_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
-    await this.addColumnIfMissing(pool, 'solar_sales_returns', 'adjustment_total_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00');
+    await Promise.all([
+      this.ensureTableColumns(pool, 'solar_sales_returns', [
+        ['return_mode', "VARCHAR(32) NOT NULL DEFAULT 'PRODUCT_ONLY'"],
+        ['reason_category', "VARCHAR(64) DEFAULT 'OTHER'"],
+        ['product_subtotal', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['product_tax_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['product_total_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['adjustment_subtotal', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['adjustment_cgst_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['adjustment_sgst_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['adjustment_igst_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['adjustment_tax_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['adjustment_total_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00']
+      ]),
+      this.ensureTableColumns(pool, 'solar_sales_return_items', [
+        ['package_id', 'VARCHAR(64) DEFAULT NULL'],
+        ['is_package', 'TINYINT(1) NOT NULL DEFAULT 0'],
+        ['base_quantity', 'DECIMAL(14,4) DEFAULT NULL'],
+        ['base_unit', "VARCHAR(32) DEFAULT ''"],
+        ['conversion_factor', 'DECIMAL(14,6) NOT NULL DEFAULT 1.000000'],
+        ['package_components_json', 'LONGTEXT DEFAULT NULL']
+      ])
+    ]);
 
-    await this.addColumnIfMissing(pool, 'solar_sales_return_items', 'package_id', 'VARCHAR(64) DEFAULT NULL');
-    await this.addColumnIfMissing(pool, 'solar_sales_return_items', 'is_package', 'TINYINT(1) NOT NULL DEFAULT 0');
-    await this.addColumnIfMissing(pool, 'solar_sales_return_items', 'base_quantity', 'DECIMAL(14,4) DEFAULT NULL');
-    await this.addColumnIfMissing(pool, 'solar_sales_return_items', 'base_unit', "VARCHAR(32) DEFAULT ''");
-    await this.addColumnIfMissing(pool, 'solar_sales_return_items', 'conversion_factor', 'DECIMAL(14,6) NOT NULL DEFAULT 1.000000');
-    await this.addColumnIfMissing(pool, 'solar_sales_return_items', 'package_components_json', 'LONGTEXT DEFAULT NULL');
-
-    for (const [tbl, col, def] of [
-      ['solar_sales_return_items', 'original_quantity', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000'],
-      ['solar_sales_return_items', 'quantity', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000'],
-      ['solar_purchase_return_items', 'original_quantity', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000'],
-      ['solar_purchase_return_items', 'quantity', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000']
+    for (const [tbl, col, marker, def] of [
+      ['solar_sales_return_items', 'original_quantity', '(14,4)', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000'],
+      ['solar_sales_return_items', 'quantity', '(14,4)', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000'],
+      ['solar_purchase_return_items', 'original_quantity', '(14,4)', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000'],
+      ['solar_purchase_return_items', 'quantity', '(14,4)', 'DECIMAL(14,4) NOT NULL DEFAULT 0.0000']
     ] as const) {
-      await pool.query(`ALTER TABLE \`${tbl}\` MODIFY COLUMN \`${col}\` ${def}`).catch(() => {});
+      await this.ensureColumnType(pool, tbl, col, marker, def);
     }
 
     await pool.query(`
@@ -718,10 +777,10 @@ class AccountingService {
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
 
-    // Ensure target columns accommodate custom master option codes (64 chars)
-    await pool.query('ALTER TABLE `solar_acc_accounts` MODIFY COLUMN `account_type` VARCHAR(64) NOT NULL').catch(() => {});
-    await pool.query("ALTER TABLE `solar_acc_bank_accounts` MODIFY COLUMN `account_type` VARCHAR(64) NOT NULL DEFAULT 'BANK'").catch(() => {});
-    await pool.query("ALTER TABLE `solar_expenses` MODIFY COLUMN `expense_type` VARCHAR(64) DEFAULT 'DIRECT_EXPENSE'").catch(() => {});
+    // Ensure target columns accommodate custom master option codes (64 chars) only if not already varchar(64+)
+    await this.ensureColumnType(pool, 'solar_acc_accounts', 'account_type', 'varchar(64)', 'VARCHAR(64) NOT NULL');
+    await this.ensureColumnType(pool, 'solar_acc_bank_accounts', 'account_type', 'varchar(64)', "VARCHAR(64) NOT NULL DEFAULT 'BANK'");
+    await this.ensureColumnType(pool, 'solar_expenses', 'expense_type', 'varchar(64)', "VARCHAR(64) DEFAULT 'DIRECT_EXPENSE'");
 
     for (const def of DEFAULT_MASTER_OPTIONS) {
       await pool.query(

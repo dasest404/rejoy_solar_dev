@@ -7,6 +7,7 @@ import crypto from 'crypto';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
+import zlib from 'zlib';
 import { createServer as createViteServer } from 'vite';
 import Pusher from 'pusher';
 import { GoogleGenAI } from '@google/genai';
@@ -98,12 +99,29 @@ async function createServerApp(httpServer?: http.Server) {
   // Trust reverse proxies (Google Cloud Run / load balancers) so req.secure and req.protocol accurately reflect HTTPS
   app.set('trust proxy', 1);
 
-  // Request correlation ID + CORS & anti-cache headers for dynamic API endpoints
+  // Request correlation ID + CORS + timing + anti-cache headers for dynamic API endpoints
   app.use((req, res, next) => {
+    const reqStartedAt = process.hrtime.bigint();
     const incomingReqId = String(req.headers['x-request-id'] || '').replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 64);
     const requestId = incomingReqId || `req_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
     (req as any).requestId = requestId;
     res.setHeader('X-Request-Id', requestId);
+
+    const origWriteHead = res.writeHead.bind(res);
+    (res as any).writeHead = (...args: any[]) => {
+      if (!res.headersSent) {
+        const elapsedMs = Number(process.hrtime.bigint() - reqStartedAt) / 1e6;
+        res.setHeader('X-Response-Time', `${elapsedMs.toFixed(1)}ms`);
+      }
+      return origWriteHead(...args);
+    };
+
+    res.on('finish', () => {
+      const elapsedMs = Number(process.hrtime.bigint() - reqStartedAt) / 1e6;
+      if (elapsedMs > 500 && (req.originalUrl.startsWith('/api') || req.originalUrl.startsWith('/auth'))) {
+        console.warn(`[Perf Slow API] ${req.method} ${req.originalUrl} -> ${res.statusCode} in ${elapsedMs.toFixed(1)}ms (reqId=${requestId})`);
+      }
+    });
 
     const origin = req.headers.origin;
     if (origin) {
@@ -117,8 +135,8 @@ async function createServerApp(httpServer?: http.Server) {
     }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Request-Id, x-auth-token, x-session-token, x-admin-token, x-admin-key');
-    res.setHeader('Access-Control-Expose-Headers', 'Set-Cookie, X-Request-Id');
-    res.setHeader('Vary', 'Origin, Cookie, Authorization');
+    res.setHeader('Access-Control-Expose-Headers', 'Set-Cookie, X-Request-Id, X-Response-Time');
+    res.setHeader('Vary', 'Origin, Cookie, Authorization, Accept-Encoding');
 
     if (req.path.startsWith('/api') || req.path.startsWith('/auth')) {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
@@ -133,6 +151,41 @@ async function createServerApp(httpServer?: http.Server) {
       res.sendStatus(204);
       return;
     }
+
+    // Lightweight async gzip compression for JSON API responses >= 1KB
+    const acceptEncoding = String(req.headers['accept-encoding'] || '');
+    const supportsGzip = /\bgzip\b/i.test(acceptEncoding);
+    const isSseRoute = req.path.includes('/events') || req.path.includes('/stream');
+    if (supportsGzip && !isSseRoute) {
+      const origJson = res.json.bind(res);
+      res.json = ((body: any) => {
+        if (res.headersSent || res.getHeader('Content-Encoding')) {
+          return origJson(body);
+        }
+        try {
+          const jsonText = JSON.stringify(body);
+          if (Buffer.byteLength(jsonText, 'utf8') < 1024) {
+            return origJson(body);
+          }
+          zlib.gzip(Buffer.from(jsonText, 'utf8'), { level: 6 }, (err, compressed) => {
+            if (res.headersSent) return;
+            if (err || !compressed) {
+              res.setHeader('Content-Type', 'application/json; charset=utf-8');
+              res.send(jsonText);
+              return;
+            }
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Content-Length', String(compressed.length));
+            res.end(compressed);
+          });
+          return res;
+        } catch {
+          return origJson(body);
+        }
+      }) as any;
+    }
+
     next();
   });
 
