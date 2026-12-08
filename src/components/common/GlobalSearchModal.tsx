@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import {
   Search,
   X,
@@ -18,9 +19,25 @@ import {
   ClipboardList
 } from 'lucide-react';
 
+const SEARCH_COLLECTIONS = [
+  'customers',
+  'leads',
+  'projects',
+  'employees',
+  'quotations',
+  'payments',
+  'service_tickets',
+  'products',
+  'vendors',
+  'warehouses',
+  'purchase_orders'
+];
+
 export const GlobalSearchModal: React.FC = () => {
   const { isSearchOpen, setIsSearchOpen, openCustomerControlCenter, setActiveView, refreshTrigger } = useApp();
   const [searchTerm, setSearchTerm] = useState('');
+
+  const { revision } = useModuleData(SEARCH_COLLECTIONS, { skip: !isSearchOpen });
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -36,17 +53,17 @@ export const GlobalSearchModal: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [setIsSearchOpen]);
 
-  const customers = useMemo(() => storageService.getCustomers(), [isSearchOpen, refreshTrigger]);
-  const leads = useMemo(() => storageService.getLeads(), [isSearchOpen, refreshTrigger]);
-  const projects = useMemo(() => storageService.getProjects(), [isSearchOpen, refreshTrigger]);
-  const employees = useMemo(() => storageService.getEmployees(), [isSearchOpen, refreshTrigger]);
-  const quotations = useMemo(() => storageService.getQuotations(), [isSearchOpen, refreshTrigger]);
-  const payments = useMemo(() => storageService.getPayments(), [isSearchOpen, refreshTrigger]);
-  const serviceTickets = useMemo(() => storageService.getServiceTickets(), [isSearchOpen, refreshTrigger]);
-  const products = useMemo(() => storageService.getProducts(), [isSearchOpen, refreshTrigger]);
-  const vendors = useMemo(() => storageService.getVendors(), [isSearchOpen, refreshTrigger]);
-  const warehouses = useMemo(() => storageService.getWarehouses(), [isSearchOpen, refreshTrigger]);
-  const purchaseOrders = useMemo(() => storageService.getPurchaseOrders(), [isSearchOpen, refreshTrigger]);
+  const customers = useMemo(() => (isSearchOpen ? storageService.getCustomers() : []), [isSearchOpen, refreshTrigger, revision]);
+  const leads = useMemo(() => (isSearchOpen ? storageService.getLeads() : []), [isSearchOpen, refreshTrigger, revision]);
+  const projects = useMemo(() => (isSearchOpen ? storageService.getProjects() : []), [isSearchOpen, refreshTrigger, revision]);
+  const employees = useMemo(() => (isSearchOpen ? storageService.getEmployees() : []), [isSearchOpen, refreshTrigger, revision]);
+  const quotations = useMemo(() => (isSearchOpen ? storageService.getQuotations() : []), [isSearchOpen, refreshTrigger, revision]);
+  const payments = useMemo(() => (isSearchOpen ? storageService.getPayments() : []), [isSearchOpen, refreshTrigger, revision]);
+  const serviceTickets = useMemo(() => (isSearchOpen ? storageService.getServiceTickets() : []), [isSearchOpen, refreshTrigger, revision]);
+  const products = useMemo(() => (isSearchOpen ? storageService.getProducts() : []), [isSearchOpen, refreshTrigger, revision]);
+  const vendors = useMemo(() => (isSearchOpen ? storageService.getVendors() : []), [isSearchOpen, refreshTrigger, revision]);
+  const warehouses = useMemo(() => (isSearchOpen ? storageService.getWarehouses() : []), [isSearchOpen, refreshTrigger, revision]);
+  const purchaseOrders = useMemo(() => (isSearchOpen ? storageService.getPurchaseOrders() : []), [isSearchOpen, refreshTrigger, revision]);
 
   const results = useMemo(() => {
     if (!searchTerm.trim()) {

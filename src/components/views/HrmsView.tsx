@@ -3,6 +3,7 @@ import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
 import { apiClient, ApiErrorCategory } from '../../services/apiClient';
+import { useModuleData } from '../../hooks/useModuleData';
 import { Employee, AttendanceRecord, Payslip } from '../../types/solar';
 import { attendanceBelongsToEmployee } from '../../utils/employeeMatching';
 import { getCurrentGPSPosition } from '../../services/gps';
@@ -85,8 +86,9 @@ const formatINR = (val: number | string | undefined | null): string => {
 };
 
 export const HrmsView: React.FC = () => {
-  const { showToast, openImportExportModal, triggerRefresh, refreshTrigger, bootstrapStatus } = useApp();
+  const { showToast, openImportExportModal, triggerRefresh, refreshTrigger } = useApp();
   const { currentUser, hasPermission, isAuthenticated, loading: authLoading } = useAuth();
+  const { revision } = useModuleData(['attendance', 'payslips', 'holidays', 'expenses', 'projects']);
 
   const canManageHr = hasPermission('hrms.manage');
   const canViewDirectory = hasPermission('hrms.view') || canManageHr;
@@ -274,7 +276,7 @@ export const HrmsView: React.FC = () => {
     };
   }, []);
 
-  // Load employees strictly after auth & initial bootstrap settlement complete
+  // Load employees immediately after auth settles (without waiting for global 30-table bootstrap)
   useEffect(() => {
     if (authLoading || !isAuthenticated || !canViewDirectory) {
       if (activeAbortRef.current) {
@@ -283,11 +285,8 @@ export const HrmsView: React.FC = () => {
       }
       return;
     }
-    if (bootstrapStatus === 'loading') {
-      return;
-    }
     void loadEmployees({ manual: false });
-  }, [authLoading, isAuthenticated, canViewDirectory, bootstrapStatus, loadEmployees]);
+  }, [authLoading, isAuthenticated, canViewDirectory, loadEmployees]);
 
   // Listen for storage and employee updates across tabs or services
   useEffect(() => {
@@ -304,15 +303,15 @@ export const HrmsView: React.FC = () => {
 
   const employees = useMemo(() => {
     return storageService.getEmployees();
-  }, [refreshTrigger, localUpdateCounter]);
+  }, [refreshTrigger, localUpdateCounter, revision]);
 
   const attendance = useMemo(() => {
     return storageService.getAttendance();
-  }, [refreshTrigger, localUpdateCounter]);
+  }, [refreshTrigger, localUpdateCounter, revision]);
 
   const payslips = useMemo(() => {
     return storageService.getPayslips();
-  }, [refreshTrigger, localUpdateCounter]);
+  }, [refreshTrigger, localUpdateCounter, revision]);
 
   // Map each employee to their payslip for the selectedCycle
   const employeePayrollRows = useMemo(() => {
@@ -457,8 +456,8 @@ export const HrmsView: React.FC = () => {
       delete merged.tempPassword;
       const effectiveEmp = merged as Employee;
 
-      // 2. Refresh local store from committed MySQL state
-      await storageService.hydrateFromBackend();
+      // 2. Refresh only employee/user collections from committed MySQL state
+      await storageService.refreshCollections(['employees', 'users'], { silent: true });
       await loadEmployees({ manual: true }).catch(() => {});
 
       const loginMsg = effectiveEmp.loginEnabled
@@ -862,7 +861,6 @@ export const HrmsView: React.FC = () => {
         const isInitialWaiting =
           employees.length === 0 &&
           (authLoading ||
-            bootstrapStatus === 'loading' ||
             employeeFetchStatus === 'loading' ||
             employeeFetchStatus === 'retrying' ||
             (employeeFetchStatus === 'idle' && !hasAuthoritativeFetch));

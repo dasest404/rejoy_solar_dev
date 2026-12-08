@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useApp } from '../../context/AppContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import {
   PurchaseReturn,
   PurchaseReturnSettlementMode,
@@ -79,8 +80,16 @@ export const PurchaseReturnManager: React.FC = () => {
   const [notes, setNotes] = useState('');
   const [draftLines, setDraftLines] = useState<DraftPurchaseReturnLine[]>([]);
 
-  const purchaseOrders = useMemo(() => storageService.getPurchaseOrders(), [refreshTrigger, syncTick]);
-  const warehouses = useMemo<Warehouse[]>(() => storageService.getWarehouses(), [refreshTrigger, syncTick]);
+  const { revision } = useModuleData([
+    'purchase_returns',
+    'purchase_orders',
+    'warehouses',
+    'vendors',
+    'products'
+  ]);
+
+  const purchaseOrders = useMemo(() => storageService.getPurchaseOrders(), [refreshTrigger, syncTick, revision]);
+  const warehouses = useMemo<Warehouse[]>(() => storageService.getWarehouses(), [refreshTrigger, syncTick, revision]);
 
   const loadRemoteData = useCallback(async () => {
     setLoading(true);
@@ -105,8 +114,25 @@ export const PurchaseReturnManager: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    loadRemoteData();
-  }, [loadRemoteData, refreshTrigger]);
+    setReturnsList(storageService.getPurchaseReturns());
+  }, [revision]);
+
+  useEffect(() => {
+    storageService
+      .fetchAccountingBankAccountsAsync()
+      .then(banks => {
+        if (Array.isArray(banks)) {
+          const activeBanks = banks.filter((b: any) => b && b.isActive !== false);
+          setBankAccounts(activeBanks);
+          setBankAccountId(prev => {
+            if (prev && activeBanks.some((b: any) => b.id === prev)) return prev;
+            const primary = activeBanks.find((b: any) => b.isPrimary) || activeBanks[0];
+            return primary?.id || '';
+          });
+        }
+      })
+      .catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     const onUpdated = () => {

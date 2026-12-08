@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useAuth } from '../../context/AuthContext';
 import { useApp } from '../../context/AppContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { AttendanceRecord, DailyFuelExpense } from '../../types/solar';
 import { attendanceBelongsToEmployee, findEmployeeForUser } from '../../utils/employeeMatching';
 import {
@@ -88,6 +89,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
 }) => {
   const { currentUser, isAdmin } = useAuth();
   const { triggerRefresh, showToast, refreshTrigger } = useApp();
+  const { revision } = useModuleData(['employees', 'attendance']);
 
   const [isLocating, setIsLocating] = useState(false);
   const [locationError, setLocationError] = useState<string | null>(null);
@@ -119,7 +121,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
   // Fetch employee directory & resolve current user to their HR employee record
   const employees = useMemo(() => {
     return storageService.getEmployees();
-  }, [refreshTrigger, localSyncCounter]);
+  }, [refreshTrigger, localSyncCounter, revision]);
 
   const matchedEmployee = useMemo(() => {
     return findEmployeeForUser(currentUser, employees);
@@ -128,7 +130,7 @@ export const TodayAttendanceCard: React.FC<TodayAttendanceCardProps> = ({
   // Fetch today's record for this user from storage
   const attendanceList = useMemo(() => {
     return storageService.getAttendance();
-  }, [refreshTrigger, localSyncCounter]);
+  }, [refreshTrigger, localSyncCounter, revision]);
 
   const todayRecord = useMemo(() => {
     const userId = currentUser?.id;

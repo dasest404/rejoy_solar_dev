@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { TodayAttendanceCard } from '../hrms/TodayAttendanceCard';
 import {
   CreditCard,
@@ -21,9 +22,10 @@ import {
 export const FinanceDashboard: React.FC = () => {
   const { setActiveView, refreshTrigger, openCustomerControlCenter, showToast } = useApp();
   const { currentUser } = useAuth();
+  const { revision } = useModuleData(['payments', 'projects']);
 
-  const payments = useMemo(() => storageService.getPayments(), [refreshTrigger]);
-  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger]);
+  const payments = useMemo(() => storageService.getPayments(), [refreshTrigger, revision]);
+  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, revision]);
 
   const totalInvoiced = payments.reduce((sum, p) => sum + p.amount, 0);
   const totalPaid = payments

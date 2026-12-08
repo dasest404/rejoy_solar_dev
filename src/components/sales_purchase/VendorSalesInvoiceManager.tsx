@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import {
   BankAccount,
   ProductItem,
@@ -244,35 +245,42 @@ export const VendorSalesInvoiceManager: React.FC = () => {
   const [extraVendors, setExtraVendors] = useState<Vendor[]>([]);
   const [syncTick, setSyncTick] = useState(0);
 
+  const { revision } = useModuleData(
+    ['vendor_sales_invoices', 'vendors', 'products', 'product_packages', 'warehouses'],
+    { skip: !hasAdminRights }
+  );
+
   // Store-backed collections
-  const invoices = useMemo(() => storageService.getVendorSalesInvoices(), [refreshTrigger, syncTick]);
-  const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger, syncTick]);
-  const products = useMemo(() => storageService.getProducts(), [refreshTrigger, syncTick]);
+  const invoices = useMemo(() => storageService.getVendorSalesInvoices(), [refreshTrigger, syncTick, revision]);
+  const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger, syncTick, revision]);
+  const products = useMemo(() => storageService.getProducts(), [refreshTrigger, syncTick, revision]);
   const productPackages = useMemo<ProductPackage[]>(
     () => storageService.getProductPackages(),
-    [refreshTrigger, syncTick]
+    [refreshTrigger, syncTick, revision]
   );
   const warehouses = useMemo<Warehouse[]>(
     () => storageService.getWarehouses(),
-    [refreshTrigger, syncTick]
+    [refreshTrigger, syncTick, revision]
   );
-  const settings = useMemo(() => storageService.getSettings(), [refreshTrigger, syncTick]);
+  const settings = useMemo(() => storageService.getSettings(), [refreshTrigger, syncTick, revision]);
 
   const activeBankAccounts = useMemo(
     () => bankAccounts.filter(b => b.isActive),
     [bankAccounts]
   );
 
-  // Fetch latest MySQL records & bank accounts on mount when Admin
+  // Fetch latest MySQL records & bank accounts (explicit refresh / retry)
   const syncFromMySql = async (silent = false) => {
     if (!hasAdminRights) return;
     if (!silent) setIsLoading(true);
     setLoadError(null);
     try {
       const [, banks] = await Promise.all([
-        storageService.fetchVendorSalesInvoicesAsync(),
-        storageService.fetchAccountingBankAccountsAsync().catch(() => []),
-        storageService.fetchProductPackagesAsync().catch(() => [])
+        storageService.refreshCollections(
+          ['vendor_sales_invoices', 'vendors', 'products', 'product_packages', 'warehouses'],
+          { silent: true }
+        ),
+        storageService.fetchAccountingBankAccountsAsync().catch(() => [])
       ]);
       if (Array.isArray(banks)) setBankAccounts(banks);
       triggerRefresh();
@@ -286,8 +294,13 @@ export const VendorSalesInvoiceManager: React.FC = () => {
   };
 
   useEffect(() => {
-    syncFromMySql(false);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    if (!hasAdminRights) return;
+    storageService
+      .fetchAccountingBankAccountsAsync()
+      .then(banks => {
+        if (Array.isArray(banks)) setBankAccounts(banks);
+      })
+      .catch(() => undefined);
   }, [hasAdminRights]);
 
   useEffect(() => {

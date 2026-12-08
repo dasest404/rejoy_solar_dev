@@ -3,6 +3,7 @@ import { useApp, FinanceTab } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
 import { apiClient } from '../../services/apiClient';
+import { useModuleData } from '../../hooks/useModuleData';
 import { AccountingWorkspace } from '../../types/solar';
 import { FinanceDashboardTab } from '../finance/FinanceDashboardTab';
 import { AccountsLedgerTab } from '../finance/AccountsLedgerTab';
@@ -58,6 +59,25 @@ export const FinanceView: React.FC = () => {
   const [activeXmlPayload, setActiveXmlPayload] = useState<string | null>(null);
   const [localSyncCounter, setLocalSyncCounter] = useState(0);
 
+  const financeCollections = useMemo(
+    () => [
+      'payments',
+      'expenses',
+      'sales_invoices',
+      'vendor_sales_invoices',
+      'purchase_orders',
+      'boms',
+      'projects',
+      'customers',
+      'vendors',
+      'employees',
+      'sales_returns',
+      'purchase_returns'
+    ],
+    []
+  );
+  const { revision } = useModuleData(financeCollections);
+
   const isPrivilegedFinance = isAdmin || currentRole === 'Accountant';
 
   const allowedTabs = useMemo(() => {
@@ -108,10 +128,10 @@ export const FinanceView: React.FC = () => {
   const refreshAll = useCallback(async () => {
     await Promise.all([
       loadWorkspace(),
-      storageService.hydrateFromBackend().catch(() => undefined)
+      storageService.refreshCollections(financeCollections, { silent: true }).catch(() => undefined)
     ]);
     triggerRefresh();
-  }, [loadWorkspace, triggerRefresh]);
+  }, [loadWorkspace, financeCollections, triggerRefresh]);
 
   const handleSyncErpVouchers = async () => {
     if (isSyncingVouchers) return;
@@ -128,18 +148,18 @@ export const FinanceView: React.FC = () => {
   };
 
   // Snapshot collections from synchronized store
-  const payments = useMemo(() => storageService.getPayments(), [refreshTrigger, localSyncCounter]);
-  const expenses = useMemo(() => storageService.getExpenses(), [refreshTrigger, localSyncCounter]);
-  const salesInvoices = useMemo(() => storageService.getSalesInvoices(), [refreshTrigger, localSyncCounter]);
-  const vendorSalesInvoices = useMemo(() => storageService.getVendorSalesInvoices(), [refreshTrigger, localSyncCounter]);
-  const purchaseOrders = useMemo(() => storageService.getPurchaseOrders(), [refreshTrigger, localSyncCounter]);
-  const boms = useMemo(() => storageService.getBOMs(), [refreshTrigger, localSyncCounter]);
-  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, localSyncCounter]);
-  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger, localSyncCounter]);
-  const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger, localSyncCounter]);
-  const employees = useMemo(() => storageService.getEmployees(), [refreshTrigger, localSyncCounter]);
-  const salesReturns = useMemo(() => storageService.getSalesReturns(), [refreshTrigger, localSyncCounter]);
-  const purchaseReturns = useMemo(() => storageService.getPurchaseReturns(), [refreshTrigger, localSyncCounter]);
+  const payments = useMemo(() => storageService.getPayments(), [refreshTrigger, localSyncCounter, revision]);
+  const expenses = useMemo(() => storageService.getExpenses(), [refreshTrigger, localSyncCounter, revision]);
+  const salesInvoices = useMemo(() => storageService.getSalesInvoices(), [refreshTrigger, localSyncCounter, revision]);
+  const vendorSalesInvoices = useMemo(() => storageService.getVendorSalesInvoices(), [refreshTrigger, localSyncCounter, revision]);
+  const purchaseOrders = useMemo(() => storageService.getPurchaseOrders(), [refreshTrigger, localSyncCounter, revision]);
+  const boms = useMemo(() => storageService.getBOMs(), [refreshTrigger, localSyncCounter, revision]);
+  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, localSyncCounter, revision]);
+  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger, localSyncCounter, revision]);
+  const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger, localSyncCounter, revision]);
+  const employees = useMemo(() => storageService.getEmployees(), [refreshTrigger, localSyncCounter, revision]);
+  const salesReturns = useMemo(() => storageService.getSalesReturns(), [refreshTrigger, localSyncCounter, revision]);
+  const purchaseReturns = useMemo(() => storageService.getPurchaseReturns(), [refreshTrigger, localSyncCounter, revision]);
 
   const canManage = isPrivilegedFinance || canEditFinancials();
   const canTallySync = isPrivilegedFinance || hasPermission('finance.tally_sync');

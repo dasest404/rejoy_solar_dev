@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import {
   SalesReturn,
   SalesReturnMode,
@@ -109,9 +110,18 @@ export const SalesReturnManager: React.FC = () => {
   const [notes, setNotes] = useState('');
   const [draftLines, setDraftLines] = useState<DraftReturnLine[]>([]);
 
-  const customerInvoices = useMemo(() => storageService.getSalesInvoices(), [refreshTrigger, syncTick]);
-  const vendorInvoices = useMemo(() => storageService.getVendorSalesInvoices(), [refreshTrigger, syncTick]);
-  const warehouses = useMemo<Warehouse[]>(() => storageService.getWarehouses(), [refreshTrigger, syncTick]);
+  const { revision } = useModuleData([
+    'sales_returns',
+    'sales_invoices',
+    'vendor_sales_invoices',
+    'warehouses',
+    'products',
+    'product_packages'
+  ]);
+
+  const customerInvoices = useMemo(() => storageService.getSalesInvoices(), [refreshTrigger, syncTick, revision]);
+  const vendorInvoices = useMemo(() => storageService.getVendorSalesInvoices(), [refreshTrigger, syncTick, revision]);
+  const warehouses = useMemo<Warehouse[]>(() => storageService.getWarehouses(), [refreshTrigger, syncTick, revision]);
 
   const loadRemoteData = useCallback(async () => {
     setLoading(true);
@@ -136,8 +146,25 @@ export const SalesReturnManager: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    loadRemoteData();
-  }, [loadRemoteData, refreshTrigger]);
+    setReturnsList(storageService.getSalesReturns());
+  }, [revision]);
+
+  useEffect(() => {
+    storageService
+      .fetchAccountingBankAccountsAsync()
+      .then(banks => {
+        if (Array.isArray(banks)) {
+          const activeBanks = banks.filter((b: any) => b && b.isActive !== false);
+          setBankAccounts(activeBanks);
+          setBankAccountId(prev => {
+            if (prev && activeBanks.some((b: any) => b.id === prev)) return prev;
+            const primary = activeBanks.find((b: any) => b.isPrimary) || activeBanks[0];
+            return primary?.id || '';
+          });
+        }
+      })
+      .catch(() => undefined);
+  }, []);
 
   useEffect(() => {
     const onUpdated = () => {

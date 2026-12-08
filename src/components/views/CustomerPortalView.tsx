@@ -1,8 +1,8 @@
-import React, { useMemo, useEffect, useState } from 'react';
+import React, { useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
-import { apiClient } from '../../services/apiClient';
+import { useModuleData } from '../../hooks/useModuleData';
 import { StatusBadge } from '../common/StatusBadge';
 import {
   SunMedium,
@@ -24,22 +24,10 @@ import {
 export const CustomerPortalView: React.FC = () => {
   const { openCustomerControlCenter, setActiveView, showToast, refreshTrigger } = useApp();
   const { currentUser } = useAuth();
-  const [localCounter, setLocalCounter] = useState(0);
+  const { revision } = useModuleData(['customers', 'projects']);
 
-  useEffect(() => {
-    // Fetch latest project progress directly from MySQL backend
-    apiClient.getProjects()
-      .then(data => {
-        if (Array.isArray(data) && data.length > 0) {
-          storageService.setProjectsFromBackend(data);
-          setLocalCounter(prev => prev + 1);
-        }
-      })
-      .catch(err => console.warn('[CustomerPortal] Projects fetch warning:', err));
-  }, []);
-
-  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger, localCounter]);
-  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, localCounter]);
+  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger, revision]);
+  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, revision]);
 
   const currentCustomer = useMemo(() => {
     if (!currentUser) return customers[0] || null;

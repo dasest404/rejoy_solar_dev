@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { Vendor } from '../../types/solar';
 import { validateVendor, DuplicateRecordError } from '../../services/validation';
 import {
@@ -52,7 +53,9 @@ export const VendorManager: React.FC = () => {
   const [formAccountNo, setFormAccountNo] = useState('');
   const [formIfsc, setFormIfsc] = useState('');
 
-  const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger]);
+  const { revision } = useModuleData(['vendors']);
+
+  const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger, revision]);
 
   const presetCategories: string[] = [
     'Solar Modules',

@@ -542,7 +542,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     setSyncError(null);
   };
   const retrySync = async () => {
-    await storageService.hydrateFromBackend();
+    await storageService.hydrateCoreBootstrap({ force: true });
+    setRefreshTrigger(prev => prev + 1);
   };
 
   useEffect(() => {

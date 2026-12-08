@@ -2,6 +2,7 @@ import React, { useMemo, useState, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { liveLocationService, formatRelativeTime } from '../../services/liveLocationService';
 import { pusherService } from '../../services/pusherService';
 import { LiveEmployeeLocation, PusherConnectionState } from '../../types/tracking';
@@ -74,13 +75,14 @@ const LiveRelativeTime: React.FC<{ timestamp?: string | number | null }> = React
 export const AdminDashboard: React.FC = () => {
   const { openCustomerControlCenter, setActiveView, setStageFilterKey, openImportExportModal, refreshTrigger } = useApp();
   const { currentUser } = useAuth();
+  const { revision } = useModuleData(['projects', 'leads', 'payments', 'service_tickets', 'employees']);
 
-  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger]);
-  const leads = useMemo(() => storageService.getLeads(), [refreshTrigger]);
-  const payments = useMemo(() => storageService.getPayments(), [refreshTrigger]);
-  const serviceTickets = useMemo(() => storageService.getServiceTickets(), [refreshTrigger]);
-  const activities = useMemo(() => storageService.getRecentActivities(8), [refreshTrigger]);
-  const employees = useMemo(() => storageService.getEmployees(), [refreshTrigger]);
+  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, revision]);
+  const leads = useMemo(() => storageService.getLeads(), [refreshTrigger, revision]);
+  const payments = useMemo(() => storageService.getPayments(), [refreshTrigger, revision]);
+  const serviceTickets = useMemo(() => storageService.getServiceTickets(), [refreshTrigger, revision]);
+  const activities = useMemo(() => storageService.getRecentActivities(8), [refreshTrigger, revision]);
+  const employees = useMemo(() => storageService.getEmployees(), [refreshTrigger, revision]);
 
   // Compute metrics
   const totalCapacityKw = projects.reduce((sum, p) => sum + Number(p.capacityKw || 0), 0);

@@ -2,7 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
-import { apiClient } from '../../services/apiClient';
+import { useModuleData } from '../../hooks/useModuleData';
 import { SolarProject, Customer, ProjectStage, PhotoAttachment } from '../../types/solar';
 import { StageCard } from '../workflow/StageCard';
 import { StatusBadge } from '../common/StatusBadge';
@@ -90,22 +90,13 @@ export const CustomerControlCenterView: React.FC = () => {
   const [isSavingOverview, setIsSavingOverview] = useState(false);
   const [overviewError, setOverviewError] = useState<string | null>(null);
 
+  const { revision } = useModuleData(['customers', 'projects', 'payments', 'employees']);
+
   useEffect(() => {
     const handleStorageUpdate = () => {
       setLocalUpdateCounter(prev => prev + 1);
     };
     window.addEventListener('solarpulse_storage_updated', handleStorageUpdate);
-
-    // Refresh projects directly from backend MySQL to ensure latest progress
-    apiClient.getProjects()
-      .then(data => {
-        if (Array.isArray(data) && data.length > 0) {
-          storageService.setProjectsFromBackend(data);
-          setLocalUpdateCounter(prev => prev + 1);
-        }
-      })
-      .catch(err => console.warn('[Project Sync]: Could not fetch latest projects:', err));
-
     return () => {
       window.removeEventListener('solarpulse_storage_updated', handleStorageUpdate);
     };
@@ -113,11 +104,11 @@ export const CustomerControlCenterView: React.FC = () => {
 
   const customers = useMemo(() => {
     return storageService.getCustomers();
-  }, [refreshTrigger, localUpdateCounter]);
+  }, [refreshTrigger, localUpdateCounter, revision]);
 
   const projects = useMemo(() => {
     return storageService.getProjects();
-  }, [refreshTrigger, localUpdateCounter]);
+  }, [refreshTrigger, localUpdateCounter, revision]);
 
   // Determine active customer and project
   const currentCustomer = useMemo(() => {
@@ -153,13 +144,18 @@ export const CustomerControlCenterView: React.FC = () => {
     setIsEditingOverview(false);
     setOverviewFocusField(null);
     setOverviewError(null);
+    if (currentProject?.id) {
+      void storageService.ensureProjectDetailsLoaded(currentProject.id).catch(err => {
+        console.warn('[ControlCenter] Failed to load full project stage attachments:', err);
+      });
+    }
   }, [currentProject?.id]);
 
   // Project financials
   const payments = useMemo(() => {
     if (!currentProject?.id) return [];
     return storageService.getPayments().filter(p => p.projectId === currentProject.id);
-  }, [currentProject?.id, refreshTrigger, localUpdateCounter]);
+  }, [currentProject?.id, refreshTrigger, localUpdateCounter, revision]);
 
   const totalCollected = useMemo(
     () => getProjectReceivedInflow(currentProject, payments),

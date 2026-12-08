@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { StatusBadge } from '../common/StatusBadge';
 import {
   Search,
@@ -57,6 +58,8 @@ export const ProjectsView: React.FC = () => {
   const [editError, setEditError] = useState<string | null>(null);
   const [savingProjectId, setSavingProjectId] = useState<string | null>(null);
 
+  const { revision } = useModuleData(['projects', 'customers']);
+
   useEffect(() => {
     const handleStorageUpdate = () => setLocalUpdateCounter(prev => prev + 1);
     window.addEventListener('solarpulse_storage_updated', handleStorageUpdate);
@@ -65,7 +68,7 @@ export const ProjectsView: React.FC = () => {
 
   const projects = useMemo(
     () => storageService.getProjects(),
-    [refreshTrigger, localUpdateCounter]
+    [refreshTrigger, localUpdateCounter, revision]
   );
 
   const filteredProjects = useMemo(() => {

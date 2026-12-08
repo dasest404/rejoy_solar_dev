@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { TodayAttendanceCard } from '../hrms/TodayAttendanceCard';
 import {
   Wrench,
@@ -20,8 +21,9 @@ import {
 export const ServiceDashboard: React.FC = () => {
   const { setActiveView, refreshTrigger, showToast } = useApp();
   const { currentUser } = useAuth();
+  const { revision } = useModuleData(['service_tickets']);
 
-  const tickets = useMemo(() => storageService.getServiceTickets(), [refreshTrigger]);
+  const tickets = useMemo(() => storageService.getServiceTickets(), [refreshTrigger, revision]);
 
   const openTickets = tickets.filter(t => t.status !== 'RESOLVED');
   const criticalTickets = tickets.filter(t => t.priority === 'URGENT' || t.priority === 'HIGH');

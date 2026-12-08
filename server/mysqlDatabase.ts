@@ -1185,10 +1185,35 @@ class MySqlDatabaseManager {
       ['solar_purchase_orders', 'idx_po_date', '`po_date`'],
       ['solar_purchase_orders', 'idx_po_created', '`created_at`'],
       ['solar_attendance', 'idx_att_date', '`attendance_date`'],
+      ['solar_attendance', 'idx_att_emp_date', '`employee_id`, `attendance_date`'],
+      ['solar_leaves', 'idx_leaves_emp_status', '`employee_id`, `status`'],
       ['solar_stock_movements', 'idx_sm_ts', '`timestamp`'],
       ['solar_service_tickets', 'idx_st_created', '`created_at`'],
+      ['solar_service_tickets', 'idx_st_customer', '`customer_id`'],
+      ['solar_service_tickets', 'idx_st_project', '`project_id`'],
+      ['solar_service_ticket_history', 'idx_sth_ticket_created', '`ticket_record_id`, `created_at`'],
+      ['solar_notifications', 'idx_notif_created', '`created_at`'],
+      ['solar_notifications', 'idx_notif_user', '`user_id`'],
+      ['solar_boms', 'idx_boms_customer_proj', '`customer_id`, `project_id`'],
+      ['solar_boms', 'idx_boms_created', '`created_at`'],
+      ['solar_quotations', 'idx_quot_customer', '`customer_id`'],
+      ['solar_site_surveys', 'idx_surveys_proj', '`project_id`'],
+      ['solar_site_surveys', 'idx_surveys_created', '`created_at`'],
+      ['solar_amc_contracts', 'idx_amc_customer', '`customer_id`'],
+      ['solar_sales_invoices', 'idx_si_customer', '`customer_id`'],
+      ['solar_vendor_sales_invoices', 'idx_vsi_date', '`invoice_date`'],
+      ['solar_vendor_sales_invoices', 'idx_vsi_created', '`created_at`'],
+      ['solar_vendor_sales_invoice_items', 'idx_vsii_invoice', '`invoice_id`'],
+      ['solar_vendor_sales_payments', 'idx_vsip_invoice', '`invoice_id`'],
+      ['solar_employee_documents', 'idx_empdoc_emp', '`employee_id`, `uploaded_at`'],
+      ['solar_product_package_items', 'idx_pkgitem_pkg', '`package_id`, `line_order`'],
+      ['solar_sales_return_items', 'idx_sri_return', '`sales_return_id`'],
+      ['solar_purchase_return_items', 'idx_pri_return', '`purchase_return_id`'],
       ['solar_acc_journal_entries', 'idx_je_created', '`created_at`'],
-      ['solar_acc_vendor_bills', 'idx_vb_date', '`bill_date`']
+      ['solar_acc_journal_entries', 'idx_je_date_created', '`entry_date`, `created_at`'],
+      ['solar_acc_journal_lines', 'idx_jl_journal_order', '`journal_id`, `line_order`'],
+      ['solar_acc_vendor_bills', 'idx_vb_date', '`bill_date`'],
+      ['solar_acc_vendor_payments', 'idx_vp_date', '`payment_date`']
     ];
 
     try {
@@ -2634,11 +2659,26 @@ class MySqlDatabaseManager {
   // ==========================================================
   // CRUD: PROJECTS & PROJECT STAGES
   // ==========================================================
-  public async getProjects(): Promise<any[]> {
+  public async getProjects(options?: { summary?: boolean; projectId?: string }): Promise<any[]> {
     if (!this.isConnected) return this.getFallbackItems('projects');
     this.assertDbConnected();
-    const [rows]: any = await this.pool!.query('SELECT * FROM `solar_projects` ORDER BY `created_at` DESC');
-    const [stagesRows]: any = await this.pool!.query('SELECT * FROM `solar_project_stages` ORDER BY `stage_order` ASC');
+    const summaryOnly = Boolean(options?.summary);
+    const projectIdFilter = options?.projectId ? String(options.projectId).trim() : '';
+
+    const stageCols = summaryOnly
+      ? '`id`, `project_id`, `stage_key`, `title`, `stage_order`, `department`, `assigned_role`, `assigned_employee_id`, `assigned_employee_name`, `status`, `priority`, `start_date`, `due_date`, `completed_date`, `checklist_json`, `notes`, `approved_by`, `approved_at`, `rejection_reason`'
+      : '*';
+
+    const [projRes, stagesRes]: any = await Promise.all([
+      projectIdFilter
+        ? this.pool!.query('SELECT * FROM `solar_projects` WHERE `id` = ? LIMIT 1', [projectIdFilter])
+        : this.pool!.query('SELECT * FROM `solar_projects` ORDER BY `created_at` DESC'),
+      projectIdFilter
+        ? this.pool!.query(`SELECT ${stageCols} FROM \`solar_project_stages\` WHERE \`project_id\` = ? ORDER BY \`stage_order\` ASC`, [projectIdFilter])
+        : this.pool!.query(`SELECT ${stageCols} FROM \`solar_project_stages\` ORDER BY \`stage_order\` ASC`)
+    ]);
+    const rows = projRes?.[0] || [];
+    const stagesRows = stagesRes?.[0] || [];
 
     const stagesByProject = new Map<string, any[]>();
     if (Array.isArray(stagesRows)) {
@@ -2651,9 +2691,11 @@ class MySqlDatabaseManager {
         let documents = [];
         let gpsLocation = undefined;
         try { if (s.checklist_json) checklist = JSON.parse(s.checklist_json); } catch {}
-        try { if (s.photos_json) photos = JSON.parse(s.photos_json); } catch {}
-        try { if (s.documents_json) documents = JSON.parse(s.documents_json); } catch {}
-        try { if (s.gps_location_json) gpsLocation = JSON.parse(s.gps_location_json); } catch {}
+        if (!summaryOnly) {
+          try { if (s.photos_json) photos = JSON.parse(s.photos_json); } catch {}
+          try { if (s.documents_json) documents = JSON.parse(s.documents_json); } catch {}
+          try { if (s.gps_location_json) gpsLocation = JSON.parse(s.gps_location_json); } catch {}
+        }
 
         stagesByProject.get(s.project_id)!.push({
           id: s.id,
@@ -2678,7 +2720,8 @@ class MySqlDatabaseManager {
           approvedBy: s.approved_by || '',
           approvedAt: s.approved_at,
           rejectionReason: s.rejection_reason || '',
-          activities: []
+          activities: [],
+          ...(summaryOnly ? { isSummary: true } : {})
         });
       }
     }
@@ -2714,12 +2757,22 @@ class MySqlDatabaseManager {
         notes: r.notes,
         assignedUsers: assignments,
         stages: stagesByProject.get(r.id) || [],
+        ...(summaryOnly ? { isSummary: true } : {}),
         createdAt: r.created_at,
         updatedAt: r.updated_at
       };
     });
-    this.setFallbackItems('projects', mapped);
+    if (!summaryOnly && !projectIdFilter) {
+      this.setFallbackItems('projects', mapped);
+    }
     return mapped;
+  }
+
+  public async getProjectById(id: string): Promise<any | null> {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return null;
+    const rows = await this.getProjects({ projectId: cleanId, summary: false });
+    return rows[0] || null;
   }
 
   public async searchProjects(params: { q?: string; page?: number; limit?: number } = {}): Promise<{
@@ -5271,7 +5324,9 @@ class MySqlDatabaseManager {
       const existingEmails = new Set(rows.map(r => (r.email || '').toLowerCase()).filter(Boolean));
 
       try {
-        const [userRows]: any = await pool.query("SELECT * FROM `solar_users` WHERE `role` != 'Customer'");
+        const [userRows]: any = await pool.query(
+          "SELECT `id`, `name`, `email`, `role`, `phone`, `department`, `designation`, `employee_id`, `is_field_worker`, `status`, `created_at` FROM `solar_users` WHERE `role` != 'Customer'"
+        );
         if (Array.isArray(userRows)) {
           for (const u of userRows) {
             const uEmail = (u.email || '').toLowerCase().trim();
@@ -8090,7 +8145,9 @@ class MySqlDatabaseManager {
     const [itemRows]: any = await this.pool!.query(
       'SELECT * FROM `solar_product_package_items` ORDER BY `line_order` ASC, `id` ASC'
     ).catch(() => [[]]);
-    const [prodRows]: any = await this.pool!.query('SELECT * FROM `solar_products`').catch(() => [[]]);
+    const [prodRows]: any = await this.pool!.query(
+      'SELECT `id`, `name`, `sku`, `unit`, `base_unit`, `allowed_selling_units_json`, `unit_conversions_json`, `unit_price`, `current_stock` FROM `solar_products`'
+    ).catch(() => [[]]);
     const prodMap = new Map<string, any>((prodRows || []).map((p: any) => [String(p.id), p]));
 
     const itemsByPkg = new Map<string, any[]>();
@@ -14953,7 +15010,13 @@ class MySqlDatabaseManager {
     return await accountingService.getPurchaseReturns(this.pool);
   }
 
-  public async getAllData(options?: { role?: string; user?: any }): Promise<Record<string, any>> {
+  public async getAllData(options?: {
+    role?: string;
+    user?: any;
+    scope?: 'full' | 'core';
+    collections?: string[];
+    summary?: boolean;
+  }): Promise<Record<string, any>> {
     await this.ensureConnected();
     this.assertDbConnected();
 
@@ -14964,92 +15027,131 @@ class MySqlDatabaseManager {
       normalizedRole === 'CUSTOMER' ||
       normalizedRole === 'CLIENT';
     const isAdminRole = normalizedRole === 'ADMIN' || normalizedRole === 'SUPER ADMIN';
+    const summaryProjects = Boolean(options?.summary);
 
-    // Execute in bounded waves (<=8 concurrent queries) to avoid exhausting pool connections
-    // and skip internal-only collections at the SQL level for restricted roles.
-    const [customersRaw, projectsRaw, paymentsRaw, quotationsRaw, surveysRaw, bomsRaw, serviceTicketsRaw, amcContractsRaw] =
-      await Promise.all([
-        this.getCustomers(),
-        this.getProjects(),
-        this.getPayments(),
-        this.getQuotations(),
-        this.getSurveys(),
-        this.getBOMs(),
-        this.getServiceTickets(),
-        this.getAMCContracts()
-      ]);
+    const ALL_COLLECTIONS = [
+      'customers',
+      'leads',
+      'projects',
+      'employees',
+      'payments',
+      'expenses',
+      'products',
+      'product_packages',
+      'vendors',
+      'purchase_orders',
+      'sales_invoices',
+      'vendor_sales_invoices',
+      'sales_returns',
+      'purchase_returns',
+      'attendance',
+      'payslips',
+      'holidays',
+      'quotations',
+      'surveys',
+      'boms',
+      'warehouses',
+      'stock_movements',
+      'stock_audits',
+      'service_tickets',
+      'amc_contracts',
+      'notifications',
+      'users',
+      'settings',
+      'acl_config',
+      'acl_audit_logs'
+    ];
 
-    const [
-      notificationsRaw,
-      settings,
-      acl_config,
-      products,
-      holidays,
-      attendance,
-      payslips,
-      warehouses
-    ] = await Promise.all([
-      this.getNotifications(),
-      this.getSettings(),
-      this.getAclConfig(),
-      this.getProducts(),
-      this.getHolidays(),
-      isCustomer ? Promise.resolve([]) : this.getAttendance(),
-      isCustomer ? Promise.resolve([]) : this.getPayslips(),
-      this.getWarehouses()
+    let targetCollections: Set<string>;
+    if (Array.isArray(options?.collections) && options.collections.length > 0) {
+      targetCollections = new Set(
+        options.collections.map(c => String(c || '').trim().toLowerCase()).filter(c => ALL_COLLECTIONS.includes(c))
+      );
+    } else if (options?.scope === 'core') {
+      targetCollections = new Set(
+        isCustomer
+          ? ['settings', 'acl_config', 'notifications', 'customers', 'projects']
+          : ['settings', 'acl_config', 'notifications']
+      );
+    } else {
+      targetCollections = new Set(ALL_COLLECTIONS);
+    }
+
+    const CUSTOMER_SCOPED_COLLECTIONS = new Set([
+      'customers',
+      'projects',
+      'payments',
+      'quotations',
+      'surveys',
+      'boms',
+      'service_tickets',
+      'amc_contracts',
+      'sales_invoices',
+      'notifications'
     ]);
+    const needsCustomerContext =
+      isCustomer && Array.from(targetCollections).some(c => CUSTOMER_SCOPED_COLLECTIONS.has(c));
 
-    const [
-      leads,
-      employees,
-      expenses,
-      vendors,
-      purchase_orders,
-      salesInvoicesRaw,
-      stock_movements,
-      stock_audits
-    ] = await Promise.all([
-      isCustomer ? Promise.resolve([]) : this.getLeads(),
-      isCustomer ? Promise.resolve([]) : this.getEmployees(),
-      isCustomer ? Promise.resolve([]) : this.getExpenses(),
-      isCustomer ? Promise.resolve([]) : this.getVendors(),
-      isCustomer ? Promise.resolve([]) : this.getPurchaseOrders(),
-      this.getSalesInvoices(),
-      isCustomer ? Promise.resolve([]) : this.getStockMovements(),
-      isCustomer ? Promise.resolve([]) : this.getStockAudits()
-    ]);
+    const need = (name: string) => targetCollections.has(name);
 
-    const [
-      product_packages,
-      vendor_sales_invoices,
-      sales_returns,
-      purchase_returns,
-      users,
-      acl_audit_logs
-    ] = await Promise.all([
-      isCustomer ? Promise.resolve([]) : this.getProductPackages().catch(() => []),
-      isAdminRole ? this.getVendorSalesInvoices() : Promise.resolve([]),
-      isCustomer ? Promise.resolve([]) : this.getSalesReturns().catch(() => []),
-      isCustomer ? Promise.resolve([]) : this.getPurchaseReturns().catch(() => []),
-      isCustomer ? Promise.resolve([]) : this.getUsers(),
-      isCustomer ? Promise.resolve([]) : this.getAclAuditLogs()
-    ]);
+    const fetchers: Record<string, () => Promise<any>> = {
+      customers: () => this.getCustomers(),
+      leads: () => (isCustomer ? Promise.resolve([]) : this.getLeads()),
+      projects: () => this.getProjects({ summary: summaryProjects }),
+      employees: () => (isCustomer ? Promise.resolve([]) : this.getEmployees()),
+      payments: () => this.getPayments(),
+      expenses: () => (isCustomer ? Promise.resolve([]) : this.getExpenses()),
+      products: () => this.getProducts(),
+      product_packages: () => (isCustomer ? Promise.resolve([]) : this.getProductPackages().catch(() => [])),
+      vendors: () => (isCustomer ? Promise.resolve([]) : this.getVendors()),
+      purchase_orders: () => (isCustomer ? Promise.resolve([]) : this.getPurchaseOrders()),
+      sales_invoices: () => this.getSalesInvoices(),
+      vendor_sales_invoices: () => (isAdminRole ? this.getVendorSalesInvoices() : Promise.resolve([])),
+      sales_returns: () => (isCustomer ? Promise.resolve([]) : this.getSalesReturns().catch(() => [])),
+      purchase_returns: () => (isCustomer ? Promise.resolve([]) : this.getPurchaseReturns().catch(() => [])),
+      attendance: () => (isCustomer ? Promise.resolve([]) : this.getAttendance()),
+      payslips: () => (isCustomer ? Promise.resolve([]) : this.getPayslips()),
+      holidays: () => this.getHolidays(),
+      quotations: () => this.getQuotations(),
+      surveys: () => this.getSurveys(),
+      boms: () => this.getBOMs(),
+      warehouses: () => this.getWarehouses(),
+      stock_movements: () => (isCustomer ? Promise.resolve([]) : this.getStockMovements()),
+      stock_audits: () => (isCustomer ? Promise.resolve([]) : this.getStockAudits()),
+      service_tickets: () => this.getServiceTickets(),
+      amc_contracts: () => this.getAMCContracts(),
+      notifications: () => this.getNotifications(),
+      users: () => (isCustomer ? Promise.resolve([]) : this.getUsers()),
+      settings: () => this.getSettings(),
+      acl_config: () => this.getAclConfig(),
+      acl_audit_logs: () => (isCustomer || !isAdminRole ? Promise.resolve([]) : this.getAclAuditLogs())
+    };
 
-    let customers = customersRaw;
-    let projects = projectsRaw;
-    let payments = paymentsRaw;
-    let quotations = quotationsRaw;
-    let surveys = surveysRaw;
-    let boms = bomsRaw;
-    let service_tickets = serviceTicketsRaw;
-    let amc_contracts = amcContractsRaw;
-    let sales_invoices = salesInvoicesRaw;
-    let notifications = notificationsRaw;
+    const keysToFetch = new Set<string>(Array.from(targetCollections));
+    if (needsCustomerContext) {
+      keysToFetch.add('customers');
+      keysToFetch.add('projects');
+    }
 
-    if (isCustomer) {
+    // Execute requested fetchers in bounded waves (<=8 concurrent queries) to avoid exhausting pool connections
+    const orderedKeys = Array.from(keysToFetch).filter(k => Boolean(fetchers[k]));
+    const rawResults: Record<string, any> = {};
+    const WAVE_SIZE = 8;
+    for (let i = 0; i < orderedKeys.length; i += WAVE_SIZE) {
+      const batch = orderedKeys.slice(i, i + WAVE_SIZE);
+      const batchValues = await Promise.all(batch.map(k => fetchers[k]()));
+      batch.forEach((k, idx) => {
+        rawResults[k] = batchValues[idx];
+      });
+    }
+
+    if (isCustomer && needsCustomerContext) {
       const actorCustId = String(actor?.customerId || actor?.linkedEntityId || '').trim();
       const actorEmail = String(actor?.email || '').trim().toLowerCase();
       const actorUserId = String(actor?.id || '').trim();
+
+      const customersRaw = Array.isArray(rawResults.customers) ? rawResults.customers : [];
+      const projectsRaw = Array.isArray(rawResults.projects) ? rawResults.projects : [];
 
       const matchedCustomers = customersRaw.filter((c: any) => {
         if (actorCustId && String(c.id || '').trim() === actorCustId) return true;
@@ -15066,10 +15168,9 @@ class MySqlDatabaseManager {
         return Boolean(cid && ownedCustomerIds.has(cid));
       };
 
-      customers = matchedCustomers;
-      projects = projectsRaw.filter(matchesCustomer);
+      const ownedProjects = projectsRaw.filter(matchesCustomer);
       const ownedProjectIds = new Set<string>(
-        projects.map((p: any) => String(p.id || '').trim()).filter(Boolean)
+        ownedProjects.map((p: any) => String(p.id || '').trim()).filter(Boolean)
       );
 
       const matchesCustOrProj = (rec: any) => {
@@ -15078,52 +15179,31 @@ class MySqlDatabaseManager {
         return Boolean(pid && ownedProjectIds.has(pid));
       };
 
-      payments = paymentsRaw.filter(matchesCustOrProj);
-      quotations = quotationsRaw.filter(matchesCustOrProj);
-      surveys = surveysRaw.filter(matchesCustOrProj);
-      boms = bomsRaw.filter(matchesCustOrProj);
-      service_tickets = serviceTicketsRaw.filter(matchesCustOrProj);
-      amc_contracts = amcContractsRaw.filter(matchesCustOrProj);
-      sales_invoices = salesInvoicesRaw.filter(matchesCustOrProj);
-      notifications = notificationsRaw.filter((n: any) => {
-        const uid = String(n?.userId || n?.user_id || '').trim();
-        if (actorUserId && uid === actorUserId) return true;
-        return matchesCustOrProj(n);
-      });
+      if (need('customers')) rawResults.customers = matchedCustomers;
+      if (need('projects')) rawResults.projects = ownedProjects;
+      if (need('payments')) rawResults.payments = (rawResults.payments || []).filter(matchesCustOrProj);
+      if (need('quotations')) rawResults.quotations = (rawResults.quotations || []).filter(matchesCustOrProj);
+      if (need('surveys')) rawResults.surveys = (rawResults.surveys || []).filter(matchesCustOrProj);
+      if (need('boms')) rawResults.boms = (rawResults.boms || []).filter(matchesCustOrProj);
+      if (need('service_tickets')) rawResults.service_tickets = (rawResults.service_tickets || []).filter(matchesCustOrProj);
+      if (need('amc_contracts')) rawResults.amc_contracts = (rawResults.amc_contracts || []).filter(matchesCustOrProj);
+      if (need('sales_invoices')) rawResults.sales_invoices = (rawResults.sales_invoices || []).filter(matchesCustOrProj);
+      if (need('notifications')) {
+        rawResults.notifications = (rawResults.notifications || []).filter((n: any) => {
+          const uid = String(n?.userId || n?.user_id || '').trim();
+          if (actorUserId && uid === actorUserId) return true;
+          return matchesCustOrProj(n);
+        });
+      }
     }
 
-    return {
-      customers,
-      leads,
-      projects,
-      employees,
-      payments,
-      expenses,
-      products,
-      product_packages,
-      vendors,
-      purchase_orders,
-      sales_invoices,
-      vendor_sales_invoices,
-      sales_returns,
-      purchase_returns,
-      attendance,
-      payslips,
-      holidays,
-      quotations,
-      surveys,
-      boms,
-      warehouses,
-      stock_movements,
-      stock_audits,
-      service_tickets,
-      amc_contracts,
-      notifications,
-      users,
-      settings,
-      acl_config,
-      acl_audit_logs
-    };
+    const result: Record<string, any> = {};
+    for (const k of ALL_COLLECTIONS) {
+      if (need(k)) {
+        result[k] = rawResults[k];
+      }
+    }
+    return result;
   }
 }
 

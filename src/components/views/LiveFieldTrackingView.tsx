@@ -3,6 +3,7 @@ import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { liveLocationService } from '../../services/liveLocationService';
 import { pusherService } from '../../services/pusherService';
+import { useModuleData } from '../../hooks/useModuleData';
 import {
   LiveEmployeeLocation,
   TrackingFilterOptions,
@@ -24,6 +25,7 @@ import {
 export const LiveFieldTrackingView: React.FC = () => {
   const { setActiveView } = useApp();
   const { canAccessModule } = useAuth();
+  useModuleData(['employees', 'projects']);
 
   const [locations, setLocations] = useState<LiveEmployeeLocation[]>(() =>
     liveLocationService.getLocations()

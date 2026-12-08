@@ -3,6 +3,7 @@ import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
 import { apiClient } from '../../services/apiClient';
+import { useModuleData } from '../../hooks/useModuleData';
 import { EligibleServiceTechnician, ServiceTicket, Priority } from '../../types/solar';
 import { StatusBadge, PriorityBadge } from '../common/StatusBadge';
 import { AssignTechnicianModal } from '../service/AssignTechnicianModal';
@@ -42,9 +43,10 @@ export const ServiceView: React.FC = () => {
 
   const isAdminUser =
     isAdmin || String(currentUser?.role || '').toUpperCase() === 'SUPER ADMIN';
+  const { revision } = useModuleData(['customers', 'projects', 'amc_contracts']);
 
-  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger]);
-  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger]);
+  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger, revision]);
+  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, revision]);
 
   const currentCustomer = useMemo(() => {
     if (isCustomer) {

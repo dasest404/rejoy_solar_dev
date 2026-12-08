@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { TodayAttendanceCard } from '../hrms/TodayAttendanceCard';
 import {
   Users,
@@ -20,9 +21,10 @@ import {
 export const HrDashboard: React.FC = () => {
   const { setActiveView, refreshTrigger, showToast } = useApp();
   const { currentUser } = useAuth();
+  const { revision } = useModuleData(['employees', 'attendance']);
 
-  const employees = useMemo(() => storageService.getEmployees(), [refreshTrigger]);
-  const attendance = useMemo(() => storageService.getAttendance(), [refreshTrigger]);
+  const employees = useMemo(() => storageService.getEmployees(), [refreshTrigger, revision]);
+  const attendance = useMemo(() => storageService.getAttendance(), [refreshTrigger, revision]);
   const todayStr = new Date().toISOString().slice(0, 10);
   const todayPresentCount = attendance.filter(a => a && (a.date === todayStr || (a as any).attendanceDate === todayStr) && a.status !== 'ABSENT').length;
 

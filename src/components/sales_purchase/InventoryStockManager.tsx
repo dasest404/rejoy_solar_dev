@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { ProductItem, StockMovement, Warehouse } from '../../types/solar';
 import { formatStockQty, getProductBaseUnit, roundStockInternal } from '../../utils/units';
 import {
@@ -53,9 +54,11 @@ export const InventoryStockManager: React.FC = () => {
   const [transferError, setTransferError] = useState('');
   const [isTransferring, setIsTransferring] = useState(false);
 
-  const products = useMemo(() => storageService.getProducts(), [refreshTrigger]);
-  const movements = useMemo(() => storageService.getStockMovements(), [refreshTrigger]);
-  const warehouses = useMemo(() => storageService.getWarehouses(), [refreshTrigger]);
+  const { revision } = useModuleData(['products', 'stock_movements', 'warehouses']);
+
+  const products = useMemo(() => storageService.getProducts(), [refreshTrigger, revision]);
+  const movements = useMemo(() => storageService.getStockMovements(), [refreshTrigger, revision]);
+  const warehouses = useMemo(() => storageService.getWarehouses(), [refreshTrigger, revision]);
   const defaultWarehouse = useMemo(() => storageService.getDefaultWarehouse(), [warehouses]);
 
   // Helper to get stock for a specific warehouse

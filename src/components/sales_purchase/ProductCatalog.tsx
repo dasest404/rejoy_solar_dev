@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { ProductItem, ProductUnitConversionItem, Vendor } from '../../types/solar';
 import { validateProduct, DuplicateRecordError } from '../../services/validation';
 import {
@@ -77,9 +78,11 @@ export const ProductCatalog: React.FC = () => {
   const [baseUnitFactor, setBaseUnitFactor] = useState<number>(1);
   const [confirmRelabelUnit, setConfirmRelabelUnit] = useState<boolean>(false);
 
-  const products = useMemo(() => storageService.getProducts(), [refreshTrigger]);
-  const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger]);
-  const warehouses = useMemo(() => storageService.getWarehouses(), [refreshTrigger]);
+  const { revision } = useModuleData(['products', 'product_packages', 'vendors', 'warehouses']);
+
+  const products = useMemo(() => storageService.getProducts(), [refreshTrigger, revision]);
+  const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger, revision]);
+  const warehouses = useMemo(() => storageService.getWarehouses(), [refreshTrigger, revision]);
 
   const presetCategories: string[] = [
     'Solar Panels',

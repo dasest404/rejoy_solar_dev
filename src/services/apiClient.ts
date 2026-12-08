@@ -220,13 +220,27 @@ class ApiClient {
     return json;
   }
 
-  // --- Master Bootstrap Data ---
-  async getBootstrapData(): Promise<Record<string, any>> {
+  // --- Master or Scoped Bootstrap Data ---
+  async getBootstrapData(options?: {
+    scope?: 'full' | 'core';
+    collections?: string[];
+    summary?: boolean;
+  }): Promise<Record<string, any>> {
     const requestId = this.generateRequestId();
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 25000);
+    const params = new URLSearchParams();
+    if (options?.scope) params.set('scope', options.scope);
+    if (options?.collections && options.collections.length > 0) {
+      params.set('collections', options.collections.join(','));
+    }
+    if (options?.summary) {
+      params.set('summary', '1');
+    }
+    const qs = params.toString();
+    const url = `${this.baseUrl}/bootstrap${qs ? `?${qs}` : ''}`;
     try {
-      const res = await this.request(`${this.baseUrl}/bootstrap`, {
+      const res = await this.request(url, {
         cache: 'no-store',
         headers: { 'X-Request-Id': requestId },
         signal: controller.signal
@@ -634,9 +648,15 @@ class ApiClient {
   }
 
   // --- Projects ---
-  async getProjects(): Promise<any[]> {
-    const res = await this.request(`${this.baseUrl}/projects`);
+  async getProjects(options?: { summary?: boolean }): Promise<any[]> {
+    const qs = options?.summary ? '?summary=1' : '';
+    const res = await this.request(`${this.baseUrl}/projects${qs}`);
     return (await this.handleResponse(res)) || [];
+  }
+
+  async getProjectById(id: string): Promise<any | null> {
+    const res = await this.request(`${this.baseUrl}/projects/${encodeURIComponent(id)}`);
+    return (await this.handleResponse(res)) || null;
   }
 
   async saveProject(proj: any): Promise<any> {

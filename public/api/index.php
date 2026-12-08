@@ -128,6 +128,7 @@ function loadEnvConfig() {
         'pass' => (string)(getenv('DB_PASS') !== false ? getenv('DB_PASS') : ($env['DB_PASS'] ?? '')),
         'name' => trim((string)(getenv('DB_NAME') ?: ($env['DB_NAME'] ?? ''))),
         'allowEmptyPassword' => strtolower(trim((string)(getenv('DB_ALLOW_EMPTY_PASSWORD') ?: ($env['DB_ALLOW_EMPTY_PASSWORD'] ?? '')))) === 'true',
+        'persistent' => strtolower(trim((string)(getenv('DB_PERSISTENT') ?: ($env['DB_PERSISTENT'] ?? 'false')))) === 'true',
         'allowedOrigins' => trim((string)(getenv('ALLOWED_ORIGINS') ?: ($env['ALLOWED_ORIGINS'] ?? ''))),
         'appEnv' => strtolower(trim((string)(getenv('APP_ENV') ?: getenv('NODE_ENV') ?: ($env['APP_ENV'] ?? ($env['NODE_ENV'] ?? 'production'))))),
         'emailEncryptionKey' => getenv('EMAIL_ENCRYPTION_KEY') ?: ($env['EMAIL_ENCRYPTION_KEY'] ?? ''),
@@ -257,7 +258,8 @@ function getDbConnection($config) {
                 PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
                 PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
                 PDO::ATTR_EMULATE_PREPARES => false,
-                PDO::ATTR_TIMEOUT => 4
+                PDO::ATTR_TIMEOUT => 4,
+                PDO::ATTR_PERSISTENT => !empty($config['persistent'])
             ];
             if (defined('PDO::MYSQL_ATTR_MULTI_STATEMENTS')) {
                 $options[PDO::MYSQL_ATTR_MULTI_STATEMENTS] = true;
@@ -1252,10 +1254,35 @@ function ensureRequiredTables($pdo, $force = false) {
             ['solar_purchase_orders', 'idx_po_date', '`po_date`'],
             ['solar_purchase_orders', 'idx_po_created', '`created_at`'],
             ['solar_attendance', 'idx_att_date', '`attendance_date`'],
+            ['solar_attendance', 'idx_att_emp_date', '`employee_id`, `attendance_date`'],
+            ['solar_leaves', 'idx_leaves_emp_status', '`employee_id`, `status`'],
             ['solar_stock_movements', 'idx_sm_ts', '`timestamp`'],
             ['solar_service_tickets', 'idx_st_created', '`created_at`'],
+            ['solar_service_tickets', 'idx_st_customer', '`customer_id`'],
+            ['solar_service_tickets', 'idx_st_project', '`project_id`'],
+            ['solar_service_ticket_history', 'idx_sth_ticket_created', '`ticket_record_id`, `created_at`'],
+            ['solar_notifications', 'idx_notif_created', '`created_at`'],
+            ['solar_notifications', 'idx_notif_user', '`user_id`'],
+            ['solar_boms', 'idx_boms_customer_proj', '`customer_id`, `project_id`'],
+            ['solar_boms', 'idx_boms_created', '`created_at`'],
+            ['solar_quotations', 'idx_quot_customer', '`customer_id`'],
+            ['solar_site_surveys', 'idx_surveys_proj', '`project_id`'],
+            ['solar_site_surveys', 'idx_surveys_created', '`created_at`'],
+            ['solar_amc_contracts', 'idx_amc_customer', '`customer_id`'],
+            ['solar_sales_invoices', 'idx_si_customer', '`customer_id`'],
+            ['solar_vendor_sales_invoices', 'idx_vsi_date', '`invoice_date`'],
+            ['solar_vendor_sales_invoices', 'idx_vsi_created', '`created_at`'],
+            ['solar_vendor_sales_invoice_items', 'idx_vsii_invoice', '`invoice_id`'],
+            ['solar_vendor_sales_payments', 'idx_vsip_invoice', '`invoice_id`'],
+            ['solar_employee_documents', 'idx_empdoc_emp', '`employee_id`, `uploaded_at`'],
+            ['solar_product_package_items', 'idx_pkgitem_pkg', '`package_id`, `line_order`'],
+            ['solar_sales_return_items', 'idx_sri_return', '`sales_return_id`'],
+            ['solar_purchase_return_items', 'idx_pri_return', '`purchase_return_id`'],
             ['solar_acc_journal_entries', 'idx_je_created', '`created_at`'],
+            ['solar_acc_journal_entries', 'idx_je_date_created', '`entry_date`, `created_at`'],
+            ['solar_acc_journal_lines', 'idx_jl_journal_order', '`journal_id`, `line_order`'],
             ['solar_acc_vendor_bills', 'idx_vb_date', '`bill_date`'],
+            ['solar_acc_vendor_payments', 'idx_vp_date', '`payment_date`'],
         ];
         $dbName = $dbConfig['name'] ?? '';
         $statStmt = $pdo->prepare("SELECT LOWER(TABLE_NAME) AS tbl, LOWER(INDEX_NAME) AS idx FROM INFORMATION_SCHEMA.STATISTICS WHERE TABLE_SCHEMA = ?");
@@ -11987,18 +12014,69 @@ if ($method === 'POST' && in_array($cleanPath, ['/sync/push', '/sync/push/'])) {
     }
 }
 
-// GET /api/bootstrap - Master State Hydration (Transforms MySQL Snake_Case into Model CamelCase)
+// GET /api/bootstrap - Master or Scoped State Hydration (Transforms MySQL Snake_Case into Model CamelCase)
 if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
     $pdo = getDbConnection($dbConfig);
     ensureRequiredTables($pdo);
     $bootActor = requireAuthUserPhp($pdo);
     $isCustomerBoot = isCustomerUserPhp($bootActor);
-    $bootCustomerScope = $isCustomerBoot ? getCustomerScopeContextPhp($pdo, $bootActor) : null;
+    $bootRoleUpper = strtoupper(trim((string)($bootActor['role'] ?? '')));
+    $isAdminBoot = in_array($bootRoleUpper, ['ADMIN', 'SUPER ADMIN'], true);
+
+    $allBootCollections = [
+        'customers', 'leads', 'projects', 'employees', 'payments', 'expenses',
+        'products', 'product_packages', 'vendors', 'purchase_orders', 'sales_invoices',
+        'vendor_sales_invoices', 'sales_returns', 'purchase_returns', 'attendance',
+        'payslips', 'holidays', 'quotations', 'surveys', 'boms', 'warehouses',
+        'stock_movements', 'stock_audits', 'service_tickets', 'amc_contracts',
+        'notifications', 'users', 'settings', 'acl_config', 'acl_audit_logs'
+    ];
+    $scopeParam = strtolower(trim((string)($_GET['scope'] ?? 'full')));
+    $bootScope = ($scopeParam === 'core') ? 'core' : 'full';
+    $rawColsParam = trim((string)($_GET['collections'] ?? ''));
+    $summaryBoot = in_array(strtolower(trim((string)($_GET['summary'] ?? ''))), ['1', 'true'], true) || ($bootScope === 'core');
+
+    $targetBootCols = [];
+    if ($rawColsParam !== '') {
+        foreach (explode(',', $rawColsParam) as $part) {
+            $colName = strtolower(trim($part));
+            if (in_array($colName, $allBootCollections, true)) {
+                $targetBootCols[$colName] = true;
+            }
+        }
+        $bootScopeLabel = 'selective';
+    } elseif ($bootScope === 'core') {
+        $coreCols = $isCustomerBoot
+            ? ['settings', 'acl_config', 'notifications', 'customers', 'projects']
+            : ['settings', 'acl_config', 'notifications'];
+        foreach ($coreCols as $c) {
+            $targetBootCols[$c] = true;
+        }
+        $bootScopeLabel = 'core';
+    } else {
+        foreach ($allBootCollections as $c) {
+            $targetBootCols[$c] = true;
+        }
+        $bootScopeLabel = 'full';
+    }
+
+    $customerScopedList = ['customers', 'projects', 'payments', 'quotations', 'surveys', 'boms', 'service_tickets', 'amc_contracts', 'sales_invoices', 'notifications'];
+    $needsCustomerScope = false;
+    if ($isCustomerBoot) {
+        foreach ($customerScopedList as $scCol) {
+            if (isset($targetBootCols[$scCol])) {
+                $needsCustomerScope = true;
+                break;
+            }
+        }
+    }
+    $bootCustomerScope = $needsCustomerScope ? getCustomerScopeContextPhp($pdo, $bootActor) : null;
 
     $data = [];
     $bootstrapErrors = [];
 
     // 1. Customers
+    if (isset($targetBootCols['customers'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_customers` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -12011,8 +12089,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         }
         $data['customers'] = $custList;
     } catch (Exception $e) { $bootstrapErrors[] = 'customers: ' . $e->getMessage(); }
+    }
 
     // 2. Leads
+    if (isset($targetBootCols['leads'])) {
     if ($isCustomerBoot) {
         $data['leads'] = [];
     } else {
@@ -12042,85 +12122,22 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'leads: ' . $e->getMessage(); }
     }
+    }
 
-    // 3. Project Stages Map
-    $stagesByProject = [];
+    // 3 & 4. Projects (uses summary projection when summary=1 or scope=core)
+    if (isset($targetBootCols['projects'])) {
     try {
-        $sStmt = $pdo->query('SELECT * FROM `solar_project_stages` ORDER BY `stage_order` ASC');
-        while ($s = $sStmt->fetch()) {
-            $pId = $s['project_id'];
-            if (!isset($stagesByProject[$pId])) $stagesByProject[$pId] = [];
-            $stagesByProject[$pId][] = [
-                'id' => $s['id'],
-                'stageKey' => $s['stage_key'],
-                'title' => $s['title'],
-                'order' => intval($s['stage_order']),
-                'department' => $s['department'],
-                'assignedRole' => $s['assigned_role'],
-                'assignedEmployeeId' => $s['assigned_employee_id'] ?? '',
-                'assignedEmployeeName' => $s['assigned_employee_name'] ?? '',
-                'assignedToName' => $s['assigned_employee_name'] ?? '',
-                'status' => $s['status'] ?? 'NOT STARTED',
-                'priority' => $s['priority'] ?? 'MEDIUM',
-                'startDate' => $s['start_date'],
-                'dueDate' => $s['due_date'],
-                'completedDate' => $s['completed_date'],
-                'checklist' => json_decode($s['checklist_json'] ?? '[]', true) ?: [],
-                'photos' => json_decode($s['photos_json'] ?? '[]', true) ?: [],
-                'documents' => json_decode($s['documents_json'] ?? '[]', true) ?: [],
-                'gpsLocation' => json_decode($s['gps_location_json'] ?? 'null', true),
-                'notes' => $s['notes'] ?? '',
-                'approvedBy' => $s['approved_by'] ?? '',
-                'rejectionReason' => $s['rejection_reason'] ?? '',
-                'activities' => []
-            ];
-        }
-    } catch (Exception $e) { $bootstrapErrors[] = 'project_stages: ' . $e->getMessage(); }
-
-    // 4. Projects
-    try {
-        $stmt = $pdo->query('SELECT * FROM `solar_projects` ORDER BY `created_at` DESC');
-        $rows = $stmt->fetchAll();
-        $data['projects'] = array_map(function ($r) use ($stagesByProject) {
-            $assignments = json_decode($r['assignments_json'] ?? '[]', true) ?: [];
-            return [
-                'id' => $r['id'],
-                'projectCode' => $r['project_code'],
-                'customerId' => $r['customer_id'],
-                'customerName' => $r['customer_name'],
-                'title' => $r['title'],
-                'capacityKw' => floatval($r['capacity_kw'] ?? 0),
-                'totalValue' => floatval($r['total_value'] ?? 0),
-                'receivedInflow' => (isset($r['received_inflow']) && $r['received_inflow'] !== null) ? floatval($r['received_inflow']) : null,
-                'status' => $r['status'] ?? 'PLANNING',
-                'currentStageKey' => $r['current_stage_key'] ?? 'site_survey',
-                'completionPercentage' => intval($r['completion_percentage'] ?? 0),
-                'progressPercentage' => intval($r['completion_percentage'] ?? 0),
-                'projectManagerId' => $r['project_manager_id'] ?? '',
-                'projectManagerName' => $r['project_manager_name'] ?? '',
-                'siteAddress' => $r['site_address'] ?? '',
-                'city' => $r['city'] ?? 'Ahmedabad',
-                'location' => !empty($r['city']) ? $r['city'] : ($r['site_address'] ?? ''),
-                'inverterModel' => $r['inverter_model'] ?? '',
-                'panelModel' => $r['panel_model'] ?? '',
-                'structureType' => $r['structure_type'] ?? 'Elevated GI Structure',
-                'startDate' => $r['start_date'],
-                'expectedCompletionDate' => $r['expected_completion_date'],
-                'notes' => $r['notes'] ?? '',
-                'assignedUsers' => $assignments,
-                'stages' => $stagesByProject[$r['id']] ?? [],
-                'createdAt' => $r['created_at'],
-                'updatedAt' => $r['updated_at']
-            ];
-        }, $rows ?: []);
+        $data['projects'] = getProjectsListPhp($pdo, null, $summaryBoot);
         if ($isCustomerBoot && $bootCustomerScope) {
             $data['projects'] = array_values(array_filter($data['projects'], function ($p) use ($bootCustomerScope) {
                 return recordMatchesCustomerScopePhp($p, $bootCustomerScope);
             }));
         }
     } catch (Exception $e) { $bootstrapErrors[] = 'projects: ' . $e->getMessage(); }
+    }
 
     // 5. Employees
+    if (isset($targetBootCols['employees'])) {
     if ($isCustomerBoot) {
         $data['employees'] = [];
     } else {
@@ -12135,9 +12152,9 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             if (!empty($er['email'])) $existingEmpEmails[strtolower($er['email'])] = true;
         }
 
-        // Merge users who are staff members from solar_users
+        // Merge users who are staff members from solar_users (explicit safe column projection)
         try {
-            $uStmt = $pdo->query("SELECT * FROM `solar_users` WHERE `role` != 'Customer'");
+            $uStmt = $pdo->query("SELECT `id`, `name`, `email`, `role`, `phone`, `department`, `designation`, `employee_id`, `is_field_worker`, `status`, `created_at` FROM `solar_users` WHERE `role` != 'Customer'");
             while ($u = $uStmt->fetch()) {
                 $uEmail = strtolower($u['email'] ?? '');
                 if (empty($existingEmpIds[$u['id']]) && (empty($uEmail) || empty($existingEmpEmails[$uEmail]))) {
@@ -12229,8 +12246,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'employees: ' . $e->getMessage(); }
     }
+    }
 
     // 6. Payments
+    if (isset($targetBootCols['payments'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_payments` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -12264,8 +12283,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             }));
         }
     } catch (Exception $e) { $bootstrapErrors[] = 'payments: ' . $e->getMessage(); }
+    }
 
     // 7. Expenses
+    if (isset($targetBootCols['expenses'])) {
     if ($isCustomerBoot) {
         $data['expenses'] = [];
     } else {
@@ -12307,27 +12328,38 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'expenses: ' . $e->getMessage(); }
     }
+    }
 
     // 8. Products
+    if (isset($targetBootCols['products'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_products` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
         $data['products'] = array_map('mapProductRowPhp', $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'products: ' . $e->getMessage(); }
+    }
 
-    // 9. Vendors & 10. Purchase Orders
+    // 9. Vendors
+    if (isset($targetBootCols['vendors'])) {
     if ($isCustomerBoot) {
         $data['vendors'] = [];
-        $data['purchase_orders'] = [];
     } else {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_vendors` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
         $data['vendors'] = array_map('mapVendorRowPhp', $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'vendors: ' . $e->getMessage(); }
+    }
+    }
 
     // 10. Purchase Orders
-    $bankNameMapBoot = getBankAccountNameMapPhp($pdo);
+    $bankNameMapBoot = (isset($targetBootCols['purchase_orders']) || isset($targetBootCols['sales_invoices']))
+        ? getBankAccountNameMapPhp($pdo)
+        : [];
+    if (isset($targetBootCols['purchase_orders'])) {
+    if ($isCustomerBoot) {
+        $data['purchase_orders'] = [];
+    } else {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_purchase_orders` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -12390,8 +12422,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'purchase_orders: ' . $e->getMessage(); }
     }
+    }
 
     // 11. BOMs
+    if (isset($targetBootCols['boms'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_boms` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -12403,8 +12437,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         }
         $data['boms'] = $bomList;
     } catch (Exception $e) { $bootstrapErrors[] = 'boms: ' . $e->getMessage(); }
+    }
 
     // 12. Sales Invoices
+    if (isset($targetBootCols['sales_invoices'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_sales_invoices` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -12479,8 +12515,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             }));
         }
     } catch (Exception $e) { $bootstrapErrors[] = 'sales_invoices: ' . $e->getMessage(); }
+    }
 
     // 13. Attendance
+    if (isset($targetBootCols['attendance'])) {
     if ($isCustomerBoot) {
         $data['attendance'] = [];
     } else {
@@ -12523,8 +12561,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'attendance: ' . $e->getMessage(); }
     }
+    }
 
     // 14. Payslips
+    if (isset($targetBootCols['payslips'])) {
     if ($isCustomerBoot) {
         $data['payslips'] = [];
     } else {
@@ -12575,8 +12615,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'payslips: ' . $e->getMessage(); }
     }
+    }
 
     // 15. Holidays
+    if (isset($targetBootCols['holidays'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_holidays` ORDER BY `holiday_date` ASC');
         $rows = $stmt->fetchAll();
@@ -12592,8 +12634,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             ];
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'holidays: ' . $e->getMessage(); }
+    }
 
     // 16. Quotations
+    if (isset($targetBootCols['quotations'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_quotations` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -12632,8 +12676,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             }));
         }
     } catch (Exception $e) { $bootstrapErrors[] = 'quotations: ' . $e->getMessage(); }
+    }
 
     // 17. Surveys
+    if (isset($targetBootCols['surveys'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_site_surveys` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -12679,8 +12725,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             }));
         }
     } catch (Exception $e) { $bootstrapErrors[] = 'surveys: ' . $e->getMessage(); }
+    }
 
     // 18. Warehouses
+    if (isset($targetBootCols['warehouses'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_warehouses` ORDER BY `is_default` DESC, `created_at` ASC');
         $rows = $stmt->fetchAll();
@@ -12712,11 +12760,12 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             ];
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'warehouses: ' . $e->getMessage(); }
+    }
 
-    // 19. Stock Movements & 20. Stock Audits
+    // 19. Stock Movements
+    if (isset($targetBootCols['stock_movements'])) {
     if ($isCustomerBoot) {
         $data['stock_movements'] = [];
-        $data['stock_audits'] = [];
     } else {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_stock_movements` ORDER BY `timestamp` DESC LIMIT 200');
@@ -12750,8 +12799,14 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             ];
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'stock_movements: ' . $e->getMessage(); }
+    }
+    }
 
     // 20. Stock Audits
+    if (isset($targetBootCols['stock_audits'])) {
+    if ($isCustomerBoot) {
+        $data['stock_audits'] = [];
+    } else {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_stock_audits` ORDER BY `audit_date` DESC, `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -12778,8 +12833,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'stock_audits: ' . $e->getMessage(); }
     }
+    }
 
     // 21. Service Tickets
+    if (isset($targetBootCols['service_tickets'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_service_tickets` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -12801,8 +12858,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             }));
         }
     } catch (Exception $e) { $bootstrapErrors[] = 'service_tickets: ' . $e->getMessage(); }
+    }
 
     // 22. AMC Contracts
+    if (isset($targetBootCols['amc_contracts'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_amc_contracts` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
@@ -12831,8 +12890,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             }));
         }
     } catch (Exception $e) { $bootstrapErrors[] = 'amc_contracts: ' . $e->getMessage(); }
+    }
 
     // 23. Notifications
+    if (isset($targetBootCols['notifications'])) {
     try {
         $stmt = $pdo->query('SELECT * FROM `solar_notifications` ORDER BY `created_at` DESC LIMIT 100');
         $rows = $stmt->fetchAll();
@@ -12861,8 +12922,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             }));
         }
     } catch (Exception $e) { $bootstrapErrors[] = 'notifications: ' . $e->getMessage(); }
+    }
 
     // 24. Users
+    if (isset($targetBootCols['users'])) {
     if ($isCustomerBoot) {
         $data['users'] = [];
     } else {
@@ -12886,8 +12949,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'users: ' . $e->getMessage(); }
     }
+    }
 
     // 25. Settings
+    if (isset($targetBootCols['settings'])) {
     try {
         $stmt = $pdo->query("SELECT `setting_value` FROM `solar_system_settings` WHERE `setting_key` = 'global_settings' LIMIT 1");
         $row = $stmt->fetch();
@@ -12905,8 +12970,10 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             ];
         }
     } catch (Exception $e) { $bootstrapErrors[] = 'settings: ' . $e->getMessage(); }
+    }
 
     // 26. ACL Config
+    if (isset($targetBootCols['acl_config'])) {
     try {
         $stmt = $pdo->query("SELECT `config_json` FROM `solar_acl_config` WHERE `id` = 'master_acl_config' LIMIT 1");
         $row = $stmt->fetch();
@@ -12917,9 +12984,11 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
             $data['acl_config'] = [];
         }
     } catch (Exception $e) { $bootstrapErrors[] = 'acl_config: ' . $e->getMessage(); }
+    }
 
     // 27. ACL Audit Logs
-    if ($isCustomerBoot) {
+    if (isset($targetBootCols['acl_audit_logs'])) {
+    if ($isCustomerBoot || !$isAdminBoot) {
         $data['acl_audit_logs'] = [];
     } else {
     try {
@@ -12939,32 +13008,37 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         }, $rows ?: []);
     } catch (Exception $e) { $bootstrapErrors[] = 'acl_audit_logs: ' . $e->getMessage(); }
     }
+    }
 
-    // 28. Vendor Sales Invoices (Admin / Super Admin Only) + Sales/Purchase Returns
+    // 28. Vendor Sales Invoices (Admin / Super Admin Only) + Product Packages + Sales/Purchase Returns
+    $needVsi = isset($targetBootCols['vendor_sales_invoices']);
+    $needPkgs = isset($targetBootCols['product_packages']);
+    $needSalesRet = isset($targetBootCols['sales_returns']);
+    $needPurchRet = isset($targetBootCols['purchase_returns']);
+    if ($needVsi || $needPkgs || $needSalesRet || $needPurchRet) {
     try {
-        $bootUser = $bootActor;
-        $bootRole = strtoupper(trim((string)($bootUser['role'] ?? '')));
-        if ($bootUser && in_array($bootRole, ['ADMIN', 'SUPER ADMIN'], true)) {
-            $data['vendor_sales_invoices'] = getVendorSalesInvoicesPhp($pdo);
-        } else {
-            $data['vendor_sales_invoices'] = [];
+        if ($needVsi) {
+            $data['vendor_sales_invoices'] = ($bootActor && $isAdminBoot) ? getVendorSalesInvoicesPhp($pdo) : [];
         }
-        if ($bootUser && !$isCustomerBoot) {
-            require_once __DIR__ . '/accounting.php';
-            $data['product_packages'] = getProductPackagesPhp($pdo);
-            $data['sales_returns'] = accGetSalesReturnsPhp($pdo);
-            $data['purchase_returns'] = accGetPurchaseReturnsPhp($pdo);
-        } else {
-            $data['product_packages'] = [];
-            $data['sales_returns'] = [];
-            $data['purchase_returns'] = [];
+        if ($needPkgs || $needSalesRet || $needPurchRet) {
+            if ($bootActor && !$isCustomerBoot) {
+                require_once __DIR__ . '/accounting.php';
+                if ($needPkgs) $data['product_packages'] = getProductPackagesPhp($pdo);
+                if ($needSalesRet) $data['sales_returns'] = accGetSalesReturnsPhp($pdo);
+                if ($needPurchRet) $data['purchase_returns'] = accGetPurchaseReturnsPhp($pdo);
+            } else {
+                if ($needPkgs) $data['product_packages'] = [];
+                if ($needSalesRet) $data['sales_returns'] = [];
+                if ($needPurchRet) $data['purchase_returns'] = [];
+            }
         }
     } catch (Exception $e) {
-        if (!isset($data['vendor_sales_invoices'])) $data['vendor_sales_invoices'] = [];
-        if (!isset($data['product_packages'])) $data['product_packages'] = [];
-        if (!isset($data['sales_returns'])) $data['sales_returns'] = [];
-        if (!isset($data['purchase_returns'])) $data['purchase_returns'] = [];
+        if ($needVsi && !isset($data['vendor_sales_invoices'])) $data['vendor_sales_invoices'] = [];
+        if ($needPkgs && !isset($data['product_packages'])) $data['product_packages'] = [];
+        if ($needSalesRet && !isset($data['sales_returns'])) $data['sales_returns'] = [];
+        if ($needPurchRet && !isset($data['purchase_returns'])) $data['purchase_returns'] = [];
         error_log('Notice hydrating vendor_sales_invoices / returns in bootstrap: ' . $e->getMessage());
+    }
     }
 
     if (!empty($bootstrapErrors)) {
@@ -12982,10 +13056,12 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
 
     $durationMs = round((microtime(true) - $reqStartedAt) * 1000, 1);
     header("X-Response-Time: {$durationMs}ms");
+    header('Cache-Control: no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
     http_response_code(200);
     echo json_encode([
         'success' => true,
         'requestId' => $requestId,
+        'scope' => $bootScopeLabel,
         'timestamp' => date('c'),
         'durationMs' => $durationMs,
         'data' => $data
@@ -16761,18 +16837,21 @@ if (preg_match('#^/expenses/([^/]+)/?$#', $cleanPath, $matches)) {
 
 // Helpers: Projects, Control Center & Payments REST mapping
 
-function getProjectsListPhp($pdo, $projectIdFilter = null) {
+function getProjectsListPhp($pdo, $projectIdFilter = null, $summaryOnly = false) {
     $stagesByProject = [];
+    $stageCols = $summaryOnly
+        ? '`id`, `project_id`, `stage_key`, `title`, `stage_order`, `department`, `assigned_role`, `assigned_employee_id`, `assigned_employee_name`, `status`, `priority`, `start_date`, `due_date`, `completed_date`, `checklist_json`, `notes`, `approved_by`, `rejection_reason`'
+        : '*';
     if ($projectIdFilter !== null) {
-        $sStmt = $pdo->prepare('SELECT * FROM `solar_project_stages` WHERE `project_id` = ? ORDER BY `stage_order` ASC');
+        $sStmt = $pdo->prepare("SELECT {$stageCols} FROM `solar_project_stages` WHERE `project_id` = ? ORDER BY `stage_order` ASC");
         $sStmt->execute([$projectIdFilter]);
     } else {
-        $sStmt = $pdo->query('SELECT * FROM `solar_project_stages` ORDER BY `stage_order` ASC');
+        $sStmt = $pdo->query("SELECT {$stageCols} FROM `solar_project_stages` ORDER BY `stage_order` ASC");
     }
     while ($s = $sStmt->fetch(PDO::FETCH_ASSOC)) {
         $pId = $s['project_id'];
         if (!isset($stagesByProject[$pId])) $stagesByProject[$pId] = [];
-        $stagesByProject[$pId][] = [
+        $stageObj = [
             'id' => $s['id'],
             'stageKey' => $s['stage_key'],
             'title' => $s['title'],
@@ -16788,14 +16867,18 @@ function getProjectsListPhp($pdo, $projectIdFilter = null) {
             'dueDate' => $s['due_date'],
             'completedDate' => $s['completed_date'],
             'checklist' => json_decode($s['checklist_json'] ?? '[]', true) ?: [],
-            'photos' => json_decode($s['photos_json'] ?? '[]', true) ?: [],
-            'documents' => json_decode($s['documents_json'] ?? '[]', true) ?: [],
-            'gpsLocation' => json_decode($s['gps_location_json'] ?? 'null', true),
+            'photos' => $summaryOnly ? [] : (json_decode($s['photos_json'] ?? '[]', true) ?: []),
+            'documents' => $summaryOnly ? [] : (json_decode($s['documents_json'] ?? '[]', true) ?: []),
+            'gpsLocation' => $summaryOnly ? null : json_decode($s['gps_location_json'] ?? 'null', true),
             'notes' => $s['notes'] ?? '',
             'approvedBy' => $s['approved_by'] ?? '',
             'rejectionReason' => $s['rejection_reason'] ?? '',
             'activities' => []
         ];
+        if ($summaryOnly) {
+            $stageObj['isSummary'] = true;
+        }
+        $stagesByProject[$pId][] = $stageObj;
     }
 
     if ($projectIdFilter !== null) {
@@ -16805,9 +16888,9 @@ function getProjectsListPhp($pdo, $projectIdFilter = null) {
         $pStmt = $pdo->query('SELECT * FROM `solar_projects` ORDER BY `created_at` DESC');
     }
     $rows = $pStmt ? ($pStmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
-    return array_map(function ($r) use ($stagesByProject) {
+    return array_map(function ($r) use ($stagesByProject, $summaryOnly) {
         $assignments = json_decode($r['assignments_json'] ?? '[]', true) ?: [];
-        return [
+        $proj = [
             'id' => $r['id'],
             'projectCode' => $r['project_code'],
             'customerId' => $r['customer_id'],
@@ -16836,6 +16919,10 @@ function getProjectsListPhp($pdo, $projectIdFilter = null) {
             'createdAt' => $r['created_at'],
             'updatedAt' => $r['updated_at']
         ];
+        if ($summaryOnly) {
+            $proj['isSummary'] = true;
+        }
+        return $proj;
     }, $rows);
 }
 
@@ -17082,7 +17169,8 @@ if (in_array($cleanPath, ['/projects', '/projects/'], true)) {
     $actor = requireAuthUserPhp($pdo);
 
     if ($method === 'GET') {
-        $items = getProjectsListPhp($pdo);
+        $summaryOnly = in_array(strtolower(trim((string)($_GET['summary'] ?? ''))), ['1', 'true'], true);
+        $items = getProjectsListPhp($pdo, null, $summaryOnly);
         if (isCustomerUserPhp($actor)) {
             $scope = getCustomerScopeContextPhp($pdo, $actor);
             $items = array_values(array_filter($items, function ($p) use ($scope) {
@@ -18571,6 +18659,278 @@ if ($method === 'DELETE' && preg_match('#^/purchase-returns/([^/]+)/?$#', $clean
         echo json_encode(['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()]);
         exit;
     }
+}
+
+// Standalone GET Endpoints for Modular On-Demand Loading (Parity with Node apiRouter.ts)
+
+// GET /api/surveys
+if ($method === 'GET' && in_array($cleanPath, ['/surveys', '/surveys/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    $stmt = $pdo->query('SELECT * FROM `solar_site_surveys` ORDER BY `created_at` DESC');
+    $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+    $items = array_map(function ($r) {
+        return [
+            'id' => $r['id'],
+            'projectId' => $r['project_id'] ?? '',
+            'leadId' => $r['project_id'] ?? '',
+            'customerId' => $r['customer_id'] ?? '',
+            'engineerId' => $r['engineer_id'] ?? '',
+            'engineerName' => $r['engineer_name'],
+            'surveyDate' => $r['survey_date'],
+            'status' => $r['status'] ?? 'APPROVED',
+            'siteAddress' => $r['site_address'],
+            'address' => $r['site_address'],
+            'latitude' => !empty($r['latitude']) ? floatval($r['latitude']) : null,
+            'longitude' => !empty($r['longitude']) ? floatval($r['longitude']) : null,
+            'locationName' => $r['location_name'] ?? '',
+            'city' => $r['location_name'] ?? '',
+            'roofType' => $r['roof_type'] ?? 'RCC Flat',
+            'roofAreaSqft' => floatval($r['roof_area_sqft'] ?? 0),
+            'roofAreaSqFt' => floatval($r['roof_area_sqft'] ?? 0),
+            'shadowFreeAreaSqft' => floatval($r['shadow_free_area_sqft'] ?? 0),
+            'shadowFreeAreaSqFt' => floatval($r['shadow_free_area_sqft'] ?? 0),
+            'shadowObstacles' => $r['shadow_obstacles'] ?? '',
+            'electricityBillNumber' => $r['electricity_bill_number'] ?? '',
+            'monthlyAvgConsumption' => floatval($r['monthly_avg_consumption'] ?? 0),
+            'sanctionedLoadKw' => floatval($r['sanctioned_load_kw'] ?? 0),
+            'tariffRate' => floatval($r['tariff_rate'] ?? 0),
+            'existingStructureCondition' => $r['existing_structure_condition'] ?? '',
+            'recommendedCapacityKw' => floatval($r['recommended_capacity_kw'] ?? 0),
+            'proposedCapacityKw' => floatval($r['recommended_capacity_kw'] ?? 0),
+            'feasibilityScore' => $r['feasibility_score'] ?? 'GOOD',
+            'photos' => json_decode($r['photos_json'] ?? '[]', true) ?: [],
+            'notes' => $r['notes'] ?? '',
+            'reviewedBy' => $r['reviewed_by'] ?? '',
+            'createdAt' => $r['created_at']
+        ];
+    }, $rows);
+    if (isCustomerUserPhp($actor)) {
+        $scope = getCustomerScopeContextPhp($pdo, $actor);
+        $items = array_values(array_filter($items, function ($s) use ($scope) {
+            return recordMatchesCustomerScopePhp($s, $scope);
+        }));
+    }
+    http_response_code(200);
+    echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
+    exit;
+}
+
+// GET /api/warehouses
+if ($method === 'GET' && in_array($cleanPath, ['/warehouses', '/warehouses/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    requireAuthUserPhp($pdo);
+    $stmt = $pdo->query('SELECT * FROM `solar_warehouses` ORDER BY `is_default` DESC, `created_at` ASC');
+    $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+    $items = array_map(function ($r) {
+        $status = $r['status'] ?? (!empty($r['is_active']) ? 'ACTIVE' : 'INACTIVE');
+        $contactPerson = $r['manager_name'] ?? '';
+        $contactPhone = $r['manager_phone'] ?? '';
+        return [
+            'id' => $r['id'],
+            'name' => $r['name'],
+            'code' => $r['code'],
+            'address' => $r['address'] ?? '',
+            'city' => $r['city'] ?? '',
+            'state' => $r['state'] ?? '',
+            'pincode' => $r['pincode'] ?? '',
+            'contactPerson' => $contactPerson,
+            'contactPhone' => $contactPhone,
+            'managerName' => $contactPerson,
+            'managerPhone' => $contactPhone,
+            'email' => $r['email'] ?? '',
+            'gstNumber' => $r['gst_number'] ?? '',
+            'capacitySqFt' => floatval($r['capacity_sq_ft'] ?? 15000),
+            'isActive' => ($status === 'ACTIVE') || (bool)($r['is_active'] ?? 1),
+            'status' => $status,
+            'isDefault' => (bool)($r['is_default'] ?? 0),
+            'notes' => $r['notes'] ?? '',
+            'createdAt' => $r['created_at'],
+            'updatedAt' => $r['updated_at'] ?? $r['created_at']
+        ];
+    }, $rows);
+    http_response_code(200);
+    echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
+    exit;
+}
+
+// GET /api/stock-audits
+if ($method === 'GET' && in_array($cleanPath, ['/stock-audits', '/stock-audits/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Forbidden: Customers cannot view internal stock audits.']);
+        exit;
+    }
+    $stmt = $pdo->query('SELECT * FROM `solar_stock_audits` ORDER BY `audit_date` DESC, `created_at` DESC');
+    $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+    $items = array_map(function ($r) {
+        $itemsJson = json_decode($r['items_json'] ?? '[]', true) ?: [];
+        $disc = intval($r['discrepancies_count'] ?? 0);
+        return [
+            'id' => $r['id'],
+            'auditNumber' => $r['audit_number'],
+            'warehouseId' => $r['warehouse_id'],
+            'warehouseName' => $r['warehouse_name'],
+            'auditDate' => $r['audit_date'],
+            'auditedBy' => $r['auditor_name'],
+            'auditorName' => $r['auditor_name'],
+            'status' => $r['status'] ?? 'COMPLETED',
+            'itemsAudited' => intval($r['items_audited'] ?? count($itemsJson)),
+            'discrepanciesFound' => $disc,
+            'discrepanciesCount' => $disc,
+            'netAdjustmentValue' => floatval($r['net_adjustment_value'] ?? 0),
+            'items' => $itemsJson,
+            'notes' => $r['notes'] ?? '',
+            'createdAt' => $r['created_at']
+        ];
+    }, $rows);
+    http_response_code(200);
+    echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
+    exit;
+}
+
+// GET /api/amc-contracts
+if ($method === 'GET' && in_array($cleanPath, ['/amc-contracts', '/amc-contracts/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    $stmt = $pdo->query('SELECT * FROM `solar_amc_contracts` ORDER BY `created_at` DESC');
+    $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+    $items = array_map(function ($r) {
+        return [
+            'id' => $r['id'],
+            'amcCode' => $r['amc_code'],
+            'customerId' => $r['customer_id'],
+            'customerName' => $r['customer_name'],
+            'projectId' => $r['project_id'],
+            'projectTitle' => $r['project_title'],
+            'planName' => $r['plan_name'],
+            'startDate' => $r['start_date'],
+            'endDate' => $r['end_date'],
+            'renewalDate' => $r['renewal_date'],
+            'annualAmount' => floatval($r['annual_amount'] ?? 0),
+            'visitsCompleted' => intval($r['visits_completed'] ?? 0),
+            'totalVisits' => intval($r['total_visits'] ?? 4),
+            'status' => $r['status'] ?? 'ACTIVE',
+            'createdAt' => $r['created_at']
+        ];
+    }, $rows);
+    if (isCustomerUserPhp($actor)) {
+        $scope = getCustomerScopeContextPhp($pdo, $actor);
+        $items = array_values(array_filter($items, function ($a) use ($scope) {
+            return recordMatchesCustomerScopePhp($a, $scope);
+        }));
+    }
+    http_response_code(200);
+    echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
+    exit;
+}
+
+// GET /api/notifications
+if ($method === 'GET' && in_array($cleanPath, ['/notifications', '/notifications/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    $stmt = $pdo->query('SELECT * FROM `solar_notifications` ORDER BY `created_at` DESC LIMIT 100');
+    $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+    $items = array_map(function ($r) {
+        return [
+            'id' => $r['id'],
+            'userId' => $r['user_id'] ?? '',
+            'recipientId' => $r['user_id'] ?? '',
+            'title' => $r['title'],
+            'message' => $r['message'],
+            'type' => $r['type'] ?? 'INFO',
+            'isRead' => (bool)($r['is_read'] ?? 0),
+            'linkType' => $r['link_type'],
+            'linkId' => $r['link_id'],
+            'customerId' => $r['customer_id'],
+            'projectId' => $r['project_id'],
+            'createdAt' => $r['created_at']
+        ];
+    }, $rows);
+    if (isCustomerUserPhp($actor)) {
+        $scope = getCustomerScopeContextPhp($pdo, $actor);
+        $items = array_values(array_filter($items, function ($n) use ($scope) {
+            $uid = trim((string)($n['userId'] ?? ''));
+            if (!empty($scope['userId']) && $uid === $scope['userId']) return true;
+            return recordMatchesCustomerScopePhp($n, $scope);
+        }));
+    }
+    http_response_code(200);
+    echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
+    exit;
+}
+
+// GET /api/settings
+if ($method === 'GET' && in_array($cleanPath, ['/settings', '/settings/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    requireAuthUserPhp($pdo);
+    $stmt = $pdo->query("SELECT `setting_value` FROM `solar_system_settings` WHERE `setting_key` = 'global_settings' LIMIT 1");
+    $row = $stmt ? $stmt->fetch(PDO::FETCH_ASSOC) : null;
+    $settings = ($row && !empty($row['setting_value']))
+        ? (json_decode($row['setting_value'], true) ?: [])
+        : [
+            'companyName' => 'REJOY SOLAR POWER PVT. LTD',
+            'companyAddress' => 'PLOT NO- 14, STREET NO- 14B, PRAGATI NAGAR, RISALI BHILAI, Chhattisgarh 490006',
+            'companyPhone' => '+91 98250 12345',
+            'companyEmail' => 'rejoysolarpower@gmail.com',
+            'companyGst' => '22AAOCR0748K1Z5',
+            'currencySymbol' => '₹',
+            'taxRatePercent' => 18
+        ];
+    http_response_code(200);
+    echo json_encode(['success' => true, 'data' => $settings]);
+    exit;
+}
+
+// GET /api/acl/config
+if ($method === 'GET' && in_array($cleanPath, ['/acl/config', '/acl/config/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    requireAuthUserPhp($pdo);
+    $stmt = $pdo->query("SELECT `config_json` FROM `solar_acl_config` WHERE `id` = 'master_acl_config' LIMIT 1");
+    $row = $stmt ? $stmt->fetch(PDO::FETCH_ASSOC) : null;
+    $parsed = ($row && !empty($row['config_json'])) ? (json_decode($row['config_json'], true) ?: null) : null;
+    http_response_code(200);
+    echo json_encode(['success' => true, 'data' => $parsed ? [$parsed] : []]);
+    exit;
+}
+
+// GET /api/acl/audit-logs (Admin Only)
+if ($method === 'GET' && in_array($cleanPath, ['/acl/audit-logs', '/acl/audit-logs/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+    if (!in_array($roleUpper, ['ADMIN', 'SUPER ADMIN'], true)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'error' => 'Forbidden: Only Administrators can view ACL audit logs.']);
+        exit;
+    }
+    $stmt = $pdo->query('SELECT * FROM `solar_acl_audit_logs` ORDER BY `timestamp` DESC LIMIT 100');
+    $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+    $items = array_map(function ($r) {
+        return [
+            'id' => $r['id'],
+            'actorId' => $r['actor_id'],
+            'actorName' => $r['actor_name'],
+            'actorRole' => $r['actor_role'],
+            'action' => $r['action'],
+            'targetRole' => $r['target_role'] ?? '',
+            'details' => $r['details'],
+            'timestamp' => $r['timestamp']
+        ];
+    }, $rows);
+    http_response_code(200);
+    echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
+    exit;
 }
 
 // /api/accounting/* (Accounting & Finance Module)

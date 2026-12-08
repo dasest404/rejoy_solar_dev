@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { Lead, LeadStatus, Customer, Quotation } from '../../types/solar';
 import { StatusBadge } from '../common/StatusBadge';
 import { validateCustomer, DuplicateRecordError } from '../../services/validation';
@@ -191,10 +192,17 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
   const [previewQuotation, setPreviewQuotation] = useState<Quotation | null>(null);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
 
-  const leads = useMemo(() => storageService.getLeads(), [refreshTrigger]);
-  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger]);
-  const quotations = useMemo(() => storageService.getQuotations(), [refreshTrigger]);
-  const employees = useMemo(() => storageService.getEmployees(), [refreshTrigger]);
+  const crmCollections = useMemo(() => {
+    if (activeTab === 'LEADS') return ['leads', 'employees'];
+    if (activeTab === 'CUSTOMERS') return ['customers', 'projects', 'employees'];
+    return ['quotations', 'customers', 'products', 'projects'];
+  }, [activeTab]);
+  const { revision: crmRevision } = useModuleData(crmCollections);
+
+  const leads = useMemo(() => storageService.getLeads(), [refreshTrigger, crmRevision]);
+  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger, crmRevision]);
+  const quotations = useMemo(() => storageService.getQuotations(), [refreshTrigger, crmRevision]);
+  const employees = useMemo(() => storageService.getEmployees(), [refreshTrigger, crmRevision]);
 
   // Filtered lists
   const filteredLeads = useMemo(() => {

@@ -3,6 +3,7 @@ import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
 import { apiClient } from '../../services/apiClient';
+import { useModuleData } from '../../hooks/useModuleData';
 import { AccountingWorkspace } from '../../types/solar';
 import { ReportCategory, REPORT_CATEGORIES, ReportFilterState } from '../../types/reports';
 import {
@@ -83,6 +84,32 @@ export const ReportsView: React.FC = () => {
     vendorPayments: []
   });
 
+  const reportCollections = useMemo(() => {
+    const base = ['sales_invoices', 'purchase_orders', 'customers', 'projects'];
+    switch (effectiveCategory) {
+      case 'product_stock':
+        return [...base, 'products'];
+      case 'customer_ledger':
+        return [...base, 'payments', 'sales_returns'];
+      case 'vendor_ledger':
+        return [...base, 'vendors', 'purchase_returns', 'vendor_sales_invoices'];
+      case 'income_summary':
+        return [...base, 'payments'];
+      case 'expense_summary':
+        return [...base, 'expenses'];
+      case 'payroll':
+        return [...base, 'payslips', 'employees'];
+      case 'monthly_attendance':
+        return [...base, 'attendance', 'employees'];
+      case 'leads':
+        return [...base, 'leads'];
+      default:
+        return base;
+    }
+  }, [effectiveCategory]);
+
+  const { revision } = useModuleData(reportCollections);
+
   useEffect(() => {
     const handleStorageUpdate = () => setLocalSyncCounter(c => c + 1);
     window.addEventListener('solarpulse_storage_updated', handleStorageUpdate);
@@ -90,43 +117,38 @@ export const ReportsView: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    if (effectiveCategory !== 'vendor_ledger') return;
     let cancelled = false;
-    Promise.all([
-      storageService.fetchSalesReturnsAsync({ notify: false }).catch(() => null),
-      storageService.fetchPurchaseReturnsAsync({ notify: false }).catch(() => null),
-      storageService.fetchVendorSalesInvoicesAsync({ notify: false }).catch(() => null),
-      apiClient.getAccountingWorkspace().catch(() => null)
-    ]).then(([, , , ws]) => {
-      if (cancelled) return;
-      if (ws) {
+    apiClient.getAccountingWorkspace()
+      .then(ws => {
+        if (cancelled || !ws) return;
         setAccountingData({
           vendorBills: Array.isArray(ws.vendorBills) ? ws.vendorBills : [],
           vendorPayments: Array.isArray(ws.vendorPayments) ? ws.vendorPayments : []
         });
-      }
-      setLocalSyncCounter(c => c + 1);
-    });
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [effectiveCategory]);
 
   // Data fetching from central storageService
-  const salesInvoices = useMemo(() => storageService.getSalesInvoices(), [refreshTrigger, localSyncCounter]);
-  const purchaseOrders = useMemo(() => storageService.getPurchaseOrders(), [refreshTrigger, localSyncCounter]);
-  const products = useMemo(() => storageService.getProducts(), [refreshTrigger, localSyncCounter]);
-  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger, localSyncCounter]);
-  const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger, localSyncCounter]);
-  const payments = useMemo(() => storageService.getPayments(), [refreshTrigger, localSyncCounter]);
-  const expenses = useMemo(() => storageService.getExpenses(), [refreshTrigger, localSyncCounter]);
-  const payslips = useMemo(() => storageService.getPayslips(), [refreshTrigger, localSyncCounter]);
-  const attendance = useMemo(() => storageService.getAttendance(), [refreshTrigger, localSyncCounter]);
-  const employees = useMemo(() => storageService.getEmployees(), [refreshTrigger, localSyncCounter]);
-  const leads = useMemo(() => storageService.getLeads(), [refreshTrigger, localSyncCounter]);
-  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, localSyncCounter]);
-  const salesReturns = useMemo(() => storageService.getSalesReturns(), [refreshTrigger, localSyncCounter]);
-  const purchaseReturns = useMemo(() => storageService.getPurchaseReturns(), [refreshTrigger, localSyncCounter]);
-  const vendorSalesInvoices = useMemo(() => storageService.getVendorSalesInvoices(), [refreshTrigger, localSyncCounter]);
+  const salesInvoices = useMemo(() => storageService.getSalesInvoices(), [refreshTrigger, localSyncCounter, revision]);
+  const purchaseOrders = useMemo(() => storageService.getPurchaseOrders(), [refreshTrigger, localSyncCounter, revision]);
+  const products = useMemo(() => storageService.getProducts(), [refreshTrigger, localSyncCounter, revision]);
+  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger, localSyncCounter, revision]);
+  const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger, localSyncCounter, revision]);
+  const payments = useMemo(() => storageService.getPayments(), [refreshTrigger, localSyncCounter, revision]);
+  const expenses = useMemo(() => storageService.getExpenses(), [refreshTrigger, localSyncCounter, revision]);
+  const payslips = useMemo(() => storageService.getPayslips(), [refreshTrigger, localSyncCounter, revision]);
+  const attendance = useMemo(() => storageService.getAttendance(), [refreshTrigger, localSyncCounter, revision]);
+  const employees = useMemo(() => storageService.getEmployees(), [refreshTrigger, localSyncCounter, revision]);
+  const leads = useMemo(() => storageService.getLeads(), [refreshTrigger, localSyncCounter, revision]);
+  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, localSyncCounter, revision]);
+  const salesReturns = useMemo(() => storageService.getSalesReturns(), [refreshTrigger, localSyncCounter, revision]);
+  const purchaseReturns = useMemo(() => storageService.getPurchaseReturns(), [refreshTrigger, localSyncCounter, revision]);
+  const vendorSalesInvoices = useMemo(() => storageService.getVendorSalesInvoices(), [refreshTrigger, localSyncCounter, revision]);
 
   const currentMeta = useMemo(() => {
     return (

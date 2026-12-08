@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { TodayAttendanceCard } from '../hrms/TodayAttendanceCard';
 import {
   Layers,
@@ -22,9 +23,10 @@ import {
 export const ProjectDashboard: React.FC = () => {
   const { setActiveView, setStageFilterKey, openCustomerControlCenter, refreshTrigger } = useApp();
   const { currentUser } = useAuth();
+  const { revision } = useModuleData(['projects', 'employees']);
 
-  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger]);
-  const employees = useMemo(() => storageService.getEmployees(), [refreshTrigger]);
+  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, revision]);
+  const employees = useMemo(() => storageService.getEmployees(), [refreshTrigger, revision]);
 
   // Project statistics
   const totalProjects = projects.length;

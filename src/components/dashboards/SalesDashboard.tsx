@@ -2,6 +2,7 @@ import React, { useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { TodayAttendanceCard } from '../hrms/TodayAttendanceCard';
 import {
   TrendingUp,
@@ -24,10 +25,11 @@ import {
 export const SalesDashboard: React.FC = () => {
   const { setActiveView, refreshTrigger, openCustomerControlCenter } = useApp();
   const { currentUser } = useAuth();
+  const { revision } = useModuleData(['leads', 'customers', 'projects']);
 
-  const leads = useMemo(() => storageService.getLeads(), [refreshTrigger]);
-  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger]);
-  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger]);
+  const leads = useMemo(() => storageService.getLeads(), [refreshTrigger, revision]);
+  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger, revision]);
+  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, revision]);
 
   // Sales statistics
   const totalLeads = leads.length;

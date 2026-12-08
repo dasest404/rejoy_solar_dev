@@ -196,10 +196,22 @@ const COLLECTION_TO_KEY: Record<string, string> = Object.fromEntries(
   Object.entries(KEY_TO_COLLECTION).map(([k, v]) => [v, k])
 );
 
+export interface CollectionCacheMeta {
+  fetchedAt: number;
+  status: 'idle' | 'loading' | 'ready' | 'error';
+  error?: string;
+}
+
+const DEFAULT_COLLECTION_TTL_MS = 90 * 1000; // 90 seconds silent SWR window
+
 class StorageService {
   private memStore = new Map<string, any>();
+  private collectionMeta = new Map<string, CollectionCacheMeta>();
+  private collectionInFlight = new Map<string, Promise<void>>();
   private activeHydratePromise: Promise<void> | null = null;
+  private activeCorePromise: Promise<void> | null = null;
   public isHydrated: boolean = false;
+  public isCoreReady: boolean = false;
   public bootstrapStatus: 'idle' | 'loading' | 'ready' | 'error' = 'idle';
   public bootstrapError: string | null = null;
   public lastSyncError: string | null = null;
@@ -233,7 +245,12 @@ class StorageService {
 
   public clearInMemoryData(): void {
     this.memStore.clear();
+    this.collectionMeta.clear();
+    this.collectionInFlight.clear();
+    this.activeHydratePromise = null;
+    this.activeCorePromise = null;
     this.isHydrated = false;
+    this.isCoreReady = false;
     this.bootstrapStatus = 'idle';
     this.bootstrapError = null;
     this.lastSyncError = null;
@@ -242,62 +259,325 @@ class StorageService {
     }
   }
 
-  public async hydrateFromBackend(): Promise<void> {
-    if (typeof window === 'undefined') return;
-    if (this.activeHydratePromise) {
-      return this.activeHydratePromise;
+  private normalizeCollectionPayload(collectionKey: string, backendItems: any): any {
+    if (!Array.isArray(backendItems)) return backendItems;
+    let cleaned = backendItems.filter(Boolean);
+    if (collectionKey === 'attendance') {
+      cleaned = cleaned.map((a: any) => ({
+        ...a,
+        date: a.date || a.attendanceDate || (a.createdAt ? String(a.createdAt).slice(0, 10) : ''),
+        attendanceDate: a.attendanceDate || a.date,
+        checkInGPS: a.checkInGPS || a.checkInGps,
+        checkInGps: a.checkInGps || a.checkInGPS,
+        checkOutGPS: a.checkOutGPS || a.checkOutGps,
+        checkOutGps: a.checkOutGps || a.checkOutGPS
+      }));
+    } else if (collectionKey === 'holidays') {
+      cleaned = cleaned.map((h: any) => ({
+        ...h,
+        date: h.date || h.holidayDate || '',
+        holidayDate: h.holidayDate || h.date || ''
+      }));
+    } else if (collectionKey === 'expenses') {
+      cleaned = cleaned.map((e: any) => ({
+        ...e,
+        date: e.date || e.expenseDate || (e.createdAt ? String(e.createdAt).slice(0, 10) : ''),
+        expenseDate: e.expenseDate || e.date || (e.createdAt ? String(e.createdAt).slice(0, 10) : '')
+      }));
+    } else if (collectionKey === 'quotations') {
+      cleaned = cleaned.map((q: any) => ({
+        ...q,
+        quotationDate: q.quotationDate || (q.createdAt ? String(q.createdAt).slice(0, 10) : '')
+      }));
     }
-    this.bootstrapStatus = 'loading';
-    this.bootstrapError = null;
-    window.dispatchEvent(new Event('solarpulse_storage_updated'));
-    this.activeHydratePromise = (async () => {
-      try {
-        const data = await apiClient.getBootstrapData();
-        Object.entries(KEY_TO_COLLECTION).forEach(([storageKey, collectionKey]) => {
-          const backendItems = data[collectionKey];
-          if (backendItems !== undefined && backendItems !== null) {
-            if (Array.isArray(backendItems)) {
-              let cleaned = backendItems.filter(Boolean);
-              if (collectionKey === 'attendance') {
-                cleaned = cleaned.map((a: any) => ({
-                  ...a,
-                  date: a.date || a.attendanceDate || (a.createdAt ? String(a.createdAt).slice(0, 10) : ''),
-                  attendanceDate: a.attendanceDate || a.date,
-                  checkInGPS: a.checkInGPS || a.checkInGps,
-                  checkInGps: a.checkInGps || a.checkInGPS,
-                  checkOutGPS: a.checkOutGPS || a.checkOutGps,
-                  checkOutGps: a.checkOutGps || a.checkOutGPS
-                }));
-              } else if (collectionKey === 'holidays') {
-                cleaned = cleaned.map((h: any) => ({
-                  ...h,
-                  date: h.date || h.holidayDate || '',
-                  holidayDate: h.holidayDate || h.date || ''
-                }));
-              } else if (collectionKey === 'expenses') {
-                cleaned = cleaned.map((e: any) => ({
-                  ...e,
-                  date: e.date || e.expenseDate || (e.createdAt ? String(e.createdAt).slice(0, 10) : ''),
-                  expenseDate: e.expenseDate || e.date || (e.createdAt ? String(e.createdAt).slice(0, 10) : '')
-                }));
-              } else if (collectionKey === 'quotations') {
-                cleaned = cleaned.map((q: any) => ({
-                  ...q,
-                  quotationDate: q.quotationDate || (q.createdAt ? String(q.createdAt).slice(0, 10) : '')
-                }));
+    return cleaned;
+  }
+
+  private applyCollectionsToMemStore(data: Record<string, any>, options?: { notify?: boolean }): string[] {
+    const updatedCollections: string[] = [];
+    const now = Date.now();
+    Object.entries(KEY_TO_COLLECTION).forEach(([storageKey, collectionKey]) => {
+      if (!Object.prototype.hasOwnProperty.call(data, collectionKey)) return;
+      const backendItems = data[collectionKey];
+      if (backendItems !== undefined && backendItems !== null) {
+        if (collectionKey === 'projects' && Array.isArray(backendItems)) {
+          // Preserve full non-summary project details already fetched for active Control Center projects
+          const existingProjects = this.memStore.get(storageKey);
+          const fullMap = new Map<string, any>();
+          if (Array.isArray(existingProjects)) {
+            for (const ep of existingProjects) {
+              if (ep && ep.id && !ep.isSummary) {
+                fullMap.set(ep.id, ep);
               }
-              this.memStore.set(storageKey, cleaned);
-            } else {
-              this.memStore.set(storageKey, backendItems);
             }
           }
-        });
+          const mergedProjects = backendItems.filter(Boolean).map((p: any) => {
+            if (p?.isSummary && fullMap.has(p.id)) {
+              const full = fullMap.get(p.id);
+              // Keep fresh scalar summary fields while preserving full stage photos/docs unless stale
+              return {
+                ...full,
+                ...p,
+                isSummary: false,
+                stages: full.stages || p.stages
+              };
+            }
+            return p;
+          });
+          this.memStore.set(storageKey, mergedProjects);
+        } else {
+          this.memStore.set(storageKey, this.normalizeCollectionPayload(collectionKey, backendItems));
+        }
+        this.collectionMeta.set(collectionKey, { fetchedAt: now, status: 'ready' });
+        updatedCollections.push(collectionKey);
+      }
+    });
+    if (options?.notify !== false && updatedCollections.length > 0 && typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('solarpulse_collections_updated', { detail: { collections: updatedCollections } }));
+      window.dispatchEvent(new Event('solarpulse_storage_updated'));
+      if (updatedCollections.includes('employees') || updatedCollections.includes('users')) {
+        this.notifyEmployeesUpdated({ action: 'sync', collections: updatedCollections });
+      }
+    }
+    return updatedCollections;
+  }
+
+  private markCollectionReady(collectionKey: string): void {
+    this.collectionMeta.set(collectionKey, { fetchedAt: Date.now(), status: 'ready' });
+  }
+
+  public getCollectionStatus(collection: string): CollectionCacheMeta {
+    return this.collectionMeta.get(collection) || { fetchedAt: 0, status: 'idle' };
+  }
+
+  public hasCollectionLoaded(collection: string): boolean {
+    const meta = this.collectionMeta.get(collection);
+    const key = COLLECTION_TO_KEY[collection];
+    return Boolean(meta?.status === 'ready' && key && this.memStore.has(key));
+  }
+
+  public isCollectionLoading(collection: string): boolean {
+    return this.collectionInFlight.has(collection) || this.collectionMeta.get(collection)?.status === 'loading';
+  }
+
+  public invalidateCollections(collections: string[]): void {
+    for (const c of collections) {
+      const existing = this.collectionMeta.get(c);
+      if (existing) {
+        this.collectionMeta.set(c, { ...existing, fetchedAt: 0 });
+      }
+    }
+  }
+
+  /**
+   * Lightweight startup/login hydration: fetches ONLY essential shell config
+   * (settings, acl_config, notifications — plus customer summary if Customer role)
+   * without pulling all 30 ERP tables or displaying global blocking sync banners.
+   */
+  public async hydrateCoreBootstrap(options?: { force?: boolean }): Promise<void> {
+    if (typeof window === 'undefined') return;
+    if (this.isCoreReady && !options?.force) return;
+    if (this.activeCorePromise) {
+      return this.activeCorePromise;
+    }
+
+    this.bootstrapError = null;
+    this.activeCorePromise = (async () => {
+      try {
+        const data = await apiClient.getBootstrapData({ scope: 'core', summary: true });
+        this.applyCollectionsToMemStore(data, { notify: true });
+        this.isCoreReady = true;
         this.isHydrated = true;
         this.bootstrapStatus = 'ready';
         this.bootstrapError = null;
         this.lastSyncError = null;
-        window.dispatchEvent(new Event('solarpulse_storage_updated'));
-        this.notifyEmployeesUpdated({ action: 'hydrate' });
+      } catch (e: any) {
+        const errMsg = e?.message || 'Failed to load core workspace settings from MySQL backend';
+        console.error(`[Storage][reqId=${e?.requestId || 'n/a'}] Core MySQL bootstrap failed:`, errMsg);
+        if (!this.isCoreReady) {
+          this.bootstrapStatus = 'error';
+          this.bootstrapError = errMsg;
+        } else {
+          this.lastSyncError = errMsg;
+        }
+        window.dispatchEvent(new CustomEvent('solarpulse_storage_error', {
+          detail: { collection: 'bootstrap', error: errMsg, status: e?.status, requestId: e?.requestId }
+        }));
+      } finally {
+        this.activeCorePromise = null;
+      }
+    })();
+    return this.activeCorePromise;
+  }
+
+  /**
+   * Centralized on-demand collection loader with in-flight deduplication and
+   * stale-while-revalidate (SWR) background refreshes.
+   * Never triggers global blocking banners on page navigation.
+   */
+  public async ensureCollectionsLoaded(
+    collections: string[],
+    opts?: { force?: boolean; ttlMs?: number; silent?: boolean; summary?: boolean }
+  ): Promise<void> {
+    if (typeof window === 'undefined') return;
+    const requested = Array.from(
+      new Set(
+        (collections || [])
+          .map(c => String(c || '').trim().toLowerCase())
+          .filter(c => Boolean(COLLECTION_TO_KEY[c]))
+      )
+    );
+    if (requested.length === 0) return;
+
+    const ttlMs = opts?.ttlMs ?? DEFAULT_COLLECTION_TTL_MS;
+    const now = Date.now();
+    const force = Boolean(opts?.force);
+
+    const blockingPromises: Promise<void>[] = [];
+    const needFetchNow: string[] = [];
+    const needBackgroundSwr: string[] = [];
+
+    for (const col of requested) {
+      const inflight = this.collectionInFlight.get(col);
+      if (inflight) {
+        if (force || !this.hasCollectionLoaded(col)) {
+          blockingPromises.push(inflight);
+        }
+        continue;
+      }
+      const key = COLLECTION_TO_KEY[col];
+      const meta = this.collectionMeta.get(col);
+      const hasData = Boolean(meta?.status === 'ready' && this.memStore.has(key));
+      if (!hasData || force) {
+        needFetchNow.push(col);
+      } else if (now - (meta?.fetchedAt || 0) > ttlMs) {
+        needBackgroundSwr.push(col);
+      }
+    }
+
+    const executeBatchFetch = (cols: string[], notifyError: boolean): Promise<void> => {
+      if (cols.length === 0) return Promise.resolve();
+      const batchPromise = (async () => {
+        try {
+          for (const col of cols) {
+            const prev = this.collectionMeta.get(col);
+            this.collectionMeta.set(col, {
+              fetchedAt: prev?.fetchedAt || 0,
+              status: prev?.status === 'ready' ? 'ready' : 'loading'
+            });
+          }
+          const data = await apiClient.getBootstrapData({
+            collections: cols,
+            summary: opts?.summary !== false
+          });
+          this.applyCollectionsToMemStore(data, { notify: true });
+          this.isHydrated = true;
+          this.bootstrapStatus = 'ready';
+          this.lastSyncError = null;
+        } catch (e: any) {
+          const errMsg = e?.message || `Failed to load ${cols.join(', ')} from MySQL`;
+          for (const col of cols) {
+            const prev = this.collectionMeta.get(col);
+            if (!this.memStore.has(COLLECTION_TO_KEY[col])) {
+              this.collectionMeta.set(col, { fetchedAt: 0, status: 'error', error: errMsg });
+            } else if (prev) {
+              this.collectionMeta.set(col, { ...prev, status: 'ready' });
+            }
+          }
+          if (notifyError && !opts?.silent) {
+            this.lastSyncError = errMsg;
+            window.dispatchEvent(new CustomEvent('solarpulse_storage_error', {
+              detail: { collection: cols[0], error: errMsg, status: e?.status, requestId: e?.requestId }
+            }));
+          }
+        } finally {
+          for (const col of cols) {
+            if (this.collectionInFlight.get(col) === batchPromise) {
+              this.collectionInFlight.delete(col);
+            }
+          }
+        }
+      })();
+
+      for (const col of cols) {
+        this.collectionInFlight.set(col, batchPromise);
+      }
+      return batchPromise;
+    };
+
+    if (needBackgroundSwr.length > 0) {
+      // Silent background refresh; callers resolve immediately using cached records
+      void executeBatchFetch(needBackgroundSwr, false);
+    }
+
+    if (needFetchNow.length > 0) {
+      blockingPromises.push(executeBatchFetch(needFetchNow, true));
+    }
+
+    if (blockingPromises.length > 0) {
+      await Promise.all(blockingPromises);
+    }
+  }
+
+  public async refreshCollections(
+    collections: string[],
+    opts?: { summary?: boolean; silent?: boolean }
+  ): Promise<void> {
+    await this.ensureCollectionsLoaded(collections, {
+      force: true,
+      summary: opts?.summary ?? true,
+      silent: opts?.silent
+    });
+  }
+
+  public async ensureProjectDetailsLoaded(projectId: string, options?: { force?: boolean }): Promise<SolarProject | null> {
+    const cleanId = String(projectId || '').trim();
+    if (!cleanId) return null;
+    const existing = this.getProjects().find(p => p.id === cleanId);
+    if (existing && !(existing as any).isSummary && !options?.force) {
+      return existing;
+    }
+    const fresh = await apiClient.getProjectById(cleanId);
+    if (!fresh) return existing || null;
+    const list = [...this.getProjects()];
+    const idx = list.findIndex(p => p.id === fresh.id);
+    if (idx >= 0) {
+      list[idx] = fresh;
+    } else {
+      list.unshift(fresh);
+    }
+    this.memStore.set(STORAGE_KEYS.PROJECTS, list);
+    this.markCollectionReady('projects');
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('solarpulse_collections_updated', { detail: { collections: ['projects'] } }));
+      window.dispatchEvent(new Event('solarpulse_storage_updated'));
+    }
+    return fresh;
+  }
+
+  /**
+   * Full workspace hydration — kept ONLY for explicit full-workspace recovery / manual hard refresh.
+   * Never sets global loading banner on background calls.
+   */
+  public async hydrateFromBackend(options?: { showBanner?: boolean }): Promise<void> {
+    if (typeof window === 'undefined') return;
+    if (this.activeHydratePromise) {
+      return this.activeHydratePromise;
+    }
+    this.bootstrapError = null;
+    if (options?.showBanner && !this.isHydrated) {
+      this.bootstrapStatus = 'loading';
+      window.dispatchEvent(new Event('solarpulse_storage_updated'));
+    }
+    this.activeHydratePromise = (async () => {
+      try {
+        const data = await apiClient.getBootstrapData({ scope: 'full', summary: true });
+        this.applyCollectionsToMemStore(data, { notify: true });
+        this.isHydrated = true;
+        this.isCoreReady = true;
+        this.bootstrapStatus = 'ready';
+        this.bootstrapError = null;
+        this.lastSyncError = null;
       } catch (e: any) {
         const errMsg = e?.message || 'Failed to load data from MySQL backend';
         console.error(`[Storage][reqId=${e?.requestId || 'n/a'}] Backend MySQL bootstrap failed:`, errMsg);
@@ -306,7 +586,6 @@ class StorageService {
           this.bootstrapStatus = 'error';
           this.bootstrapError = errMsg;
         } else {
-          // Preserve already-loaded in-memory records during transient background refresh errors
           this.bootstrapStatus = 'ready';
           this.lastSyncError = errMsg;
         }
@@ -341,16 +620,18 @@ class StorageService {
     if (typeof window !== 'undefined') {
       const collection = KEY_TO_COLLECTION[key];
       if (collection) {
+        this.markCollectionReady(collection);
         apiClient
           .syncPush(collection, singleItem ? { item: singleItem } : { items: data as any })
           .then(() => {
             this.lastSyncError = null;
+            this.markCollectionReady(collection);
             window.dispatchEvent(new Event('solarpulse_storage_updated'));
           })
           .catch((e: any) => {
             const errMsg = e?.message || `Failed to save ${collection} to MySQL`;
             console.error(`[MySQL Storage Error] Failed to persist ${collection}:`, errMsg);
-            // Roll back unpersisted optimistic change immediately before rehydrating from MySQL
+            // Roll back unpersisted optimistic change immediately before refreshing ONLY this collection from MySQL
             if (hadPrevious) {
               this.memStore.set(key, previousSnapshot);
             } else {
@@ -358,7 +639,7 @@ class StorageService {
             }
             this.lastSyncError = errMsg;
             window.dispatchEvent(new CustomEvent('solarpulse_storage_error', { detail: { collection, error: errMsg } }));
-            this.hydrateFromBackend();
+            void this.refreshCollections([collection], { silent: true });
           });
         window.dispatchEvent(new Event('solarpulse_storage_updated'));
       }
@@ -372,6 +653,7 @@ class StorageService {
         .syncPush(collection, { item: { id }, action: 'delete' })
         .then(() => {
           this.lastSyncError = null;
+          this.markCollectionReady(collection);
           window.dispatchEvent(new Event('solarpulse_storage_updated'));
         })
         .catch((e: any) => {
@@ -382,7 +664,7 @@ class StorageService {
           }
           this.lastSyncError = errMsg;
           window.dispatchEvent(new CustomEvent('solarpulse_storage_error', { detail: { collection, error: errMsg } }));
-          this.hydrateFromBackend();
+          void this.refreshCollections([collection], { silent: true });
         });
       window.dispatchEvent(new Event('solarpulse_storage_updated'));
     }
@@ -553,7 +835,7 @@ class StorageService {
   }> {
     const result = await apiClient.importLeads(leads);
     if (result.importedRecords && result.importedRecords.length > 0) {
-      await this.hydrateFromBackend();
+      await this.refreshCollections(['leads'], { silent: true });
     }
     return result;
   }
@@ -1067,7 +1349,7 @@ class StorageService {
 
   async updateCustomerPassword(customerId: string, newPassword: string): Promise<boolean> {
     await apiClient.updateCustomerPassword(customerId, newPassword);
-    await this.hydrateFromBackend();
+    await this.refreshCollections(['customers'], { silent: true });
     return true;
   }
 
@@ -1210,10 +1492,13 @@ class StorageService {
     this.set(STORAGE_KEYS.PROJECTS, projects, project);
   }
 
-  setProjectsFromBackend(projects: SolarProject[]): void {
+  setProjectsFromBackend(projects: SolarProject[], notify: boolean = true): void {
     if (!Array.isArray(projects)) return;
     this.memStore.set(STORAGE_KEYS.PROJECTS, projects);
-    window.dispatchEvent(new Event('solarpulse_storage_updated'));
+    this.markCollectionReady('projects');
+    if (notify && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event('solarpulse_storage_updated'));
+    }
   }
 
   applyControlCenterSyncResult(result: {
@@ -1992,7 +2277,7 @@ class StorageService {
   }> {
     const result = await apiClient.importPayments(payments);
     if (result.importedRecords && result.importedRecords.length > 0) {
-      await this.hydrateFromBackend();
+      await this.refreshCollections(['payments', 'projects'], { silent: true });
     }
     return result;
   }
@@ -2080,7 +2365,7 @@ class StorageService {
   }> {
     const result = await apiClient.importExpenses(expenses);
     if (result.importedRecords && result.importedRecords.length > 0) {
-      await this.hydrateFromBackend();
+      await this.refreshCollections(['expenses'], { silent: true });
     }
     return result;
   }
@@ -2311,7 +2596,7 @@ class StorageService {
   }> {
     const result = await apiClient.importEmployees(employees);
     if (result.importedRecords && result.importedRecords.length > 0) {
-      await this.hydrateFromBackend();
+      await this.refreshCollections(['employees', 'users'], { silent: true });
     }
     return result;
   }
@@ -2476,7 +2761,7 @@ class StorageService {
   }> {
     const result = await apiClient.importAttendance(attendance);
     if (result.importedRecords && result.importedRecords.length > 0) {
-      await this.hydrateFromBackend();
+      await this.refreshCollections(['attendance'], { silent: true });
     }
     return result;
   }
@@ -2744,7 +3029,7 @@ class StorageService {
   }> {
     const result = await apiClient.importServiceTickets(tickets);
     if (result.importedRecords && result.importedRecords.length > 0) {
-      await this.hydrateFromBackend();
+      await this.refreshCollections(['service_tickets'], { silent: true });
     }
     return result;
   }
@@ -3124,8 +3409,7 @@ class StorageService {
   }> {
     const result = await apiClient.importProducts(products);
     if (result.importedRecords && result.importedRecords.length > 0) {
-      await this.hydrateFromBackend();
-      this.notifyStorageUpdated();
+      await this.refreshCollections(['products'], { silent: true });
     }
     return result;
   }
@@ -3348,8 +3632,7 @@ class StorageService {
   }> {
     const result = await apiClient.importVendors(vendors);
     if (result.importedRecords && result.importedRecords.length > 0) {
-      await this.hydrateFromBackend();
-      this.notifyStorageUpdated();
+      await this.refreshCollections(['vendors'], { silent: true });
     }
     return result;
   }
@@ -3565,8 +3848,7 @@ class StorageService {
 
     const committedPaid = Number((committed as any).paidAmount || 0);
     if (committedPaid > 0.01) {
-      const projects = await apiClient.getProjects().catch(() => null);
-      if (Array.isArray(projects)) this.memStore.set(STORAGE_KEYS.PROJECTS, projects);
+      await this.refreshCollections(['projects'], { summary: true, silent: true }).catch(() => undefined);
     }
 
     this.notifyStorageUpdated();
@@ -4263,16 +4545,6 @@ class StorageService {
     // Stock validation, fractional conversion, package component deduction & reversal happen atomically on backend MySQL
     const committedInvoice = await apiClient.saveSalesInvoice(updated);
 
-    const [latestProducts, latestMovements, latestPackages] = await Promise.all([
-      apiClient.getProducts().catch(() => null),
-      apiClient.getStockMovements().catch(() => null),
-      apiClient.getProductPackages().catch(() => null)
-    ]);
-    if (Array.isArray(latestProducts)) this.memStore.set(STORAGE_KEYS.PRODUCTS, latestProducts);
-    if (Array.isArray(latestMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, latestMovements);
-    if (Array.isArray(latestPackages)) this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, latestPackages);
-
-    // Synchronize auto-created/updated BOM with Installation Charge in memory immediately
     const linkedBom = (committedInvoice as any)?.linkedBom as BillOfMaterials | undefined;
     if (linkedBom && linkedBom.id) {
       const nextBoms = [...this.getBOMs()];
@@ -4283,11 +4555,6 @@ class StorageService {
         nextBoms.unshift(linkedBom);
       }
       this.memStore.set(STORAGE_KEYS.BOMS, nextBoms);
-    } else if (committedInvoice?.bomId) {
-      const bomsFromDb = await apiClient.getBOMs().catch(() => null);
-      if (Array.isArray(bomsFromDb)) {
-        this.memStore.set(STORAGE_KEYS.BOMS, bomsFromDb);
-      }
     }
 
     const nextInvoices = [...this.getSalesInvoices()];
@@ -4298,23 +4565,22 @@ class StorageService {
       nextInvoices.unshift(committedInvoice);
     }
     this.memStore.set(STORAGE_KEYS.SALES_INVOICES, nextInvoices);
+    this.markCollectionReady('sales_invoices');
 
     const requestedPaid = Number((invoice as any).paidAmount || (invoice as any).amountPaid || 0);
     const prevPaid = Number(existingInv?.paidAmount || 0);
+    const colsToRefresh = ['products', 'stock_movements', 'product_packages'];
+    if (!(linkedBom && linkedBom.id) && committedInvoice?.bomId) {
+      colsToRefresh.push('boms');
+    }
     if (
       committedInvoice.status !== 'DRAFT' &&
       committedInvoice.status !== 'CANCELLED' &&
       (requestedPaid > prevPaid + 0.01 || committedInvoice.status === 'PAID' || committedInvoice.status === 'PARTIAL')
     ) {
-      const [payments, projects] = await Promise.all([
-        apiClient.getPayments().catch(() => null),
-        apiClient.getProjects().catch(() => null)
-      ]);
-      if (Array.isArray(payments)) this.memStore.set(STORAGE_KEYS.PAYMENTS, payments);
-      if (Array.isArray(projects)) this.memStore.set(STORAGE_KEYS.PROJECTS, projects);
+      colsToRefresh.push('payments', 'projects');
     }
-
-    this.notifyStorageUpdated();
+    await this.refreshCollections(colsToRefresh, { silent: true }).catch(() => undefined);
     return committedInvoice;
   }
 
@@ -4322,14 +4588,7 @@ class StorageService {
     await apiClient.deleteSalesInvoice(id);
     const nextInvoices = this.getSalesInvoices().filter(i => i.id !== id);
     this.memStore.set(STORAGE_KEYS.SALES_INVOICES, nextInvoices);
-    const [latestProducts, latestMovements, latestPackages] = await Promise.all([
-      apiClient.getProducts().catch(() => null),
-      apiClient.getStockMovements().catch(() => null),
-      apiClient.getProductPackages().catch(() => null)
-    ]);
-    if (Array.isArray(latestProducts)) this.memStore.set(STORAGE_KEYS.PRODUCTS, latestProducts);
-    if (Array.isArray(latestMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, latestMovements);
-    if (Array.isArray(latestPackages)) this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, latestPackages);
+    await this.refreshCollections(['products', 'stock_movements', 'product_packages'], { silent: true }).catch(() => undefined);
     this.notifyStorageUpdated();
   }
 
@@ -4439,15 +4698,8 @@ class StorageService {
       nextList.unshift(saved);
     }
     this.memStore.set(STORAGE_KEYS.VENDOR_SALES_INVOICES, nextList);
-    const [latestProducts, latestMovements, latestPackages] = await Promise.all([
-      apiClient.getProducts().catch(() => null),
-      apiClient.getStockMovements().catch(() => null),
-      apiClient.getProductPackages().catch(() => null)
-    ]);
-    if (Array.isArray(latestProducts)) this.memStore.set(STORAGE_KEYS.PRODUCTS, latestProducts);
-    if (Array.isArray(latestMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, latestMovements);
-    if (Array.isArray(latestPackages)) this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, latestPackages);
-    this.notifyStorageUpdated();
+    this.markCollectionReady('vendor_sales_invoices');
+    await this.refreshCollections(['products', 'stock_movements', 'product_packages'], { silent: true }).catch(() => undefined);
     return saved;
   }
 
@@ -4464,6 +4716,7 @@ class StorageService {
       nextList.unshift(updated);
     }
     this.memStore.set(STORAGE_KEYS.VENDOR_SALES_INVOICES, nextList);
+    this.markCollectionReady('vendor_sales_invoices');
     this.notifyStorageUpdated();
     return updated;
   }
@@ -4472,14 +4725,8 @@ class StorageService {
     await apiClient.deleteVendorSalesInvoice(id);
     const nextList = this.getVendorSalesInvoices().filter(i => i.id !== id);
     this.memStore.set(STORAGE_KEYS.VENDOR_SALES_INVOICES, nextList);
-    const [latestProducts, latestMovements, latestPackages] = await Promise.all([
-      apiClient.getProducts().catch(() => null),
-      apiClient.getStockMovements().catch(() => null),
-      apiClient.getProductPackages().catch(() => null)
-    ]);
-    if (Array.isArray(latestProducts)) this.memStore.set(STORAGE_KEYS.PRODUCTS, latestProducts);
-    if (Array.isArray(latestMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, latestMovements);
-    if (Array.isArray(latestPackages)) this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, latestPackages);
+    this.markCollectionReady('vendor_sales_invoices');
+    await this.refreshCollections(['products', 'stock_movements', 'product_packages'], { silent: true }).catch(() => undefined);
     this.notifyStorageUpdated();
   }
 
@@ -4502,15 +4749,7 @@ class StorageService {
     }
   ): Promise<any> {
     const res = await apiClient.recordSalesInvoicePayment(invoiceId, payment);
-    const [invoices, payments, projects] = await Promise.all([
-      apiClient.getSalesInvoices().catch(() => null),
-      apiClient.getPayments().catch(() => null),
-      apiClient.getProjects().catch(() => null)
-    ]);
-    if (Array.isArray(invoices)) this.memStore.set(STORAGE_KEYS.SALES_INVOICES, invoices);
-    if (Array.isArray(payments)) this.memStore.set(STORAGE_KEYS.PAYMENTS, payments);
-    if (Array.isArray(projects)) this.memStore.set(STORAGE_KEYS.PROJECTS, projects);
-    this.notifyStorageUpdated();
+    await this.refreshCollections(['sales_invoices', 'payments', 'projects'], { silent: true }).catch(() => undefined);
     return res;
   }
 
@@ -4528,13 +4767,7 @@ class StorageService {
     }
   ): Promise<any> {
     const res = await apiClient.recordPurchaseOrderPayment(poId, payment);
-    const [orders, projects] = await Promise.all([
-      apiClient.getPurchaseOrders().catch(() => null),
-      apiClient.getProjects().catch(() => null)
-    ]);
-    if (Array.isArray(orders)) this.memStore.set(STORAGE_KEYS.PURCHASE_ORDERS, orders);
-    if (Array.isArray(projects)) this.memStore.set(STORAGE_KEYS.PROJECTS, projects);
-    this.notifyStorageUpdated();
+    await this.refreshCollections(['purchase_orders', 'projects'], { silent: true }).catch(() => undefined);
     return res;
   }
 
@@ -4546,6 +4779,7 @@ class StorageService {
     const list = await apiClient.getSalesReturns();
     const cleaned = Array.isArray(list) ? list : [];
     this.memStore.set(STORAGE_KEYS.SALES_RETURNS, cleaned);
+    this.markCollectionReady('sales_returns');
     if (options?.notify !== false) {
       this.notifyStorageUpdated();
     }
@@ -4554,49 +4788,30 @@ class StorageService {
 
   async createSalesReturnAsync(payload: any): Promise<any> {
     const res = await apiClient.createSalesReturn(payload);
-    const [returnsList, salesInvoices, vendorSalesInvoices, products, stockMovements, productPackages, projects] = await Promise.all([
-      apiClient.getSalesReturns().catch(() => null),
-      apiClient.getSalesInvoices().catch(() => null),
-      apiClient.getVendorSalesInvoices().catch(() => null),
-      apiClient.getProducts().catch(() => null),
-      apiClient.getStockMovements().catch(() => null),
-      apiClient.getProductPackages().catch(() => null),
-      apiClient.getProjects().catch(() => null)
-    ]);
-    if (Array.isArray(returnsList)) this.memStore.set(STORAGE_KEYS.SALES_RETURNS, returnsList);
-    if (Array.isArray(salesInvoices)) this.memStore.set(STORAGE_KEYS.SALES_INVOICES, salesInvoices);
-    if (Array.isArray(vendorSalesInvoices)) this.memStore.set(STORAGE_KEYS.VENDOR_SALES_INVOICES, vendorSalesInvoices);
-    if (Array.isArray(products)) this.memStore.set(STORAGE_KEYS.PRODUCTS, products);
-    if (Array.isArray(stockMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, stockMovements);
-    if (Array.isArray(productPackages)) this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, productPackages);
-    if (Array.isArray(projects)) this.memStore.set(STORAGE_KEYS.PROJECTS, projects);
-    this.notifyStorageUpdated();
+    await this.refreshCollections([
+      'sales_returns',
+      'sales_invoices',
+      'vendor_sales_invoices',
+      'products',
+      'stock_movements',
+      'product_packages',
+      'projects'
+    ], { silent: true }).catch(() => undefined);
     return res;
   }
 
   async deleteSalesReturnAsync(id: string): Promise<void> {
     await apiClient.deleteSalesReturn(id);
-    const [returnsList, salesInvoices, vendorSalesInvoices, products, stockMovements, productPackages, projects] = await Promise.all([
-      apiClient.getSalesReturns().catch(() => null),
-      apiClient.getSalesInvoices().catch(() => null),
-      apiClient.getVendorSalesInvoices().catch(() => null),
-      apiClient.getProducts().catch(() => null),
-      apiClient.getStockMovements().catch(() => null),
-      apiClient.getProductPackages().catch(() => null),
-      apiClient.getProjects().catch(() => null)
-    ]);
-    if (Array.isArray(returnsList)) {
-      this.memStore.set(STORAGE_KEYS.SALES_RETURNS, returnsList);
-    } else {
-      this.memStore.set(STORAGE_KEYS.SALES_RETURNS, this.getSalesReturns().filter(r => r.id !== id));
-    }
-    if (Array.isArray(salesInvoices)) this.memStore.set(STORAGE_KEYS.SALES_INVOICES, salesInvoices);
-    if (Array.isArray(vendorSalesInvoices)) this.memStore.set(STORAGE_KEYS.VENDOR_SALES_INVOICES, vendorSalesInvoices);
-    if (Array.isArray(products)) this.memStore.set(STORAGE_KEYS.PRODUCTS, products);
-    if (Array.isArray(stockMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, stockMovements);
-    if (Array.isArray(productPackages)) this.memStore.set(STORAGE_KEYS.PRODUCT_PACKAGES, productPackages);
-    if (Array.isArray(projects)) this.memStore.set(STORAGE_KEYS.PROJECTS, projects);
-    this.notifyStorageUpdated();
+    this.memStore.set(STORAGE_KEYS.SALES_RETURNS, this.getSalesReturns().filter(r => r.id !== id));
+    await this.refreshCollections([
+      'sales_returns',
+      'sales_invoices',
+      'vendor_sales_invoices',
+      'products',
+      'stock_movements',
+      'product_packages',
+      'projects'
+    ], { silent: true }).catch(() => undefined);
   }
 
   getPurchaseReturns(): PurchaseReturn[] {
@@ -4607,6 +4822,7 @@ class StorageService {
     const list = await apiClient.getPurchaseReturns();
     const cleaned = Array.isArray(list) ? list : [];
     this.memStore.set(STORAGE_KEYS.PURCHASE_RETURNS, cleaned);
+    this.markCollectionReady('purchase_returns');
     if (options?.notify !== false) {
       this.notifyStorageUpdated();
     }
@@ -4615,37 +4831,24 @@ class StorageService {
 
   async createPurchaseReturnAsync(payload: any): Promise<any> {
     const res = await apiClient.createPurchaseReturn(payload);
-    const [returnsList, purchaseOrders, products, stockMovements] = await Promise.all([
-      apiClient.getPurchaseReturns().catch(() => null),
-      apiClient.getPurchaseOrders().catch(() => null),
-      apiClient.getProducts().catch(() => null),
-      apiClient.getStockMovements().catch(() => null)
-    ]);
-    if (Array.isArray(returnsList)) this.memStore.set(STORAGE_KEYS.PURCHASE_RETURNS, returnsList);
-    if (Array.isArray(purchaseOrders)) this.memStore.set(STORAGE_KEYS.PURCHASE_ORDERS, purchaseOrders);
-    if (Array.isArray(products)) this.memStore.set(STORAGE_KEYS.PRODUCTS, products);
-    if (Array.isArray(stockMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, stockMovements);
-    this.notifyStorageUpdated();
+    await this.refreshCollections([
+      'purchase_returns',
+      'purchase_orders',
+      'products',
+      'stock_movements'
+    ], { silent: true }).catch(() => undefined);
     return res;
   }
 
   async deletePurchaseReturnAsync(id: string): Promise<void> {
     await apiClient.deletePurchaseReturn(id);
-    const [returnsList, purchaseOrders, products, stockMovements] = await Promise.all([
-      apiClient.getPurchaseReturns().catch(() => null),
-      apiClient.getPurchaseOrders().catch(() => null),
-      apiClient.getProducts().catch(() => null),
-      apiClient.getStockMovements().catch(() => null)
-    ]);
-    if (Array.isArray(returnsList)) {
-      this.memStore.set(STORAGE_KEYS.PURCHASE_RETURNS, returnsList);
-    } else {
-      this.memStore.set(STORAGE_KEYS.PURCHASE_RETURNS, this.getPurchaseReturns().filter(r => r.id !== id));
-    }
-    if (Array.isArray(purchaseOrders)) this.memStore.set(STORAGE_KEYS.PURCHASE_ORDERS, purchaseOrders);
-    if (Array.isArray(products)) this.memStore.set(STORAGE_KEYS.PRODUCTS, products);
-    if (Array.isArray(stockMovements)) this.memStore.set(STORAGE_KEYS.STOCK_MOVEMENTS, stockMovements);
-    this.notifyStorageUpdated();
+    this.memStore.set(STORAGE_KEYS.PURCHASE_RETURNS, this.getPurchaseReturns().filter(r => r.id !== id));
+    await this.refreshCollections([
+      'purchase_returns',
+      'purchase_orders',
+      'products',
+      'stock_movements'
+    ], { silent: true }).catch(() => undefined);
   }
 
   // ==========================================
@@ -5102,6 +5305,10 @@ class StorageService {
   // Clear local browser cache and refresh state from production MySQL
   clearLocalCacheAndRefresh(): void {
     this.memStore.clear();
+    this.collectionMeta.clear();
+    this.collectionInFlight.clear();
+    this.isHydrated = false;
+    this.isCoreReady = false;
     if (typeof window !== 'undefined') {
       try {
         Object.values(STORAGE_KEYS).forEach(k => {

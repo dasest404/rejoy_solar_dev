@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { BillOfMaterials, BOMItem, Customer } from '../../types/solar';
 import {
   validateBOM,
@@ -71,6 +72,8 @@ export const BOMManager: React.FC = () => {
   const [itemRequiredQty, setItemRequiredQty] = useState<number>(1);
   const [customDescription, setCustomDescription] = useState('');
 
+  const { revision } = useModuleData(['boms', 'customers', 'projects', 'products', 'warehouses']);
+
   useEffect(() => {
     const handleStorageUpdate = () => setLocalUpdateCounter(c => c + 1);
     window.addEventListener('solarpulse_storage_updated', handleStorageUpdate);
@@ -78,11 +81,11 @@ export const BOMManager: React.FC = () => {
   }, []);
 
   // Fetch reactive data
-  const boms = useMemo(() => storageService.getBOMs(), [refreshTrigger, localUpdateCounter]);
-  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger, localUpdateCounter]);
-  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, localUpdateCounter]);
-  const products = useMemo(() => storageService.getProducts(), [refreshTrigger, localUpdateCounter]);
-  const warehouses = useMemo(() => storageService.getWarehouses(), [refreshTrigger, localUpdateCounter]);
+  const boms = useMemo(() => storageService.getBOMs(), [refreshTrigger, localUpdateCounter, revision]);
+  const customers = useMemo(() => storageService.getCustomers(), [refreshTrigger, localUpdateCounter, revision]);
+  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, localUpdateCounter, revision]);
+  const products = useMemo(() => storageService.getProducts(), [refreshTrigger, localUpdateCounter, revision]);
+  const warehouses = useMemo(() => storageService.getWarehouses(), [refreshTrigger, localUpdateCounter, revision]);
 
   const customerProjects = useMemo(() => {
     if (!formCustomerId) return projects;

@@ -3,6 +3,7 @@ import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
 import { apiClient } from '../../services/apiClient';
+import { useModuleData } from '../../hooks/useModuleData';
 import { PurchaseOrder, PurchaseLineItem, Vendor, ProductItem, SolarProject, BankAccount, VendorBillAttachment } from '../../types/solar';
 import { validatePOLineItem, validatePOLineItems, validatePurchaseOrder } from '../../services/validation';
 import {
@@ -164,8 +165,10 @@ export const PurchaseOrderEntry: React.FC = () => {
     [bankAccounts]
   );
 
-  const orders = useMemo(() => storageService.getPurchaseOrders(), [refreshTrigger, syncTick]);
-  const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger, syncTick]);
+  const { revision } = useModuleData(['purchase_orders', 'vendors', 'products', 'projects', 'warehouses']);
+
+  const orders = useMemo(() => storageService.getPurchaseOrders(), [refreshTrigger, syncTick, revision]);
+  const vendors = useMemo(() => storageService.getVendors(), [refreshTrigger, syncTick, revision]);
   const availableVendors = useMemo(() => {
     const byId = new Map<string, Vendor>();
     for (const v of extraVendors) {
@@ -178,7 +181,7 @@ export const PurchaseOrderEntry: React.FC = () => {
     }
     return Array.from(byId.values());
   }, [extraVendors, vendors]);
-  const products = useMemo(() => storageService.getProducts(), [refreshTrigger, syncTick]);
+  const products = useMemo(() => storageService.getProducts(), [refreshTrigger, syncTick, revision]);
   const availableProducts = useMemo(() => {
     const byId = new Map<string, ProductItem>();
     for (const p of extraProducts) {
@@ -191,8 +194,8 @@ export const PurchaseOrderEntry: React.FC = () => {
     }
     return Array.from(byId.values());
   }, [extraProducts, products]);
-  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, syncTick]);
-  const warehouses = useMemo(() => storageService.getWarehouses(), [refreshTrigger, syncTick]);
+  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, syncTick, revision]);
+  const warehouses = useMemo(() => storageService.getWarehouses(), [refreshTrigger, syncTick, revision]);
 
   const round2 = (n: number) => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
 

@@ -39,7 +39,7 @@ interface EmployeeFormData {
 }
 
 export const UserManagementView: React.FC = () => {
-  const { showToast, triggerRefresh, refreshTrigger, bootstrapStatus } = useApp();
+  const { showToast, triggerRefresh, refreshTrigger } = useApp();
   const { currentUser, hasPermission, isAuthenticated, loading: authLoading } = useAuth();
   const canManageUsers = hasPermission('users.manage');
 
@@ -206,7 +206,7 @@ export const UserManagementView: React.FC = () => {
   }, [refreshTrigger]);
 
   React.useEffect(() => {
-    if (!authLoading && isAuthenticated && bootstrapStatus !== 'loading') {
+    if (!authLoading && isAuthenticated) {
       void fetchAuthoritativeEmployees();
     }
     return () => {
@@ -215,7 +215,7 @@ export const UserManagementView: React.FC = () => {
         fetchAbortRef.current = null;
       }
     };
-  }, [authLoading, isAuthenticated, bootstrapStatus, fetchAuthoritativeEmployees]);
+  }, [authLoading, isAuthenticated, fetchAuthoritativeEmployees]);
 
   React.useEffect(() => {
     const handleStorageUpdate = () => {
@@ -296,7 +296,7 @@ export const UserManagementView: React.FC = () => {
         status: newStatus === 'ACTIVE' ? 'ACTIVE' : 'INACTIVE',
         login_enabled: !isCurrentlyActive ? 1 : 0
       });
-      await storageService.hydrateFromBackend();
+      await storageService.refreshCollections(['users', 'employees'], { silent: true });
       setEmployees(loadMergedPersonnel());
       triggerRefresh();
       showToast(
@@ -497,7 +497,7 @@ export const UserManagementView: React.FC = () => {
           if (formData.tempPassword && formData.tempPassword.trim().length >= 6) {
             await apiClient.updateUserPassword(editingEmployee.id, formData.tempPassword.trim());
           }
-          await storageService.hydrateFromBackend();
+          await storageService.refreshCollections(['users', 'employees'], { silent: true });
           setEmployees(loadMergedPersonnel());
           showToast(`Employee ${cleanName} updated successfully in MySQL`, 'success');
         } catch (err: any) {
@@ -532,7 +532,7 @@ export const UserManagementView: React.FC = () => {
           is_field_worker: formData.isFieldWorker ? 1 : 0,
           login_enabled: formData.loginEnabled ? 1 : 0
         });
-        await storageService.hydrateFromBackend();
+        await storageService.refreshCollections(['users', 'employees'], { silent: true });
         setEmployees(loadMergedPersonnel());
         showToast(`Employee ${cleanName} created and saved to MySQL successfully`, 'success');
       } catch (err: any) {
@@ -693,7 +693,7 @@ export const UserManagementView: React.FC = () => {
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
               {filteredUsers.length === 0 ? (
-                (authLoading || bootstrapStatus === 'loading' || isLoadingEmployees || (!hasAuthoritativeFetch && !loadError)) ? (
+                (authLoading || isLoadingEmployees || (!hasAuthoritativeFetch && !loadError)) ? (
                   <tr>
                     <td colSpan={7} className="py-12 text-center text-slate-500">
                       <Loader2 className="w-7 h-7 mx-auto mb-2 animate-spin text-amber-600" />

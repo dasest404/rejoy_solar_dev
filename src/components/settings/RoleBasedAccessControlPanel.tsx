@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useApp } from '../../context/AppContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { UserRole, Employee } from '../../types/solar';
 import {
   SystemAclConfig,
@@ -45,6 +46,7 @@ import {
 export const RoleBasedAccessControlPanel: React.FC = () => {
   const { currentRole, currentUser, switchPersona } = useAuth();
   const { showToast, triggerRefresh, refreshTrigger } = useApp();
+  const { revision } = useModuleData(['acl_config', 'acl_audit_logs', 'employees']);
 
   // Active view tab inside the ACL module
   const [aclTab, setAclTab] = useState<'matrix' | 'audit'>('matrix');
@@ -80,7 +82,7 @@ export const RoleBasedAccessControlPanel: React.FC = () => {
     syncPanelData();
     window.addEventListener('solarpulse_storage_updated', syncPanelData);
     return () => window.removeEventListener('solarpulse_storage_updated', syncPanelData);
-  }, [refreshTrigger, selectedRole, hasPendingChanges]);
+  }, [refreshTrigger, selectedRole, hasPendingChanges, revision]);
 
   // Whenever selectedRole changes, reset the pending edits to the stored role perms
   const handleRoleSelect = (role: UserRole) => {

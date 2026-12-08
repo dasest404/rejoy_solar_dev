@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { TodayAttendanceCard } from '../hrms/TodayAttendanceCard';
 import {
   Navigation,
@@ -24,8 +25,9 @@ import {
 export const FieldDashboard: React.FC = () => {
   const { setActiveView, openCustomerControlCenter, refreshTrigger, showToast } = useApp();
   const { currentUser } = useAuth();
+  const { revision } = useModuleData(['projects']);
 
-  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger]);
+  const projects = useMemo(() => storageService.getProjects(), [refreshTrigger, revision]);
 
   // Derive site work orders dynamically from projects persisted in MySQL
   const fieldTasks = useMemo(() => {

@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useApp, SettingsTab } from '../../context/AppContext';
 import { useAuth, ROLE_DEFINITIONS } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { SystemSettings } from '../../types/solar';
 import { RoleBasedAccessControlPanel } from '../settings/RoleBasedAccessControlPanel';
 import { GmailSettingsPanel } from '../settings/GmailSettingsPanel';
@@ -25,6 +26,7 @@ import {
 export const SettingsView: React.FC = () => {
   const { settings, updateSettings, showToast, triggerRefresh, activeSettingsTab, setActiveSettingsTab } = useApp();
   const { hasPermission, isAdmin } = useAuth();
+  useModuleData(['settings', 'acl_config']);
   const [form, setForm] = useState<SystemSettings>({ ...settings });
   const [isTestingTally, setIsTestingTally] = useState(false);
 

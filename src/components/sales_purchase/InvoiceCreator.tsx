@@ -2,6 +2,7 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import {
   SalesInvoice,
   InvoiceLineItem,
@@ -230,6 +231,16 @@ export const InvoiceCreator: React.FC = () => {
   const [itemUnitPrice, setItemUnitPrice] = useState<number>(0);
   const [itemTaxRate, setItemTaxRate] = useState<number>(0);
 
+  const { revision } = useModuleData([
+    'sales_invoices',
+    'boms',
+    'customers',
+    'projects',
+    'products',
+    'product_packages',
+    'warehouses'
+  ]);
+
   useEffect(() => {
     const handleStorageUpdate = () => setLocalUpdateCounter(c => c + 1);
     window.addEventListener('solarpulse_storage_updated', handleStorageUpdate);
@@ -238,56 +249,56 @@ export const InvoiceCreator: React.FC = () => {
 
   useEffect(() => {
     let mounted = true;
-    Promise.all([
-      storageService.fetchAccountingBankAccountsAsync().catch(() => null),
-      storageService.fetchProductPackagesAsync().catch(() => null)
-    ]).then(([list]) => {
-      if (!mounted || !Array.isArray(list)) return;
-      const active = list.filter((b: any) => b && b.isActive !== false);
-      setBankAccounts(active);
-      const primary = active.find((b: any) => b.isPrimary) || active[0];
-      if (primary) {
-        setPayBankAccountId(prev => (prev && active.some((b: any) => b.id === prev) ? prev : primary.id));
-        setFormBankAccountId(prev => (prev && active.some((b: any) => b.id === prev) ? prev : primary.id));
-      }
-    });
+    storageService
+      .fetchAccountingBankAccountsAsync()
+      .then(list => {
+        if (!mounted || !Array.isArray(list)) return;
+        const active = list.filter((b: any) => b && b.isActive !== false);
+        setBankAccounts(active);
+        const primary = active.find((b: any) => b.isPrimary) || active[0];
+        if (primary) {
+          setPayBankAccountId(prev => (prev && active.some((b: any) => b.id === prev) ? prev : primary.id));
+          setFormBankAccountId(prev => (prev && active.some((b: any) => b.id === prev) ? prev : primary.id));
+        }
+      })
+      .catch(() => undefined);
     return () => {
       mounted = false;
     };
-  }, [refreshTrigger, localUpdateCounter]);
+  }, []);
 
   // Storage data
   const invoices = useMemo(
     () => storageService.getSalesInvoices(),
-    [refreshTrigger, localUpdateCounter]
+    [refreshTrigger, localUpdateCounter, revision]
   );
   const customers = useMemo(
     () => storageService.getCustomers(),
-    [refreshTrigger, localUpdateCounter]
+    [refreshTrigger, localUpdateCounter, revision]
   );
   const projects = useMemo(
     () => storageService.getProjects(),
-    [refreshTrigger, localUpdateCounter]
+    [refreshTrigger, localUpdateCounter, revision]
   );
   const products = useMemo(
     () => storageService.getProducts(),
-    [refreshTrigger, localUpdateCounter]
+    [refreshTrigger, localUpdateCounter, revision]
   );
   const productPackages = useMemo<ProductPackage[]>(
     () => storageService.getProductPackages(),
-    [refreshTrigger, localUpdateCounter]
+    [refreshTrigger, localUpdateCounter, revision]
   );
   const warehouses = useMemo<Warehouse[]>(
     () => storageService.getWarehouses(),
-    [refreshTrigger, localUpdateCounter]
+    [refreshTrigger, localUpdateCounter, revision]
   );
   const boms = useMemo(
     () => storageService.getBOMs(),
-    [refreshTrigger, localUpdateCounter]
+    [refreshTrigger, localUpdateCounter, revision]
   );
   const settings = useMemo(
     () => storageService.getSettings(),
-    [refreshTrigger, localUpdateCounter, viewingInvoiceId]
+    [refreshTrigger, localUpdateCounter, viewingInvoiceId, revision]
   );
   const viewingInvoice = useMemo(
     () => (viewingInvoiceId ? invoices.find(inv => inv.id === viewingInvoiceId) || null : null),

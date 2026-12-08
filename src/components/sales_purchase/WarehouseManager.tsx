@@ -2,6 +2,7 @@ import React, { useState, useMemo } from 'react';
 import { useApp } from '../../context/AppContext';
 import { useAuth } from '../../context/AuthContext';
 import { storageService } from '../../services/storage';
+import { useModuleData } from '../../hooks/useModuleData';
 import { Warehouse, ProductItem, StockAuditRecord } from '../../types/solar';
 import {
   Building2,
@@ -67,10 +68,12 @@ export const WarehouseManager: React.FC = () => {
   const [isSubmittingAudit, setIsSubmittingAudit] = useState(false);
   const [auditError, setAuditError] = useState('');
 
+  const { revision } = useModuleData(['warehouses', 'products', 'stock_audits']);
+
   // Data Loading
-  const warehouses = useMemo(() => storageService.getWarehouses(), [refreshTrigger]);
-  const products = useMemo(() => storageService.getProducts(), [refreshTrigger]);
-  const audits = useMemo(() => storageService.getStockAudits(), [refreshTrigger]);
+  const warehouses = useMemo(() => storageService.getWarehouses(), [refreshTrigger, revision]);
+  const products = useMemo(() => storageService.getProducts(), [refreshTrigger, revision]);
+  const audits = useMemo(() => storageService.getStockAudits(), [refreshTrigger, revision]);
 
   // Overall KPIs
   const totalWarehouses = warehouses.length;

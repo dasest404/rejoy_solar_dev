@@ -227,8 +227,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
           if (isMounted) {
             saveUserProfile(verifiedProfile, verifyRes.token || undefined);
-            void storageService.hydrateFromBackend().catch((syncErr) => {
-              console.error('[Auth] Initial MySQL bootstrap sync failed:', syncErr);
+            void storageService.hydrateCoreBootstrap().catch((syncErr) => {
+              console.error('[Auth] Initial MySQL core bootstrap failed:', syncErr);
             });
           }
         } else {
@@ -284,8 +284,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
 
       saveUserProfile(authenticatedProfile, data.token);
-      void storageService.hydrateFromBackend().catch((syncErr) => {
-        console.error('[Auth] Post-login MySQL bootstrap sync failed:', syncErr);
+      void storageService.hydrateCoreBootstrap().catch((syncErr) => {
+        console.error('[Auth] Post-login MySQL core bootstrap failed:', syncErr);
       });
     } catch (err: any) {
       throw new Error(err.message || 'Authentication failed. Please verify credentials.');
@@ -360,8 +360,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       };
 
       saveUserProfile(newProfile, data.token);
-      void storageService.hydrateFromBackend().catch((syncErr) => {
-        console.error('[Auth] Post-registration MySQL bootstrap sync failed:', syncErr);
+      void storageService.hydrateCoreBootstrap().catch((syncErr) => {
+        console.error('[Auth] Post-registration MySQL core bootstrap failed:', syncErr);
       });
     } catch (err: any) {
       throw new Error(err?.message || 'Registration failed.');

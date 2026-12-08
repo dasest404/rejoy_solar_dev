@@ -381,31 +381,31 @@ apiRouter.get('/bootstrap', async (req: Request, res: Response) => {
       });
     }
 
-    const data = await dbManager.getAllData({ role: user?.role, user });
+    const scopeParam = String(req.query.scope || '').trim().toLowerCase();
+    const scope: 'full' | 'core' = scopeParam === 'core' ? 'core' : 'full';
+    const rawCollections = typeof req.query.collections === 'string' ? req.query.collections : '';
+    const collections = rawCollections
+      ? rawCollections.split(',').map(s => s.trim()).filter(Boolean)
+      : undefined;
+    const summaryParam = String(req.query.summary || '').trim().toLowerCase();
+    const summary = summaryParam === '1' || summaryParam === 'true' || scope === 'core';
+
+    const data = await dbManager.getAllData({
+      role: user?.role,
+      user,
+      scope,
+      collections,
+      summary
+    });
     const role = String(user?.role || '').trim().toUpperCase();
-    if (role !== 'ADMIN' && role !== 'SUPER ADMIN') {
+    if (role !== 'ADMIN' && role !== 'SUPER ADMIN' && Object.prototype.hasOwnProperty.call(data, 'vendor_sales_invoices')) {
       data.vendor_sales_invoices = [];
-    }
-    if (isCustomerUser(user)) {
-      data.employees = [];
-      data.users = [];
-      data.leads = [];
-      data.vendors = [];
-      data.expenses = [];
-      data.sales_returns = [];
-      data.purchase_returns = [];
-      data.purchase_orders = [];
-      data.product_packages = [];
-      data.attendance = [];
-      data.payslips = [];
-      data.stock_movements = [];
-      data.stock_audits = [];
-      data.acl_audit_logs = [];
     }
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate, max-age=0');
     res.json({
       success: true,
       requestId,
+      scope: collections ? 'selective' : scope,
       timestamp: new Date().toISOString(),
       durationMs: Date.now() - startedAt,
       data
@@ -1348,7 +1348,9 @@ apiRouter.get(['/projects', '/projects/'], async (req: Request, res: Response) =
     if (!actor) {
       return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     }
-    let projects = await dbManager.getProjects();
+    const summaryParam = String(req.query.summary || '').trim().toLowerCase();
+    const summary = summaryParam === '1' || summaryParam === 'true';
+    let projects = await dbManager.getProjects({ summary });
     if (isCustomerUser(actor)) {
       const scope = await getCustomerScopeContextNode(actor);
       projects = projects.filter((p: any) => recordMatchesCustomerScopeNode(p, scope));
@@ -1390,8 +1392,7 @@ apiRouter.get(['/projects/:id', '/projects/:id/'], async (req: Request, res: Res
       return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
     }
     const { id } = req.params;
-    const projects = await dbManager.getProjects();
-    const proj = projects.find(p => p.id === id);
+    const proj = await dbManager.getProjectById(id);
     if (!proj) {
       return res.status(404).json({ success: false, error: `Project "${id}" not found.` });
     }
