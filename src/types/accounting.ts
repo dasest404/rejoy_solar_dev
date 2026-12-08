@@ -26,6 +26,25 @@ export interface FinanceMasterOption {
   updatedAt?: string;
 }
 
+export interface Creditor {
+  id: string;
+  creditorCode?: string;
+  name: string;
+  companyName?: string;
+  creditorType?: string;
+  contactPerson?: string;
+  phone?: string;
+  email?: string;
+  panNumber?: string;
+  gstNumber?: string;
+  address?: string;
+  notes?: string;
+  isActive?: boolean;
+  createdBy?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export type AccountType = 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE' | (string & {});
 
 export interface ChartAccount {
@@ -348,4 +367,5 @@ export interface AccountingWorkspace {
   settings: AccountingSettings;
   auditLogs: AccountingAuditLog[];
   masterOptions?: FinanceMasterOption[];
+  creditors?: Creditor[];
 }

@@ -397,6 +397,12 @@ class MySqlDatabaseManager {
           status: "VARCHAR(32) DEFAULT 'PAID'",
           employee_id: "VARCHAR(64) DEFAULT ''",
           employee_name: "VARCHAR(255) DEFAULT ''",
+          vendor_id: "VARCHAR(64) DEFAULT ''",
+          creditor_id: "VARCHAR(64) DEFAULT ''",
+          creditor_name: "VARCHAR(255) DEFAULT ''",
+          tds_percentage: "DECIMAL(6,2) NOT NULL DEFAULT 0.00",
+          tds_amount: "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+          net_payable: "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
           gst_amount: "DECIMAL(14,2) DEFAULT 0.00",
           itc_eligible: "TINYINT(1) DEFAULT 0",
           bank_account_id: "VARCHAR(64) DEFAULT ''",
@@ -6317,14 +6323,33 @@ class MySqlDatabaseManager {
     };
     const mapped = (rows as any[]).map(r => {
       const expDate = formatDateOnly(r.expense_date);
+      const amount = Math.round((Number(r.amount) || 0) * 100) / 100;
+      const tdsPercentage = Math.round((Number(r.tds_percentage) || 0) * 100) / 100;
+      const tdsAmount = Math.round((Number(r.tds_amount) || 0) * 100) / 100;
+      const storedNet = r.net_payable !== null && r.net_payable !== undefined
+        ? Math.round((Number(r.net_payable) || 0) * 100) / 100
+        : null;
+      const computedNet = Math.max(0, Math.round((amount - tdsAmount) * 100) / 100);
+      const netPayable =
+        storedNet === null
+          ? computedNet
+          : storedNet === 0 && tdsAmount === 0 && amount > 0
+          ? computedNet
+          : storedNet;
       return {
         id: r.id,
         expenseNumber: r.expense_number,
         projectId: r.project_id,
         projectCode: r.project_code,
+        vendorId: r.vendor_id || '',
         vendorName: r.vendor_name,
+        creditorId: r.creditor_id || '',
+        creditorName: r.creditor_name || '',
         category: r.category,
-        amount: Number(r.amount) || 0,
+        amount,
+        tdsPercentage,
+        tdsAmount,
+        netPayable,
         expenseDate: expDate,
         date: expDate,
         paymentMode: r.payment_mode,
@@ -6362,9 +6387,18 @@ class MySqlDatabaseManager {
     const expenseNumber = item.expenseNumber ?? item.expenseNo ?? item.expense_number ?? existing?.expense_number ?? id;
     const projectId = item.projectId ?? item.project_id ?? existing?.project_id ?? '';
     const projectCode = item.projectCode ?? item.project_code ?? existing?.project_code ?? '';
-    const vendorName = item.vendorName ?? item.vendor ?? item.vendor_name ?? existing?.vendor_name ?? 'General Vendor';
+    const vendorId = item.vendorId ?? item.vendor_id ?? existing?.vendor_id ?? '';
+    const creditorId = item.creditorId ?? item.creditor_id ?? existing?.creditor_id ?? '';
+    const creditorName = item.creditorName ?? item.creditor_name ?? existing?.creditor_name ?? '';
+    const vendorName = item.vendorName ?? item.vendor ?? item.vendor_name ?? existing?.vendor_name ?? (creditorName || 'General Expense');
     const category = item.category ?? item.expenseCategory ?? existing?.category ?? 'General';
-    const amount = Number(item.amount ?? existing?.amount) || 0;
+    const amount = Math.round((Number(item.amount ?? existing?.amount) || 0) * 100) / 100;
+    const tdsPercentage = Math.max(0, Math.min(100, Math.round((Number(item.tdsPercentage ?? item.tds_percentage ?? existing?.tds_percentage) || 0) * 100) / 100));
+    const rawTdsAmount = item.tdsAmount ?? item.tds_amount ?? existing?.tds_amount;
+    const tdsAmount = rawTdsAmount !== undefined && rawTdsAmount !== null && rawTdsAmount !== ''
+      ? Math.max(0, Math.min(amount, Math.round((Number(rawTdsAmount) || 0) * 100) / 100))
+      : Math.round(((amount * tdsPercentage) / 100) * 100) / 100;
+    const netPayable = Math.max(0, Math.round((amount - tdsAmount) * 100) / 100);
     const paymentMode = item.paymentMode ?? item.paymentMethod ?? item.payment_mode ?? existing?.payment_mode ?? 'Bank Payment';
     const referenceNo = item.referenceNo ?? item.referenceNumber ?? item.reference_no ?? existing?.reference_no ?? '';
     const notes = item.notes ?? existing?.notes ?? '';
@@ -6387,17 +6421,23 @@ class MySqlDatabaseManager {
 
     const sql = `
       INSERT INTO \`solar_expenses\` (
-        \`id\`, \`expense_number\`, \`project_id\`, \`project_code\`, \`vendor_name\`,
-        \`category\`, \`amount\`, \`expense_date\`, \`payment_mode\`, \`reference_no\`,
+        \`id\`, \`expense_number\`, \`project_id\`, \`project_code\`,
+        \`vendor_id\`, \`vendor_name\`, \`creditor_id\`, \`creditor_name\`,
+        \`category\`, \`amount\`, \`tds_percentage\`, \`tds_amount\`, \`net_payable\`,
+        \`expense_date\`, \`payment_mode\`, \`reference_no\`,
         \`notes\`, \`receipt_url\`, \`approved_by\`,
         \`expense_type\`, \`status\`, \`employee_id\`, \`employee_name\`, \`gst_amount\`, \`itc_eligible\`,
         \`bank_account_id\`, \`expense_account_id\`, \`journal_entry_id\`, \`approved_at\`, \`rejection_reason\`, \`paid_at\`, \`paid_by\`,
         \`tally_sync_status\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         \`project_id\` = VALUES(\`project_id\`), \`project_code\` = VALUES(\`project_code\`),
-        \`vendor_name\` = VALUES(\`vendor_name\`), \`category\` = VALUES(\`category\`),
-        \`amount\` = VALUES(\`amount\`), \`expense_date\` = VALUES(\`expense_date\`),
+        \`vendor_id\` = VALUES(\`vendor_id\`), \`vendor_name\` = VALUES(\`vendor_name\`),
+        \`creditor_id\` = VALUES(\`creditor_id\`), \`creditor_name\` = VALUES(\`creditor_name\`),
+        \`category\` = VALUES(\`category\`),
+        \`amount\` = VALUES(\`amount\`), \`tds_percentage\` = VALUES(\`tds_percentage\`),
+        \`tds_amount\` = VALUES(\`tds_amount\`), \`net_payable\` = VALUES(\`net_payable\`),
+        \`expense_date\` = VALUES(\`expense_date\`),
         \`payment_mode\` = VALUES(\`payment_mode\`), \`reference_no\` = VALUES(\`reference_no\`),
         \`notes\` = VALUES(\`notes\`), \`receipt_url\` = VALUES(\`receipt_url\`),
         \`approved_by\` = VALUES(\`approved_by\`), \`expense_type\` = VALUES(\`expense_type\`),
@@ -6410,8 +6450,10 @@ class MySqlDatabaseManager {
         \`tally_sync_status\` = VALUES(\`tally_sync_status\`)
     `;
     await this.pool!.query(sql, [
-      id, expenseNumber, projectId, projectCode, vendorName,
-      category, amount, expDate, paymentMode, referenceNo,
+      id, expenseNumber, projectId, projectCode,
+      vendorId, vendorName, creditorId, creditorName,
+      category, amount, tdsPercentage, tdsAmount, netPayable,
+      expDate, paymentMode, referenceNo,
       notes, receiptUrl, approvedBy,
       expenseType, status, employeeId, employeeName, gstAmount, itcEligible,
       bankAccountId, expenseAccountId, journalEntryId, approvedAt, rejectionReason, paidAt, paidBy,
@@ -6424,9 +6466,15 @@ class MySqlDatabaseManager {
       expenseNumber,
       projectId,
       projectCode,
+      vendorId,
       vendorName,
+      creditorId,
+      creditorName,
       category,
       amount,
+      tdsPercentage,
+      tdsAmount,
+      netPayable,
       expenseDate: expDate,
       date: expDate,
       paymentMode,

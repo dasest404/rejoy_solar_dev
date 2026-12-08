@@ -3,7 +3,7 @@
  * Provides unified async communication with /api/* endpoints
  */
 
-import type { CustomerInvoiceBomLookupResult } from '../types/solar';
+import type { CustomerInvoiceBomLookupResult, Creditor } from '../types/solar';
 import type { BankRegisterResult } from '../components/finance/accountingUtils';
 
 export type ApiErrorCategory = 'AUTH' | 'DB' | 'NETWORK' | 'TIMEOUT' | 'SERVER';
@@ -2543,6 +2543,58 @@ class ApiClient {
       method: 'DELETE'
     });
     await this.parseJsonResponse(res, 'Failed to delete bank reconciliation draft');
+  }
+
+  async searchAccountingCreditors(params?: {
+    q?: string;
+    page?: number;
+    limit?: number;
+  }): Promise<{
+    data: Creditor[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    const sp = new URLSearchParams();
+    if (params?.q) sp.set('q', params.q);
+    if (params?.page) sp.set('page', String(params.page));
+    if (params?.limit) sp.set('limit', String(params.limit));
+    const qs = sp.toString();
+    const res = await this.request(`${this.baseUrl}/accounting/creditors/search${qs ? `?${qs}` : ''}`, {
+      headers: this.getAuthHeaders()
+    });
+    const json = await this.parseJsonResponse(res, 'Failed to search creditors');
+    return {
+      data: Array.isArray(json?.data) ? json.data : [],
+      pagination: json?.pagination || { page: 1, limit: 20, total: 0, totalPages: 1, hasMore: false }
+    };
+  }
+
+  async getAccountingCreditors(): Promise<Creditor[]> {
+    const res = await this.request(`${this.baseUrl}/accounting/creditors`, {
+      headers: this.getAuthHeaders()
+    });
+    const json = await this.parseJsonResponse(res, 'Failed to load creditors');
+    return Array.isArray(json?.data) ? json.data : [];
+  }
+
+  async createAccountingCreditor(payload: {
+    name: string;
+    companyName?: string;
+    creditorType?: string;
+    contactPerson?: string;
+    phone?: string;
+    email?: string;
+    panNumber?: string;
+    gstNumber?: string;
+    address?: string;
+    notes?: string;
+  }): Promise<Creditor> {
+    const res = await this.request(`${this.baseUrl}/accounting/creditors`, {
+      method: 'POST',
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    const json = await this.parseJsonResponse(res, 'Failed to create creditor');
+    return json.data;
   }
 
   async saveAccountingExpense(payload: any): Promise<any> {

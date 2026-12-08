@@ -511,6 +511,12 @@ class AccountingService {
         ['status', "VARCHAR(32) DEFAULT 'PAID'"],
         ['employee_id', "VARCHAR(64) DEFAULT ''"],
         ['employee_name', "VARCHAR(255) DEFAULT ''"],
+        ['vendor_id', "VARCHAR(64) DEFAULT ''"],
+        ['creditor_id', "VARCHAR(64) DEFAULT ''"],
+        ['creditor_name', "VARCHAR(255) DEFAULT ''"],
+        ['tds_percentage', 'DECIMAL(6,2) NOT NULL DEFAULT 0.00'],
+        ['tds_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['net_payable', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
         ['gst_amount', 'DECIMAL(14,2) DEFAULT 0.00'],
         ['itc_eligible', 'TINYINT(1) DEFAULT 0'],
         ['bank_account_id', "VARCHAR(64) DEFAULT ''"],
@@ -797,6 +803,33 @@ class AccountingService {
       );
     }
 
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS \`solar_acc_creditors\` (
+        \`id\` VARCHAR(64) PRIMARY KEY,
+        \`creditor_code\` VARCHAR(64) DEFAULT '',
+        \`name\` VARCHAR(255) NOT NULL,
+        \`company_name\` VARCHAR(255) DEFAULT '',
+        \`creditor_type\` VARCHAR(64) DEFAULT 'Service Provider',
+        \`contact_person\` VARCHAR(255) DEFAULT '',
+        \`phone\` VARCHAR(64) DEFAULT '',
+        \`email\` VARCHAR(255) DEFAULT '',
+        \`pan_number\` VARCHAR(32) DEFAULT '',
+        \`gst_number\` VARCHAR(32) DEFAULT '',
+        \`address\` TEXT,
+        \`notes\` TEXT,
+        \`is_active\` TINYINT(1) NOT NULL DEFAULT 1,
+        \`created_by\` VARCHAR(255) DEFAULT '',
+        \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX \`idx_creditor_name\` (\`name\`),
+        INDEX \`idx_creditor_active\` (\`is_active\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    await pool.query(
+      'UPDATE `solar_expenses` SET `net_payable` = ROUND(GREATEST(0, `amount` - COALESCE(`tds_amount`, 0)), 2) WHERE `net_payable` = 0 AND `amount` > 0 AND COALESCE(`tds_amount`, 0) = 0'
+    ).catch(() => {});
+
     this.schemaReady = true;
   }
 
@@ -963,6 +996,228 @@ class AccountingService {
       }
     } catch {}
     return 'BANK';
+  }
+
+  private mapCreditorRow(r: any): any {
+    return {
+      id: r.id,
+      creditorCode: r.creditor_code || '',
+      name: r.name,
+      companyName: r.company_name || '',
+      creditorType: r.creditor_type || 'Service Provider',
+      contactPerson: r.contact_person || '',
+      phone: r.phone || '',
+      email: r.email || '',
+      panNumber: r.pan_number || '',
+      gstNumber: r.gst_number || '',
+      address: r.address || '',
+      notes: r.notes || '',
+      isActive: r.is_active !== 0,
+      createdBy: r.created_by || '',
+      createdAt: r.created_at,
+      updatedAt: r.updated_at
+    };
+  }
+
+  public async getCreditors(pool: mysql.Pool): Promise<any[]> {
+    await this.ensureAccountingSchema(pool);
+    const [rows]: any = await pool.query(
+      'SELECT * FROM `solar_acc_creditors` WHERE `is_active` = 1 ORDER BY `name` ASC, `created_at` DESC'
+    );
+    return (rows || []).map((r: any) => this.mapCreditorRow(r));
+  }
+
+  public async searchCreditors(
+    pool: mysql.Pool,
+    options?: { q?: string; page?: number; limit?: number }
+  ): Promise<{
+    data: any[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    await this.ensureAccountingSchema(pool);
+    const q = String(options?.q || '').trim();
+    const page = Math.max(1, Math.floor(Number(options?.page) || 1));
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(options?.limit) || 20)));
+    const offset = (page - 1) * limit;
+
+    const whereParts: string[] = ['`is_active` = 1'];
+    const params: any[] = [];
+
+    if (q) {
+      const like = `%${q.replace(/[\\%_]/g, m => `\\${m}`)}%`;
+      const digits = q.replace(/\D/g, '');
+      const textMatch = `(
+        LOWER(\`name\`) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`company_name\`, '')) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`creditor_code\`, '')) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`id\`, '')) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`contact_person\`, '')) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`phone\`, '')) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`email\`, '')) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`pan_number\`, '')) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`gst_number\`, '')) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`creditor_type\`, '')) LIKE LOWER(?)
+      )`;
+      if (digits.length >= 3) {
+        const phoneDigitsLike = `%${digits}%`;
+        whereParts.push(`(${textMatch} OR REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(\`phone\`, ''), ' ', ''), '-', ''), '+', ''), '(', '') LIKE ?)`);
+        params.push(like, like, like, like, like, like, like, like, like, like, phoneDigitsLike);
+      } else {
+        whereParts.push(textMatch);
+        params.push(like, like, like, like, like, like, like, like, like, like);
+      }
+    }
+
+    const whereSql = `WHERE ${whereParts.join(' AND ')}`;
+    const [countRows]: any = await pool.query(
+      `SELECT COUNT(*) AS total FROM \`solar_acc_creditors\` ${whereSql}`,
+      params
+    );
+    const total = Number(countRows?.[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    const [rows]: any = await pool.query(
+      `SELECT * FROM \`solar_acc_creditors\` ${whereSql} ORDER BY \`name\` ASC, \`created_at\` DESC LIMIT ? OFFSET ?`,
+      [...params, limit, offset]
+    );
+    const data = (rows || []).map((r: any) => this.mapCreditorRow(r));
+    return {
+      data,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasMore: offset + data.length < total
+      }
+    };
+  }
+
+  public async createCreditor(pool: mysql.Pool, data: any, actor: any): Promise<any> {
+    await this.ensureAccountingSchema(pool);
+    const name = String(data?.name || '').trim().replace(/\s+/g, ' ');
+    if (!name || name.length < 2) {
+      throw createHttpError('Creditor / Payee Name is required (at least 2 characters).', 400);
+    }
+    if (name.length > 200) {
+      throw createHttpError('Creditor / Payee Name must be 200 characters or fewer.', 400);
+    }
+
+    const companyName = String(data?.companyName || '').trim().replace(/\s+/g, ' ');
+    const creditorType = String(data?.creditorType || 'Service Provider').trim().slice(0, 64) || 'Service Provider';
+    const contactPerson = String(data?.contactPerson || '').trim().replace(/\s+/g, ' ').slice(0, 200);
+    const phone = String(data?.phone || '').trim().slice(0, 64);
+    const email = String(data?.email || '').trim().toLowerCase().slice(0, 200);
+    const panNumber = String(data?.panNumber || '').trim().toUpperCase().replace(/\s+/g, '');
+    const gstNumber = String(data?.gstNumber || '').trim().toUpperCase().replace(/\s+/g, '');
+    const address = String(data?.address || '').trim();
+    const notes = String(data?.notes || '').trim();
+    const requestedCode = String(data?.creditorCode || '').trim().toUpperCase().replace(/\s+/g, '');
+
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw createHttpError('Please enter a valid email address for the creditor.', 400);
+    }
+    if (panNumber && !/^[A-Z0-9]{10}$/.test(panNumber)) {
+      throw createHttpError('PAN number must be 10 alphanumeric characters (leave blank if unavailable).', 400);
+    }
+    if (gstNumber && !/^[A-Z0-9]{15}$/.test(gstNumber)) {
+      throw createHttpError('GSTIN must be 15 alphanumeric characters (leave blank if unregistered).', 400);
+    }
+
+    const phoneDigits = phone.replace(/\D/g, '');
+    const phoneLast10 = phoneDigits.length >= 10 ? phoneDigits.slice(-10) : phoneDigits;
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [existingRows]: any = await conn.query(
+        'SELECT `id`, `creditor_code`, `name`, `phone`, `email`, `pan_number`, `gst_number` FROM `solar_acc_creditors` FOR UPDATE'
+      );
+      const normName = name.toLowerCase();
+      const existingCodes = new Set<string>();
+      for (const row of existingRows || []) {
+        const exCode = String(row.creditor_code || '').trim().toUpperCase();
+        if (exCode) existingCodes.add(exCode);
+        if (requestedCode && exCode && exCode === requestedCode) {
+          throw createHttpError(`Creditor code "${requestedCode}" already exists.`, 409);
+        }
+        if (String(row.name || '').trim().replace(/\s+/g, ' ').toLowerCase() === normName) {
+          throw createHttpError(`A creditor named "${name}" already exists.`, 409);
+        }
+        const exPan = String(row.pan_number || '').trim().toUpperCase();
+        if (panNumber && exPan && exPan === panNumber) {
+          throw createHttpError(`A creditor with PAN "${panNumber}" already exists (${row.name}).`, 409);
+        }
+        const exGst = String(row.gst_number || '').trim().toUpperCase();
+        if (gstNumber && exGst && exGst === gstNumber) {
+          throw createHttpError(`A creditor with GSTIN "${gstNumber}" already exists (${row.name}).`, 409);
+        }
+        const exEmail = String(row.email || '').trim().toLowerCase();
+        if (email && exEmail && exEmail === email) {
+          throw createHttpError(`A creditor with email "${email}" already exists (${row.name}).`, 409);
+        }
+        if (phoneDigits.length >= 7) {
+          const exDigits = String(row.phone || '').replace(/\D/g, '');
+          const exLast10 = exDigits.length >= 10 ? exDigits.slice(-10) : exDigits;
+          if (exDigits && (exDigits === phoneDigits || (phoneLast10.length >= 10 && exLast10 === phoneLast10))) {
+            throw createHttpError(`A creditor with phone "${phone}" already exists (${row.name}).`, 409);
+          }
+        }
+      }
+
+      let creditorCode = requestedCode;
+      if (!creditorCode) {
+        for (let attempt = 0; attempt < 10; attempt++) {
+          const candidate = `CRD-${randDigits(4)}`;
+          if (!existingCodes.has(candidate)) {
+            creditorCode = candidate;
+            break;
+          }
+        }
+        if (!creditorCode) creditorCode = `CRD-${randHex(3)}`;
+      }
+
+      const id = `crd-${Date.now()}-${randHex(2).toLowerCase()}`;
+      await conn.query(
+        `INSERT INTO \`solar_acc_creditors\`
+         (\`id\`, \`creditor_code\`, \`name\`, \`company_name\`, \`creditor_type\`, \`contact_person\`, \`phone\`, \`email\`, \`pan_number\`, \`gst_number\`, \`address\`, \`notes\`, \`is_active\`, \`created_by\`)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+        [
+          id,
+          creditorCode,
+          name,
+          companyName || name,
+          creditorType,
+          contactPerson || name,
+          phone,
+          email,
+          panNumber,
+          gstNumber,
+          address,
+          notes,
+          String(actor?.name || actor?.email || 'Admin')
+        ]
+      );
+
+      await this.logAudit(
+        conn,
+        actor,
+        'CREDITORS',
+        'CREATE_CREDITOR',
+        id,
+        creditorCode,
+        `Created creditor ${name} (${creditorCode})`
+      );
+
+      const [createdRows]: any = await conn.query('SELECT * FROM `solar_acc_creditors` WHERE `id` = ? LIMIT 1', [id]);
+      await conn.commit();
+      return this.mapCreditorRow(createdRows[0]);
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   private async logAudit(
@@ -1232,7 +1487,8 @@ class AccountingService {
       [depLogs],
       [settingsRows],
       [auditLogs],
-      [masterOptionsRows]
+      [masterOptionsRows],
+      [creditorRows]
     ]: any = await Promise.all([
       pool.query('SELECT * FROM `solar_acc_accounts` ORDER BY `code` ASC'),
       pool.query('SELECT * FROM `solar_acc_journal_entries` ORDER BY `entry_date` DESC, `created_at` DESC'),
@@ -1248,7 +1504,8 @@ class AccountingService {
       pool.query('SELECT * FROM `solar_acc_asset_depreciation` ORDER BY `run_date` DESC, `created_at` DESC'),
       pool.query("SELECT * FROM `solar_acc_settings` WHERE `id` = 'default' LIMIT 1"),
       pool.query('SELECT * FROM `solar_acc_audit_logs` ORDER BY `created_at` DESC LIMIT 200'),
-      pool.query('SELECT * FROM `solar_acc_master_options` WHERE `is_active` = 1 ORDER BY `option_group` ASC, `is_system` DESC, `label` ASC')
+      pool.query('SELECT * FROM `solar_acc_master_options` WHERE `is_active` = 1 ORDER BY `option_group` ASC, `is_system` DESC, `label` ASC'),
+      pool.query('SELECT * FROM `solar_acc_creditors` WHERE `is_active` = 1 ORDER BY `name` ASC, `created_at` DESC')
     ]);
 
     const sourceBankMaps = await this.resolveBankRegisterMaps(pool);
@@ -1643,7 +1900,8 @@ class AccountingService {
           createdAt: l.created_at
         };
       }),
-      masterOptions: (masterOptionsRows || []).map((r: any) => this.mapMasterOptionRow(r))
+      masterOptions: (masterOptionsRows || []).map((r: any) => this.mapMasterOptionRow(r)),
+      creditors: (creditorRows || []).map((r: any) => this.mapCreditorRow(r))
     };
   }
 
@@ -3337,7 +3595,34 @@ class AccountingService {
   public async saveExpenseWithWorkflow(pool: mysql.Pool, data: any, actor: any): Promise<any> {
     await this.ensureAccountingSchema(pool);
     const amount = round2(data.amount || 0);
-    if (amount <= 0) throw new Error('Expense amount must be positive.');
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw createHttpError('Expense amount must be greater than zero.', 400);
+    }
+
+    const rawTdsPct = data.tdsPercentage !== undefined && data.tdsPercentage !== null && data.tdsPercentage !== ''
+      ? Number(data.tdsPercentage)
+      : 0;
+    if (!Number.isFinite(rawTdsPct) || rawTdsPct < 0) {
+      throw createHttpError('TDS percentage cannot be negative.', 400);
+    }
+    if (rawTdsPct > 100) {
+      throw createHttpError('TDS percentage cannot exceed 100%.', 400);
+    }
+    const tdsPercentage = round2(rawTdsPct);
+
+    const hasExplicitTdsAmount =
+      data.tdsAmount !== undefined && data.tdsAmount !== null && data.tdsAmount !== '';
+    const rawTdsAmt = hasExplicitTdsAmount
+      ? Number(data.tdsAmount)
+      : round2((amount * tdsPercentage) / 100);
+    if (!Number.isFinite(rawTdsAmt) || rawTdsAmt < 0) {
+      throw createHttpError('TDS amount cannot be negative.', 400);
+    }
+    const tdsAmount = round2(rawTdsAmt);
+    if (tdsAmount > amount) {
+      throw createHttpError('TDS amount cannot exceed the total expense amount.', 400);
+    }
+    const netPayable = round2(Math.max(0, amount - tdsAmount));
 
     const conn = await pool.getConnection();
     try {
@@ -3349,11 +3634,14 @@ class AccountingService {
       const [existingRows]: any = await conn.query('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1', [id]);
       const existing = existingRows?.[0];
       if (existing && (existing.status === 'PAID' || existing.journal_entry_id)) {
-        throw new Error('Disbursed expenses posted to the General Ledger cannot be edited.');
+        throw createHttpError('Disbursed expenses posted to the General Ledger cannot be edited.', 400);
       }
 
       const expNo = data.expenseNumber || existing?.expense_number || `EXP-${expDate.slice(0, 4)}-${randDigits(4)}`;
       const gstAmount = round2(data.gstAmount || 0);
+      if (gstAmount < 0) {
+        throw createHttpError('GST amount cannot be negative.', 400);
+      }
       const itcEligible = Boolean(data.itcEligible && gstAmount > 0);
       const rawEntryType = String(data.expenseType || 'DIRECT_EXPENSE').trim().toUpperCase();
       let expenseType = rawEntryType || 'DIRECT_EXPENSE';
@@ -3375,6 +3663,35 @@ class AccountingService {
         } catch {}
       }
 
+      let vendorId = String(data.vendorId || '').trim();
+      let resolvedVendorName = '';
+      if (vendorId) {
+        const [vRows]: any = await conn.query('SELECT `id`, `name` FROM `solar_vendors` WHERE `id` = ? LIMIT 1', [vendorId]);
+        if (!vRows?.length) {
+          throw createHttpError('Selected vendor record was not found.', 400);
+        }
+        resolvedVendorName = String(vRows[0].name || '').trim();
+      }
+
+      let creditorId = String(data.creditorId || '').trim();
+      let creditorName = '';
+      if (creditorId) {
+        const [cRows]: any = await conn.query('SELECT `id`, `name` FROM `solar_acc_creditors` WHERE `id` = ? LIMIT 1', [creditorId]);
+        if (!cRows?.length) {
+          throw createHttpError('Selected creditor record was not found.', 400);
+        }
+        creditorName = String(cRows[0].name || '').trim();
+      } else if (data.creditorName) {
+        creditorName = String(data.creditorName).trim().slice(0, 255);
+      }
+
+      const employeeName = String(data.employeeName || '').trim();
+      const rawCustomVendor = String(data.vendorName || '').trim();
+      const storedVendorName =
+        (requiresEmployee && employeeName)
+          ? employeeName
+          : resolvedVendorName || creditorName || rawCustomVendor || 'General Expense';
+
       const needsApproval = Boolean(settings.require_expense_approval) && amount >= Number(settings.approval_threshold || 0);
       let status = data.status && data.status !== 'PAID' ? data.status : '';
       if (!status || (existing && existing.status === 'REJECTED')) {
@@ -3385,29 +3702,37 @@ class AccountingService {
 
       await conn.query(
         `INSERT INTO \`solar_expenses\`
-         (\`id\`, \`expense_number\`, \`project_id\`, \`project_code\`, \`vendor_name\`, \`category\`, \`amount\`, \`expense_date\`, \`payment_mode\`, \`reference_no\`, \`notes\`, \`receipt_url\`, \`approved_by\`, \`expense_type\`, \`status\`, \`employee_id\`, \`employee_name\`, \`gst_amount\`, \`itc_eligible\`, \`bank_account_id\`, \`expense_account_id\`, \`rejection_reason\`, \`tally_sync_status\`)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'NOT SYNCED')
+         (\`id\`, \`expense_number\`, \`project_id\`, \`project_code\`, \`vendor_id\`, \`vendor_name\`, \`creditor_id\`, \`creditor_name\`, \`category\`, \`amount\`, \`tds_percentage\`, \`tds_amount\`, \`net_payable\`, \`expense_date\`, \`payment_mode\`, \`reference_no\`, \`notes\`, \`receipt_url\`, \`approved_by\`, \`expense_type\`, \`status\`, \`employee_id\`, \`employee_name\`, \`gst_amount\`, \`itc_eligible\`, \`bank_account_id\`, \`expense_account_id\`, \`rejection_reason\`, \`tally_sync_status\`)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'NOT SYNCED')
          ON DUPLICATE KEY UPDATE
-           \`project_id\` = VALUES(\`project_id\`), \`project_code\` = VALUES(\`project_code\`), \`vendor_name\` = VALUES(\`vendor_name\`), \`category\` = VALUES(\`category\`),
-           \`amount\` = VALUES(\`amount\`), \`expense_date\` = VALUES(\`expense_date\`), \`payment_mode\` = VALUES(\`payment_mode\`),
+           \`project_id\` = VALUES(\`project_id\`), \`project_code\` = VALUES(\`project_code\`),
+           \`vendor_id\` = VALUES(\`vendor_id\`), \`vendor_name\` = VALUES(\`vendor_name\`),
+           \`creditor_id\` = VALUES(\`creditor_id\`), \`creditor_name\` = VALUES(\`creditor_name\`),
+           \`category\` = VALUES(\`category\`),
+           \`amount\` = VALUES(\`amount\`), \`tds_percentage\` = VALUES(\`tds_percentage\`),
+           \`tds_amount\` = VALUES(\`tds_amount\`), \`net_payable\` = VALUES(\`net_payable\`),
+           \`expense_date\` = VALUES(\`expense_date\`), \`payment_mode\` = VALUES(\`payment_mode\`),
            \`reference_no\` = VALUES(\`reference_no\`), \`notes\` = VALUES(\`notes\`), \`receipt_url\` = VALUES(\`receipt_url\`),
            \`approved_by\` = VALUES(\`approved_by\`), \`expense_type\` = VALUES(\`expense_type\`), \`status\` = VALUES(\`status\`),
            \`employee_id\` = VALUES(\`employee_id\`), \`employee_name\` = VALUES(\`employee_name\`),
            \`gst_amount\` = VALUES(\`gst_amount\`), \`itc_eligible\` = VALUES(\`itc_eligible\`), \`expense_account_id\` = VALUES(\`expense_account_id\`),
            \`rejection_reason\` = ''`,
         [
-          id, expNo, data.projectId || '', data.projectCode || '', data.vendorName || data.employeeName || 'General Expense',
-          data.category || 'Travel & Food', amount, expDate, data.paymentMode || 'Bank Payment',
+          id, expNo, data.projectId || '', data.projectCode || '',
+          vendorId, storedVendorName, creditorId, creditorName,
+          data.category || 'Travel & Food', amount, tdsPercentage, tdsAmount, netPayable,
+          expDate, data.paymentMode || 'Bank Payment',
           data.referenceNo || '', data.notes || '', data.receiptUrl || '',
           status === 'APPROVED' ? String(actor?.name || 'Auto-Approved') : '',
-          expenseType, status, data.employeeId || '', data.employeeName || '',
+          expenseType, status, data.employeeId || '', employeeName,
           gstAmount, itcEligible ? 1 : 0, data.bankAccountId || '', expenseAccountId
         ]
       );
 
-      await this.logAudit(conn, actor, 'EXPENSES', existing ? 'UPDATE_EXPENSE' : 'SAVE_EXPENSE', id, expNo, `${existing ? 'Updated' : 'Submitted'} ${expenseType} ${expNo} for ₹${amount.toFixed(2)} (${status})`);
+      const tdsNote = tdsAmount > 0 ? ` (TDS ₹${tdsAmount.toFixed(2)}, Net Payable ₹${netPayable.toFixed(2)})` : '';
+      await this.logAudit(conn, actor, 'EXPENSES', existing ? 'UPDATE_EXPENSE' : 'SAVE_EXPENSE', id, expNo, `${existing ? 'Updated' : 'Submitted'} ${expenseType} ${expNo} for ₹${amount.toFixed(2)}${tdsNote} (${status})`);
       await conn.commit();
-      return { id, expenseNumber: expNo, status };
+      return { id, expenseNumber: expNo, status, tdsPercentage, tdsAmount, netPayable };
     } catch (err) {
       await conn.rollback();
       throw err;
@@ -3471,6 +3796,10 @@ class AccountingService {
       if (!bank) throw new Error('Valid payment Cash/Bank account is required.');
 
       const amount = round2(Number(exp.amount || 0));
+      const tdsAmount = round2(Math.max(0, Math.min(amount, Number(exp.tds_amount || 0))));
+      const netPayable = round2(Math.max(0, amount - tdsAmount));
+      const tdsPercentage = round2(Number(exp.tds_percentage || 0));
+
       const gst = round2(Number(exp.gst_amount || 0));
       const itc = Boolean(exp.itc_eligible && gst > 0 && gst < amount);
       const netExp = itc ? round2(amount - gst) : amount;
@@ -3478,14 +3807,31 @@ class AccountingService {
       const isCashBank = (await this.getRegisterBaseBehavior(conn, bank.account_type)) === 'CASH';
       const bankCoaId = bank.coa_account_id || (isCashBank ? settings.default_cash_account_id : settings.default_bank_account_id);
 
+      let partyType = 'VENDOR';
+      let partyId = String(exp.vendor_id || '').trim();
+      let partyName = String(exp.vendor_name || exp.creditor_name || 'General Expense').trim();
+      if (exp.employee_id) {
+        partyType = 'EMPLOYEE';
+        partyId = String(exp.employee_id).trim();
+        partyName = String(exp.employee_name || exp.vendor_name || 'Employee').trim();
+      } else if (exp.creditor_id && !exp.vendor_id) {
+        partyType = 'CREDITOR';
+        partyId = String(exp.creditor_id).trim();
+        partyName = String(exp.creditor_name || exp.vendor_name || 'Creditor').trim();
+      } else if (exp.creditor_id && exp.creditor_name) {
+        partyType = 'CREDITOR';
+        partyId = String(exp.creditor_id).trim();
+        partyName = String(exp.creditor_name).trim();
+      }
+
       const jLines: any[] = [
         {
           accountId: expAccId,
-          description: `${exp.category} - ${exp.vendor_name || exp.employee_name}`,
+          description: `${exp.category} - ${partyName}`,
           projectId: exp.project_id || '',
-          partyType: exp.employee_id ? 'EMPLOYEE' : 'VENDOR',
-          partyId: exp.employee_id || '',
-          partyName: exp.employee_name || exp.vendor_name || '',
+          partyType,
+          partyId,
+          partyName,
           debit: netExp,
           credit: 0
         }
@@ -3499,14 +3845,28 @@ class AccountingService {
           credit: 0
         });
       }
-      jLines.push({
-        accountId: bankCoaId,
-        description: `Disbursed via ${bank.account_name}`,
-        projectId: exp.project_id || '',
-        bankAccountId: bank.id,
-        debit: 0,
-        credit: amount
-      });
+      if (netPayable > 0) {
+        jLines.push({
+          accountId: bankCoaId,
+          description: `Disbursed via ${bank.account_name}`,
+          projectId: exp.project_id || '',
+          bankAccountId: bank.id,
+          debit: 0,
+          credit: netPayable
+        });
+      }
+      if (tdsAmount > 0) {
+        jLines.push({
+          accountId: settings.default_tds_account_id || 'acc-2150',
+          description: `TDS Deducted${tdsPercentage > 0 ? ` (${tdsPercentage}%)` : ''} - ${exp.expense_number}`,
+          projectId: exp.project_id || '',
+          partyType,
+          partyId,
+          partyName,
+          debit: 0,
+          credit: tdsAmount
+        });
+      }
 
       const journalEntryId = await this.insertAndPostJournalTx(
         conn,
@@ -3515,25 +3875,66 @@ class AccountingService {
           referenceType: 'EXPENSE_PAYMENT',
           referenceId: exp.id,
           referenceNumber: exp.expense_number,
-          narration: `Expense disbursement ${exp.expense_number} (${exp.category})`,
+          narration: `Expense disbursement ${exp.expense_number} (${exp.category})${tdsAmount > 0 ? ` | Net ₹${netPayable.toFixed(2)}, TDS ₹${tdsAmount.toFixed(2)}` : ''}`,
           status: 'POSTED',
           lines: jLines
         },
         actor
       );
 
+      if (netPayable > 0) {
+        await conn.query(
+          'UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?',
+          [netPayable, bank.id]
+        );
+      }
       await conn.query(
-        'UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?',
-        [amount, bank.id]
-      );
-      await conn.query(
-        'UPDATE `solar_expenses` SET `status` = ?, `bank_account_id` = ?, `journal_entry_id` = ?, `paid_at` = ?, `paid_by` = ?, `approved_by` = COALESCE(NULLIF(`approved_by`, ""), ?) WHERE `id` = ?',
-        ['PAID', bank.id, journalEntryId, new Date().toISOString(), String(actor?.name || 'Admin'), String(actor?.name || 'Admin'), id]
+        'UPDATE `solar_expenses` SET `status` = ?, `net_payable` = ?, `bank_account_id` = ?, `journal_entry_id` = ?, `paid_at` = ?, `paid_by` = ?, `approved_by` = COALESCE(NULLIF(`approved_by`, ""), ?) WHERE `id` = ?',
+        ['PAID', netPayable, bank.id, journalEntryId, new Date().toISOString(), String(actor?.name || 'Admin'), String(actor?.name || 'Admin'), id]
       );
 
-      await this.logAudit(conn, actor, 'EXPENSES', 'PAY_EXPENSE', id, exp.expense_number, `Disbursed ₹${amount.toFixed(2)} for ${exp.expense_number} via ${bank.account_name}`);
+      if (tdsAmount > 0) {
+        let pan = '';
+        if (exp.creditor_id) {
+          const [cPanRows]: any = await conn.query('SELECT `pan_number` FROM `solar_acc_creditors` WHERE `id` = ? LIMIT 1', [exp.creditor_id]);
+          pan = String(cPanRows?.[0]?.pan_number || '');
+        }
+        if (!pan && exp.vendor_id) {
+          const [vPanRows]: any = await conn.query('SELECT `pan_number` FROM `solar_vendors` WHERE `id` = ? LIMIT 1', [exp.vendor_id]);
+          pan = String(vPanRows?.[0]?.pan_number || '');
+        }
+        const effectiveRate = tdsPercentage > 0 ? tdsPercentage : round2((tdsAmount / Math.max(1, amount)) * 100);
+        await conn.query(
+          `INSERT INTO \`solar_acc_tds_entries\`
+           (\`id\`, \`section\`, \`party_type\`, \`party_id\`, \`party_name\`, \`pan_number\`, \`source_type\`, \`source_id\`, \`source_number\`, \`deduction_date\`, \`gross_amount\`, \`tds_rate\`, \`tds_amount\`, \`status\`)
+           VALUES (?, 'TDS-EXP', ?, ?, ?, ?, 'EXPENSE', ?, ?, ?, ?, ?, ?, 'DEDUCTED')`,
+          [
+            `tds-${Date.now()}-${randHex(3)}`,
+            partyType,
+            partyId,
+            partyName,
+            pan,
+            exp.id,
+            exp.expense_number,
+            payDate,
+            amount,
+            effectiveRate,
+            tdsAmount
+          ]
+        );
+      }
+
+      await this.logAudit(
+        conn,
+        actor,
+        'EXPENSES',
+        'PAY_EXPENSE',
+        id,
+        exp.expense_number,
+        `Disbursed ₹${netPayable.toFixed(2)}${tdsAmount > 0 ? ` (TDS ₹${tdsAmount.toFixed(2)})` : ''} for ${exp.expense_number} via ${bank.account_name}`
+      );
       await conn.commit();
-      return { id, status: 'PAID', journalEntryId };
+      return { id, status: 'PAID', netPayable, tdsAmount, journalEntryId };
     } catch (err) {
       await conn.rollback();
       throw err;
@@ -4225,10 +4626,49 @@ class AccountingService {
           if (postedKeys.has(`EXPENSE_PAYMENT:${ex.id}`)) continue;
           const amt = round2(Number(ex.amount || 0));
           if (amt <= 0) continue;
+          const tdsAmt = round2(Math.max(0, Math.min(amt, Number(ex.tds_amount || 0))));
+          const netPay = round2(Math.max(0, amt - tdsAmt));
           const isCash = String(ex.payment_mode || '').toLowerCase().includes('cash');
           const bankCoa = ex.bank_account_id
             ? await this.resolveBankCoaTx(conn, ex.bank_account_id, settings)
             : (isCash ? (settings.default_cash_account_id || 'acc-1010') : (settings.default_bank_account_id || 'acc-1020'));
+          const partyType = ex.employee_id ? 'EMPLOYEE' : (ex.creditor_id && !ex.vendor_id ? 'CREDITOR' : 'VENDOR');
+          const partyId = ex.employee_id || ex.creditor_id || ex.vendor_id || '';
+          const partyName = ex.employee_name || ex.creditor_name || ex.vendor_name || '';
+          const syncLines: any[] = [
+            {
+              accountId: ex.expense_account_id || settings.default_cogs_account_id || 'acc-5040',
+              description: ex.category,
+              projectId: ex.project_id || '',
+              partyType,
+              partyId,
+              partyName,
+              debit: amt,
+              credit: 0
+            }
+          ];
+          if (netPay > 0) {
+            syncLines.push({
+              accountId: bankCoa,
+              description: ex.payment_mode || 'Bank Payment',
+              projectId: ex.project_id || '',
+              bankAccountId: ex.bank_account_id || '',
+              debit: 0,
+              credit: netPay
+            });
+          }
+          if (tdsAmt > 0) {
+            syncLines.push({
+              accountId: settings.default_tds_account_id || 'acc-2150',
+              description: `TDS Deducted - ${ex.expense_number}`,
+              projectId: ex.project_id || '',
+              partyType,
+              partyId,
+              partyName,
+              debit: 0,
+              credit: tdsAmt
+            });
+          }
           const jeId = await this.insertAndPostJournalTx(
             conn,
             {
@@ -4236,12 +4676,9 @@ class AccountingService {
               referenceType: 'EXPENSE_PAYMENT',
               referenceId: ex.id,
               referenceNumber: ex.expense_number,
-              narration: `Expense ${ex.expense_number} - ${ex.vendor_name} (${ex.category})`,
+              narration: `Expense ${ex.expense_number} - ${partyName || ex.vendor_name} (${ex.category})`,
               status: 'POSTED',
-              lines: [
-                { accountId: ex.expense_account_id || settings.default_cogs_account_id || 'acc-5040', description: ex.category, projectId: ex.project_id || '', partyType: 'VENDOR', partyName: ex.vendor_name, debit: amt, credit: 0 },
-                { accountId: bankCoa, description: ex.payment_mode || 'Bank Payment', projectId: ex.project_id || '', bankAccountId: ex.bank_account_id || '', debit: 0, credit: amt }
-              ]
+              lines: syncLines
             },
             actor
           );

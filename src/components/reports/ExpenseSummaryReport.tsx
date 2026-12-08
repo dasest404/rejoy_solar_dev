@@ -61,11 +61,13 @@ export const ExpenseSummaryReport: React.FC<ExpenseSummaryReportProps> = ({
       if (filters.name.trim()) {
         const query = filters.name.toLowerCase();
         const matchesVendor = (exp.vendorName || '').toLowerCase().includes(query);
+        const matchesCreditor = (exp.creditorName || '').toLowerCase().includes(query);
+        const matchesEmployee = (exp.employeeName || '').toLowerCase().includes(query);
         const matchesInvoice = (exp.expenseNumber || exp.referenceNo || '').toLowerCase().includes(query);
         const matchesPaidBy = (exp.approvedBy || '').toLowerCase().includes(query);
         const matchesNotes = (exp.notes || '').toLowerCase().includes(query);
         const projName = exp.projectId ? (projectMap.get(exp.projectId) || '').toLowerCase() : '';
-        if (!matchesVendor && !matchesInvoice && !matchesPaidBy && !matchesNotes && !projName.includes(query)) {
+        if (!matchesVendor && !matchesCreditor && !matchesEmployee && !matchesInvoice && !matchesPaidBy && !matchesNotes && !projName.includes(query)) {
           return false;
         }
       }
@@ -111,26 +113,38 @@ export const ExpenseSummaryReport: React.FC<ExpenseSummaryReportProps> = ({
       'Date',
       'Expense Category',
       'Vendor / Payee',
+      'Creditor',
       'Expense Voucher #',
       'Reference No',
       'Project',
       'Payment Mode',
-      'Amount (INR)',
+      'Gross Amount (INR)',
+      'TDS (%)',
+      'TDS Amount (INR)',
+      'Net Payable (INR)',
       'Tally Synced',
       'Notes'
     ];
-    const rows = filteredExpenses.map(e => [
-      e.date,
-      e.category,
-      e.vendorName || 'N/A',
-      e.expenseNumber || 'N/A',
-      e.referenceNo || 'N/A',
-      (e.projectId && projectMap.get(e.projectId)) || e.projectCode || 'General',
-      e.paymentMode || 'N/A',
-      e.amount,
-      e.tallySyncStatus === 'SYNCED' ? 'Yes' : 'No',
-      e.notes || ''
-    ]);
+    const rows = filteredExpenses.map(e => {
+      const tdsAmt = Number(e.tdsAmount || 0);
+      const netPay = e.netPayable !== undefined ? Number(e.netPayable) : Math.max(0, Number(e.amount || 0) - tdsAmt);
+      return [
+        e.date,
+        e.category,
+        e.vendorName || e.employeeName || 'N/A',
+        e.creditorName || '',
+        e.expenseNumber || 'N/A',
+        e.referenceNo || 'N/A',
+        (e.projectId && projectMap.get(e.projectId)) || e.projectCode || 'General',
+        e.paymentMode || 'N/A',
+        e.amount,
+        Number(e.tdsPercentage || 0),
+        tdsAmt,
+        netPay,
+        e.tallySyncStatus === 'SYNCED' ? 'Yes' : 'No',
+        e.notes || ''
+      ];
+    });
     exportToCSV(`SolarPulse_Expense_Summary_${new Date().toISOString().slice(0, 10)}`, headers, rows);
     showToast('Expense summary exported to CSV', 'success');
   };
@@ -259,11 +273,11 @@ export const ExpenseSummaryReport: React.FC<ExpenseSummaryReportProps> = ({
               <tr className="bg-slate-50/80 text-[11px] font-bold text-slate-500 uppercase tracking-wider border-b border-slate-200/60">
                 <th className="py-3 px-4">Date</th>
                 <th className="py-3 px-4">Category</th>
-                <th className="py-3 px-4">Vendor / Payee</th>
+                <th className="py-3 px-4">Vendor / Creditor</th>
                 <th className="py-3 px-4">Project</th>
                 <th className="py-3 px-4">Voucher #</th>
                 <th className="py-3 px-4">Payment Mode</th>
-                <th className="py-3 px-4 text-right">Amount (₹)</th>
+                <th className="py-3 px-4 text-right">Amount / Net (₹)</th>
                 <th className="py-3 px-4 text-center">Tally Status</th>
               </tr>
             </thead>
@@ -276,34 +290,46 @@ export const ExpenseSummaryReport: React.FC<ExpenseSummaryReportProps> = ({
                   </td>
                 </tr>
               ) : (
-                filteredExpenses.map(e => (
-                  <tr key={e.id} className="hover:bg-slate-50/60 transition-colors">
-                    <td className="py-3.5 px-4 whitespace-nowrap text-slate-600">{e.date}</td>
-                    <td className="py-3.5 px-4 font-semibold text-slate-800">
-                      <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[11px]">
-                        {e.category}
-                      </span>
-                    </td>
-                    <td className="py-3.5 px-4 font-medium text-slate-900">{e.vendorName || '-'}</td>
-                    <td className="py-3.5 px-4 text-slate-600 truncate max-w-[170px]">
-                      {(e.projectId && projectMap.get(e.projectId)) || e.projectCode || 'General'}
-                    </td>
-                    <td className="py-3.5 px-4 font-mono text-slate-600">{e.expenseNumber || e.referenceNo || '-'}</td>
-                    <td className="py-3.5 px-4 text-slate-600">{e.paymentMode || '-'}</td>
-                    <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
-                      ₹{e.amount.toLocaleString('en-IN')}
-                    </td>
-                    <td className="py-3.5 px-4 text-center">
-                      <span
-                        className={`inline-block px-2 py-0.5 rounded-sm text-[9px] font-bold ${
-                          e.tallySyncStatus === 'SYNCED' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-500'
-                        }`}
-                      >
-                        {e.tallySyncStatus}
-                      </span>
-                    </td>
-                  </tr>
-                ))
+                filteredExpenses.map(e => {
+                  const tdsAmt = Number(e.tdsAmount || 0);
+                  const netPay = e.netPayable !== undefined ? Number(e.netPayable) : Math.max(0, Number(e.amount || 0) - tdsAmt);
+                  const payeeDisplay = [e.employeeName, e.vendorName, e.creditorName]
+                    .filter((v, idx, arr) => v && arr.indexOf(v) === idx)
+                    .join(' · ');
+                  return (
+                    <tr key={e.id} className="hover:bg-slate-50/60 transition-colors">
+                      <td className="py-3.5 px-4 whitespace-nowrap text-slate-600">{e.date}</td>
+                      <td className="py-3.5 px-4 font-semibold text-slate-800">
+                        <span className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[11px]">
+                          {e.category}
+                        </span>
+                      </td>
+                      <td className="py-3.5 px-4 font-medium text-slate-900">{payeeDisplay || '-'}</td>
+                      <td className="py-3.5 px-4 text-slate-600 truncate max-w-[170px]">
+                        {(e.projectId && projectMap.get(e.projectId)) || e.projectCode || 'General'}
+                      </td>
+                      <td className="py-3.5 px-4 font-mono text-slate-600">{e.expenseNumber || e.referenceNo || '-'}</td>
+                      <td className="py-3.5 px-4 text-slate-600">{e.paymentMode || '-'}</td>
+                      <td className="py-3.5 px-4 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                        <div>₹{e.amount.toLocaleString('en-IN')}</div>
+                        {tdsAmt > 0 && (
+                          <div className="text-[10px] font-normal text-amber-700">
+                            TDS ₹{tdsAmt.toLocaleString('en-IN')} · Net ₹{netPay.toLocaleString('en-IN')}
+                          </div>
+                        )}
+                      </td>
+                      <td className="py-3.5 px-4 text-center">
+                        <span
+                          className={`inline-block px-2 py-0.5 rounded-sm text-[9px] font-bold ${
+                            e.tallySyncStatus === 'SYNCED' ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-500'
+                          }`}
+                        >
+                          {e.tallySyncStatus}
+                        </span>
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>

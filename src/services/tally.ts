@@ -57,7 +57,30 @@ export function generateTallyReceiptXML(payment: PaymentRecord, settings: System
 }
 
 export function generateTallyExpenseXML(expense: ExpenseRecord, settings: SystemSettings): string {
-  const formattedDate = expense.date.replace(/-/g, '');
+  const formattedDate = (expense.date || expense.expenseDate || new Date().toISOString().slice(0, 10)).replace(/-/g, '');
+  const payeeLedger = expense.employeeName || expense.creditorName || expense.vendorName || 'General Expense';
+  const grossAmount = Math.round((Number(expense.amount) || 0) * 100) / 100;
+  const tdsAmount = Math.round(Math.max(0, Math.min(grossAmount, Number(expense.tdsAmount || 0))) * 100) / 100;
+  const netPayable = Math.round(Math.max(0, grossAmount - tdsAmount) * 100) / 100;
+
+  const bankEntry = netPayable > 0
+    ? `
+            <ALLLEDGERENTRIES.LIST>
+              <LEDGERNAME>${expense.paymentMode || 'Bank Payment'}</LEDGERNAME>
+              <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+              <AMOUNT>${netPayable}</AMOUNT>
+            </ALLLEDGERENTRIES.LIST>`
+    : '';
+
+  const tdsEntry = tdsAmount > 0
+    ? `
+            <ALLLEDGERENTRIES.LIST>
+              <LEDGERNAME>TDS Payable</LEDGERNAME>
+              <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
+              <AMOUNT>${tdsAmount}</AMOUNT>
+            </ALLLEDGERENTRIES.LIST>`
+    : '';
+
   return `
 <ENVELOPE>
   <HEADER>
@@ -77,18 +100,13 @@ export function generateTallyExpenseXML(expense: ExpenseRecord, settings: System
             <DATE>${formattedDate}</DATE>
             <VOUCHERTYPENAME>Payment</VOUCHERTYPENAME>
             <VOUCHERNUMBER>${expense.expenseNumber}</VOUCHERNUMBER>
-            <REFERENCE>${expense.referenceNo}</REFERENCE>
-            <NARRATION>Solar EPC Project Expense: ${expense.category} - ${expense.notes}</NARRATION>
+            <REFERENCE>${expense.referenceNo || expense.expenseNumber}</REFERENCE>
+            <NARRATION>Solar EPC Project Expense: ${expense.category} - ${expense.notes || payeeLedger}</NARRATION>
             <ALLLEDGERENTRIES.LIST>
-              <LEDGERNAME>${expense.vendorName}</LEDGERNAME>
+              <LEDGERNAME>${payeeLedger}</LEDGERNAME>
               <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
-              <AMOUNT>-${expense.amount}</AMOUNT>
-            </ALLLEDGERENTRIES.LIST>
-            <ALLLEDGERENTRIES.LIST>
-              <LEDGERNAME>${expense.paymentMode || 'Bank Payment'}</LEDGERNAME>
-              <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
-              <AMOUNT>${expense.amount}</AMOUNT>
-            </ALLLEDGERENTRIES.LIST>
+              <AMOUNT>-${grossAmount}</AMOUNT>
+            </ALLLEDGERENTRIES.LIST>${bankEntry}${tdsEntry}
           </VOUCHER>
         </TALLYMESSAGE>
       </REQUESTDATA>

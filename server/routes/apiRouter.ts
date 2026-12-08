@@ -4687,6 +4687,45 @@ apiRouter.delete('/accounting/bank-reconciliations/:id', requireFinanceManager, 
   }
 });
 
+// Creditors Master (Payees for Expenses & Reimbursements)
+apiRouter.get('/accounting/creditors/search', requireFinanceViewer, async (req: Request, res: Response) => {
+  try {
+    const pool = getRequiredPool();
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 20);
+    const result = await accountingService.searchCreditors(pool, { q, page, limit });
+    res.json({
+      success: true,
+      count: result.data.length,
+      data: result.data,
+      pagination: result.pagination
+    });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to search creditors');
+  }
+});
+
+apiRouter.get('/accounting/creditors', requireFinanceViewer, async (_req: Request, res: Response) => {
+  try {
+    const pool = getRequiredPool();
+    const creditors = await accountingService.getCreditors(pool);
+    res.json({ success: true, count: creditors.length, data: creditors });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to load creditors');
+  }
+});
+
+apiRouter.post('/accounting/creditors', requireFinanceViewer, async (req: Request, res: Response) => {
+  try {
+    const pool = getRequiredPool();
+    const created = await accountingService.createCreditor(pool, req.body || {}, (req as any).user);
+    res.status(201).json({ success: true, data: created });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to create creditor');
+  }
+});
+
 // Expenses & Reimbursements Workflow
 apiRouter.post('/accounting/expenses', requireFinanceViewer, async (req: Request, res: Response) => {
   try {

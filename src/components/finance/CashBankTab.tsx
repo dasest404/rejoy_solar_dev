@@ -2142,8 +2142,27 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
                       <>
                         <div><span className="text-slate-500">Expense #:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceRecord.expenseNumber}</span></div>
                         <div><span className="text-slate-500">Category:</span> <span className="font-semibold">{inspectedSource.source.sourceRecord.category}</span></div>
-                        <div><span className="text-slate-500">{inspectedSource.source.categoryKey === 'REIMBURSEMENT' ? 'Employee:' : 'Payee / Vendor:'}</span> <span>{inspectedSource.source.sourceRecord.employeeName || inspectedSource.source.sourceRecord.vendorName || '—'}</span></div>
-                        <div><span className="text-slate-500">Status / Mode:</span> <span>{inspectedSource.source.sourceRecord.status} · {inspectedSource.source.sourceRecord.paymentMode}</span></div>
+                        <div>
+                          <span className="text-slate-500">{inspectedSource.source.categoryKey === 'REIMBURSEMENT' ? 'Employee / Payee:' : 'Vendor / Creditor:'}</span>{' '}
+                          <span>
+                            {[
+                              inspectedSource.source.sourceRecord.employeeName,
+                              inspectedSource.source.sourceRecord.vendorName,
+                              inspectedSource.source.sourceRecord.creditorName
+                            ]
+                              .filter((v, idx, arr) => v && arr.indexOf(v) === idx)
+                              .join(' · ') || '—'}
+                          </span>
+                        </div>
+                        <div>
+                          <span className="text-slate-500">Status / Amount:</span>{' '}
+                          <span className="font-mono">
+                            {inspectedSource.source.sourceRecord.status} · Gross {formatINR(inspectedSource.source.sourceRecord.amount)}
+                            {Number(inspectedSource.source.sourceRecord.tdsAmount || 0) > 0
+                              ? ` (TDS ${formatINR(inspectedSource.source.sourceRecord.tdsAmount)}, Net ${formatINR(inspectedSource.source.sourceRecord.netPayable ?? (inspectedSource.source.sourceRecord.amount - (inspectedSource.source.sourceRecord.tdsAmount || 0)))})`
+                              : ''}
+                          </span>
+                        </div>
                       </>
                     )}
                     {inspectedSource.source.categoryKey === 'CONTRA_TRANSFER' && (

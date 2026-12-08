@@ -1,17 +1,22 @@
 import React, { useState, useMemo } from 'react';
 import {
   AccountingWorkspace,
+  Creditor,
   ExpenseRecord,
   SolarProject,
   Employee,
   SystemSettings,
-  FinanceMasterOption
+  FinanceMasterOption,
+  Vendor
 } from '../../types/solar';
 import { apiClient } from '../../services/apiClient';
 import { generateTallyExpenseXML } from '../../services/tally';
 import { formatINR, formatDateIN, round2, resolveAccountTypeClassification } from './accountingUtils';
 import { CreateMasterOptionModal } from './CreateMasterOptionModal';
-import { Plus, Search, CheckCircle2, XCircle, Wallet, FileCode, X, Eye, Edit2, Trash2, AlertCircle } from 'lucide-react';
+import { SearchableVendorSelect } from '../common/SearchableVendorSelect';
+import { SearchableCreditorSelect } from '../common/SearchableCreditorSelect';
+import { QuickCreditorModal } from './QuickCreditorModal';
+import { Plus, Search, CheckCircle2, XCircle, Wallet, FileCode, X, Eye, Edit2, Trash2, AlertCircle, RotateCcw } from 'lucide-react';
 
 const resolveEntryTypeMeta = (
   code: string,
@@ -47,6 +52,7 @@ interface ExpensesFinanceTabProps {
   workspace: AccountingWorkspace;
   expenses: ExpenseRecord[];
   projects: SolarProject[];
+  vendors?: Vendor[];
   employees: Employee[];
   settings: SystemSettings;
   canEdit: boolean;
@@ -60,6 +66,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
   workspace,
   expenses,
   projects,
+  vendors = [],
   employees,
   settings,
   canEdit,
@@ -91,10 +98,15 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     expenseDate: today,
     expenseType: 'DIRECT_EXPENSE' as string,
     category: 'Site Travel & Logistics',
+    vendorId: '',
     vendorName: '',
+    creditorId: '',
+    creditorName: '',
     employeeId: '',
     projectId: '',
     amount: 0,
+    tdsPercentage: 0,
+    tdsAmount: 0,
     gstAmount: 0,
     itcEligible: false,
     paymentMode: 'Bank NEFT/RTGS',
@@ -102,8 +114,51 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     expenseAccountId: 'acc-5020',
     notes: ''
   });
+  const [tdsManuallyOverridden, setTdsManuallyOverridden] = useState(false);
   const [createdEntryTypes, setCreatedEntryTypes] = useState<FinanceMasterOption[]>([]);
   const [isCreateEntryTypeOpen, setIsCreateEntryTypeOpen] = useState(false);
+  const [createdCreditors, setCreatedCreditors] = useState<Creditor[]>([]);
+  const [isCreateCreditorOpen, setIsCreateCreditorOpen] = useState(false);
+  const [createCreditorPrefill, setCreateCreditorPrefill] = useState('');
+
+  const hydratedVendors = useMemo(() => {
+    if (!form.vendorId || vendors.some(v => v.id === form.vendorId)) return vendors;
+    const fallback: Vendor = {
+      id: form.vendorId,
+      vendorCode: form.vendorId,
+      name: form.vendorName || form.vendorId,
+      companyName: form.vendorName || form.vendorId,
+      contactPerson: '',
+      email: '',
+      phone: '',
+      category: 'Other',
+      gstNumber: '',
+      address: '',
+      city: '',
+      state: '',
+      paymentTerms: '',
+      rating: 5,
+      status: 'ACTIVE',
+      createdAt: '',
+      updatedAt: ''
+    };
+    return [fallback, ...vendors];
+  }, [vendors, form.vendorId, form.vendorName]);
+
+  const hydratedCreditors = useMemo(() => {
+    const map = new Map<string, Creditor>();
+    for (const c of [...(workspace.creditors || []), ...createdCreditors]) {
+      if (c?.id) map.set(c.id, c);
+    }
+    if (form.creditorId && !map.has(form.creditorId)) {
+      map.set(form.creditorId, {
+        id: form.creditorId,
+        name: form.creditorName || form.vendorName || form.creditorId,
+        isActive: true
+      });
+    }
+    return Array.from(map.values());
+  }, [workspace.creditors, createdCreditors, form.creditorId, form.creditorName, form.vendorName]);
 
   const entryTypeOptions = useMemo(() => {
     const defaults: FinanceMasterOption[] = [
@@ -189,23 +244,35 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
         e =>
           !q ||
           e.expenseNumber.toLowerCase().includes(q) ||
-          e.vendorName.toLowerCase().includes(q) ||
+          (e.vendorName || '').toLowerCase().includes(q) ||
+          (e.creditorName || '').toLowerCase().includes(q) ||
           (e.employeeName || '').toLowerCase().includes(q) ||
           e.category.toLowerCase().includes(q)
       );
   }, [expenses, filterType, search, entryTypeOptions]);
 
+  const grossAmount = round2(Number(form.amount || 0));
+  const tdsPct = round2(Number(form.tdsPercentage || 0));
+  const tdsAmt = round2(Number(form.tdsAmount || 0));
+  const netPayable = round2(grossAmount - tdsAmt);
+
   const openCreateModal = () => {
     setFormError(null);
+    setTdsManuallyOverridden(false);
     setForm({
       id: '',
       expenseDate: today,
       expenseType: 'DIRECT_EXPENSE',
       category: 'Site Travel & Logistics',
+      vendorId: '',
       vendorName: '',
+      creditorId: '',
+      creditorName: '',
       employeeId: '',
       projectId: '',
       amount: 0,
+      tdsPercentage: 0,
+      tdsAmount: 0,
       gstAmount: 0,
       itcEligible: false,
       paymentMode: 'Bank NEFT/RTGS',
@@ -218,15 +285,27 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
 
   const openEditModal = (exp: ExpenseRecord) => {
     setFormError(null);
+    const amt = round2(Number(exp.amount || 0));
+    const pct = round2(Number(exp.tdsPercentage || 0));
+    const tds = round2(Number(exp.tdsAmount || 0));
+    const autoTds = round2((amt * pct) / 100);
+    setTdsManuallyOverridden(tds > 0 && Math.abs(tds - autoTds) > 0.01);
+    const hasLegacyVendorText =
+      !exp.vendorId && !exp.creditorId && exp.vendorName && exp.vendorName !== 'General Expense';
     setForm({
       id: exp.id,
       expenseDate: (exp.expenseDate || exp.date || today).slice(0, 10),
       expenseType: exp.expenseType || 'DIRECT_EXPENSE',
       category: exp.category || 'Site Travel & Logistics',
-      vendorName: exp.vendorName || '',
+      vendorId: exp.vendorId || '',
+      vendorName: exp.vendorId ? (exp.vendorName || '') : (hasLegacyVendorText ? exp.vendorName : ''),
+      creditorId: exp.creditorId || '',
+      creditorName: exp.creditorName || '',
       employeeId: exp.employeeId || '',
       projectId: exp.projectId || '',
-      amount: round2(Number(exp.amount || 0)),
+      amount: amt,
+      tdsPercentage: pct,
+      tdsAmount: tds,
       gstAmount: round2(Number(exp.gstAmount || 0)),
       itcEligible: Boolean(exp.itcEligible),
       paymentMode: exp.paymentMode || 'Bank NEFT/RTGS',
@@ -237,26 +316,121 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     setIsModalOpen(true);
   };
 
+  const handleAmountChange = (rawVal: string) => {
+    const nextAmount = rawVal === '' ? 0 : Number(rawVal);
+    setForm(prev => {
+      const safePct = Math.max(0, Math.min(100, Number(prev.tdsPercentage || 0)));
+      const nextTds = tdsManuallyOverridden
+        ? prev.tdsAmount
+        : round2((Math.max(0, Number.isFinite(nextAmount) ? nextAmount : 0) * safePct) / 100);
+      return {
+        ...prev,
+        amount: Number.isFinite(nextAmount) ? nextAmount : 0,
+        tdsAmount: nextTds
+      };
+    });
+  };
+
+  const handleTdsPercentageChange = (rawVal: string) => {
+    const nextPct = rawVal === '' ? 0 : Number(rawVal);
+    const cleanPct = Number.isFinite(nextPct) ? nextPct : 0;
+    setTdsManuallyOverridden(false);
+    setForm(prev => {
+      const clampedPct = Math.max(0, Math.min(100, cleanPct));
+      const nextTds = round2((Math.max(0, Number(prev.amount || 0)) * clampedPct) / 100);
+      return {
+        ...prev,
+        tdsPercentage: cleanPct,
+        tdsAmount: nextTds
+      };
+    });
+  };
+
+  const handleTdsAmountChange = (rawVal: string) => {
+    const nextTds = rawVal === '' ? 0 : Number(rawVal);
+    setTdsManuallyOverridden(true);
+    setForm(prev => ({
+      ...prev,
+      tdsAmount: Number.isFinite(nextTds) ? nextTds : 0
+    }));
+  };
+
+  const handleResetAutoTds = () => {
+    setTdsManuallyOverridden(false);
+    setForm(prev => {
+      const clampedPct = Math.max(0, Math.min(100, Number(prev.tdsPercentage || 0)));
+      return {
+        ...prev,
+        tdsAmount: round2((Math.max(0, Number(prev.amount || 0)) * clampedPct) / 100)
+      };
+    });
+  };
+
   const handleSaveExpense = async (e: React.FormEvent) => {
     e.preventDefault();
     if (saving) return;
     setFormError(null);
+
+    const emp = employees.find(em => em.id === form.employeeId);
+    const proj = projects.find(p => p.id === form.projectId);
+    const requiresEmp = activeEntryMeta.requiresEmployee;
+
+    if (requiresEmp && !emp) {
+      setFormError('Please select an employee for this reimbursement entry.');
+      return;
+    }
+    if (!Number.isFinite(grossAmount) || grossAmount <= 0) {
+      setFormError('Total Expense Amount must be greater than ₹0.');
+      return;
+    }
+    if (Number(form.gstAmount || 0) < 0) {
+      setFormError('Included GST cannot be negative.');
+      return;
+    }
+    if (!Number.isFinite(tdsPct) || tdsPct < 0 || tdsPct > 100) {
+      setFormError('TDS Percentage must be between 0% and 100%.');
+      return;
+    }
+    if (!Number.isFinite(tdsAmt) || tdsAmt < 0) {
+      setFormError('TDS Amount cannot be negative.');
+      return;
+    }
+    if (tdsAmt > grossAmount) {
+      setFormError('TDS Amount cannot exceed the Total Expense Amount.');
+      return;
+    }
+
     setSaving(true);
     try {
-      const emp = employees.find(em => em.id === form.employeeId);
-      const proj = projects.find(p => p.id === form.projectId);
-      const requiresEmp = activeEntryMeta.requiresEmployee;
+      const selectedVendor = form.vendorId
+        ? hydratedVendors.find(v => v.id === form.vendorId)
+        : undefined;
+      const selectedCreditor = form.creditorId
+        ? hydratedCreditors.find(c => c.id === form.creditorId)
+        : undefined;
+
+      const resolvedVendorName =
+        requiresEmp && emp
+          ? emp.name
+          : selectedVendor?.name || selectedCreditor?.name || form.vendorName.trim();
+
       await apiClient.saveAccountingExpense({
         id: form.id || undefined,
         expenseDate: form.expenseDate,
         expenseType: form.expenseType,
         category: form.category,
-        vendorName: requiresEmp && emp ? emp.name : form.vendorName.trim(),
+        vendorId: selectedVendor?.id || undefined,
+        vendorName: resolvedVendorName || undefined,
+        creditorId: selectedCreditor?.id || undefined,
+        creditorName: selectedCreditor?.name || undefined,
         employeeId: requiresEmp ? emp?.id : undefined,
         employeeName: requiresEmp ? emp?.name : undefined,
         projectId: proj?.id,
         projectCode: proj?.projectCode,
-        amount: round2(Number(form.amount)),
+        amount: grossAmount,
+        tdsPercentage: tdsPct,
+        tdsAmount: tdsAmt,
+        netPayable: round2(Math.max(0, grossAmount - tdsAmt)),
         gstAmount: round2(Number(form.gstAmount || 0)),
         itcEligible: form.itcEligible,
         paymentMode: form.paymentMode,
@@ -410,15 +584,25 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
           ) : (
             filtered.map(exp => {
               const st = exp.status || 'APPROVED';
+              const expTds = round2(Number(exp.tdsAmount || 0));
+              const expNet = exp.netPayable !== undefined ? round2(Number(exp.netPayable)) : round2(Math.max(0, Number(exp.amount || 0) - expTds));
+              const payeeSummary = [exp.employeeName, exp.vendorName, exp.creditorName]
+                .filter((v, idx, arr) => v && v !== 'General Expense' && arr.indexOf(v) === idx)
+                .join(' · ') || 'General Expense';
               return (
                 <div key={exp.id} className="p-4 space-y-2 text-xs">
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="font-mono font-bold text-slate-900">{exp.expenseNumber}</div>
-                      <div className="font-semibold text-slate-800 truncate">{exp.employeeName || exp.vendorName}</div>
+                      <div className="font-semibold text-slate-800 truncate">{payeeSummary}</div>
                     </div>
                     <div className="text-right shrink-0">
                       <div className="font-mono tabular-nums font-bold text-slate-900 text-sm">{formatINR(exp.amount)}</div>
+                      {expTds > 0 && (
+                        <div className="text-[10px] font-mono text-amber-700">
+                          TDS {formatINR(expTds)} · Net {formatINR(expNet)}
+                        </div>
+                      )}
                       <span
                         className={`text-[11px] font-semibold ${
                           st === 'PAID' || st === 'APPROVED'
@@ -547,6 +731,15 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
               ) : (
                 filtered.map(exp => {
                   const st = exp.status || 'APPROVED';
+                  const expTds = round2(Number(exp.tdsAmount || 0));
+                  const expNet = exp.netPayable !== undefined ? round2(Number(exp.netPayable)) : round2(Math.max(0, Number(exp.amount || 0) - expTds));
+                  const primaryPayee =
+                    exp.employeeName ||
+                    (exp.vendorName && exp.vendorName !== 'General Expense' ? exp.vendorName : '') ||
+                    exp.creditorName ||
+                    'General Expense';
+                  const secondaryCreditor =
+                    exp.creditorName && exp.creditorName !== primaryPayee ? exp.creditorName : '';
                   return (
                     <tr key={exp.id} className="hover:bg-slate-50">
                       <td className="py-2.5 px-4 font-mono font-bold text-slate-900 whitespace-nowrap">{exp.expenseNumber}</td>
@@ -557,14 +750,22 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                         <div className="font-mono text-[11px] text-slate-500">{formatDateIN(exp.expenseDate || exp.date)}</div>
                       </td>
                       <td className="py-2.5 px-4 font-semibold text-slate-800">
-                        {exp.employeeName || exp.vendorName}
+                        <div>{primaryPayee}</div>
+                        {secondaryCreditor && (
+                          <div className="text-[11px] font-normal text-slate-500">Creditor: {secondaryCreditor}</div>
+                        )}
                       </td>
                       <td className="py-2.5 px-4 text-slate-600">
                         <div>{exp.category}</div>
                         {exp.projectCode && <div className="font-mono text-[11px] text-slate-400">Project {exp.projectCode}</div>}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-slate-900 whitespace-nowrap">
-                        {formatINR(exp.amount)}
+                        <div>{formatINR(exp.amount)}</div>
+                        {expTds > 0 && (
+                          <div className="text-[10px] font-normal text-amber-700">
+                            TDS {formatINR(expTds)} · Net {formatINR(expNet)}
+                          </div>
+                        )}
                         {exp.itcEligible && Number(exp.gstAmount) > 0 && (
                           <div className="text-[10px] text-emerald-700 font-normal">ITC {formatINR(exp.gstAmount || 0)}</div>
                         )}
@@ -723,9 +924,35 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                   <span>{payError}</span>
                 </div>
               )}
-              <div className="text-xs text-slate-600">
-                Payee: <strong className="text-slate-900">{payModalExpense.employeeName || payModalExpense.vendorName}</strong> ·{' '}
-                Amount: <strong className="font-mono text-slate-900">{formatINR(payModalExpense.amount)}</strong>
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 space-y-1">
+                <div className="flex justify-between gap-2">
+                  <span>Payee:</span>
+                  <strong className="text-slate-900">
+                    {[payModalExpense.employeeName, payModalExpense.vendorName, payModalExpense.creditorName]
+                      .filter((v, idx, arr) => v && v !== 'General Expense' && arr.indexOf(v) === idx)
+                      .join(' · ') || 'General Expense'}
+                  </strong>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span>Gross Expense:</span>
+                  <strong className="font-mono text-slate-900">{formatINR(payModalExpense.amount)}</strong>
+                </div>
+                {Number(payModalExpense.tdsAmount || 0) > 0 && (
+                  <div className="flex justify-between gap-2 text-amber-800">
+                    <span>Less TDS ({round2(Number(payModalExpense.tdsPercentage || 0))}%):</span>
+                    <strong className="font-mono">- {formatINR(payModalExpense.tdsAmount || 0)}</strong>
+                  </div>
+                )}
+                <div className="flex justify-between gap-2 pt-1 border-t border-slate-200 text-emerald-800 font-semibold">
+                  <span>Net Bank/Cash Payout:</span>
+                  <strong className="font-mono">
+                    {formatINR(
+                      payModalExpense.netPayable !== undefined
+                        ? payModalExpense.netPayable
+                        : Math.max(0, Number(payModalExpense.amount || 0) - Number(payModalExpense.tdsAmount || 0))
+                    )}
+                  </strong>
+                </div>
               </div>
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Disburse From Cash / Bank *</label>
@@ -763,10 +990,10 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
         </div>
       )}
 
-      {/* New Expense Modal */}
+      {/* New / Edit Expense Modal */}
       {isModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/50">
-          <div className="w-full max-w-lg max-h-[90vh] flex flex-col bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xl">
+          <div className="w-full max-w-2xl max-h-[90vh] flex flex-col bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xl">
             <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50 shrink-0">
               <h3 className="text-sm font-bold text-slate-900">
                 {form.id ? 'Edit Expense / Reimbursement Claim' : 'Record Expense or Employee Reimbursement'}
@@ -775,7 +1002,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handleSaveExpense} className="p-4 sm:p-5 space-y-3 overflow-y-auto">
+            <form onSubmit={handleSaveExpense} className="p-4 sm:p-5 space-y-3.5 overflow-y-auto">
               {formError && (
                 <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 flex items-center gap-2">
                   <AlertCircle className="w-4 h-4 shrink-0" />
@@ -817,37 +1044,86 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {activeEntryMeta.requiresEmployee ? (
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Employee *</label>
-                    <select
-                      required
-                      value={form.employeeId}
-                      onChange={e => setForm({ ...form, employeeId: e.target.value })}
-                      className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
-                    >
-                      <option value="">Select Employee</option>
-                      {employees.map(emp => (
-                        <option key={emp.id} value={emp.id}>
-                          {emp.name} ({emp.employeeCode})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                ) : (
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1">Vendor / Payee *</label>
-                    <input
-                      type="text"
-                      required
-                      value={form.vendorName}
-                      onChange={e => setForm({ ...form, vendorName: e.target.value })}
-                      className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
-                    />
-                  </div>
-                )}
+              {activeEntryMeta.requiresEmployee && (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Employee *</label>
+                  <select
+                    required
+                    value={form.employeeId}
+                    onChange={e => setForm({ ...form, employeeId: e.target.value })}
+                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
+                  >
+                    <option value="">Select Employee</option>
+                    {employees.map(emp => (
+                      <option key={emp.id} value={emp.id}>
+                        {emp.name} ({emp.employeeCode})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
+              {/* Optional Vendor & Payee / Creditor Autocomplete Fields */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <SearchableVendorSelect
+                    id="expense-vendor-select"
+                    label="Vendor (Optional)"
+                    value={form.vendorId}
+                    vendors={hydratedVendors}
+                    onChange={v => {
+                      setForm(prev => ({
+                        ...prev,
+                        vendorId: v?.id || '',
+                        vendorName: v?.name || ''
+                      }));
+                    }}
+                    placeholder="Search existing vendor (optional)..."
+                    required={false}
+                    showClear={true}
+                  />
+                </div>
+
+                <div>
+                  <SearchableCreditorSelect
+                    id="expense-creditor-select"
+                    label="Payee / Creditor (Optional)"
+                    value={form.creditorId}
+                    creditors={hydratedCreditors}
+                    onChange={c => {
+                      setForm(prev => ({
+                        ...prev,
+                        creditorId: c?.id || '',
+                        creditorName: c?.name || ''
+                      }));
+                    }}
+                    onOpenAddModal={prefill => {
+                      setCreateCreditorPrefill(prefill || '');
+                      setIsCreateCreditorOpen(true);
+                    }}
+                    placeholder="Search creditor or + create new..."
+                    required={false}
+                    showClear={true}
+                  />
+                </div>
+              </div>
+
+              {!form.vendorId && !form.creditorId && form.vendorName && form.vendorName !== 'General Expense' && (
+                <div className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-3 py-1.5 flex items-center justify-between gap-2">
+                  <span>
+                    Legacy payee text: <strong className="text-slate-700">{form.vendorName}</strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setForm(prev => ({ ...prev, vendorName: '' }))}
+                    className="text-rose-600 hover:text-rose-700 font-semibold cursor-pointer"
+                  >
+                    Clear
+                  </button>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Category *</label>
                   <input
@@ -858,18 +1134,33 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                     className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
                   />
                 </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Mode</label>
+                  <select
+                    value={form.paymentMode}
+                    onChange={e => setForm({ ...form, paymentMode: e.target.value })}
+                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
+                  >
+                    <option value="Bank NEFT/RTGS">Bank NEFT/RTGS</option>
+                    <option value="UPI">UPI</option>
+                    <option value="Cash">Cash</option>
+                    <option value="Cheque">Cheque</option>
+                    <option value="Corporate Card">Corporate Card</option>
+                  </select>
+                </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Total Amount (₹) *</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Total Expense Amount (₹) *</label>
                   <input
                     type="number"
                     min="0.01"
                     step="0.01"
                     required
-                    value={form.amount}
-                    onChange={e => setForm({ ...form, amount: Number(e.target.value) })}
+                    value={form.amount || ''}
+                    onChange={e => handleAmountChange(e.target.value)}
+                    placeholder="0.00"
                     className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono font-bold"
                   />
                 </div>
@@ -879,11 +1170,82 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                     type="number"
                     min="0"
                     step="0.01"
-                    value={form.gstAmount}
-                    onChange={e => setForm({ ...form, gstAmount: Number(e.target.value) })}
+                    value={form.gstAmount || ''}
+                    onChange={e => setForm({ ...form, gstAmount: e.target.value === '' ? 0 : Number(e.target.value) })}
+                    placeholder="0.00"
                     className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono"
                   />
                 </div>
+              </div>
+
+              {/* TDS Calculation Block */}
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800">TDS Deduction (Optional)</span>
+                  {tdsManuallyOverridden && (
+                    <button
+                      type="button"
+                      onClick={handleResetAutoTds}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-700 hover:text-amber-800 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      Recalculate from TDS %
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      TDS Percentage (%)
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      max="100"
+                      step="0.01"
+                      value={form.tdsPercentage === 0 ? '' : form.tdsPercentage}
+                      onChange={e => handleTdsPercentageChange(e.target.value)}
+                      placeholder="0"
+                      className="w-full text-xs bg-white border border-slate-200 rounded-lg px-3 py-2 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="block text-[11px] font-semibold text-slate-600">
+                        TDS Amount (₹)
+                      </label>
+                      {tdsManuallyOverridden && (
+                        <span className="text-[10px] font-medium text-amber-700">Manual</span>
+                      )}
+                    </div>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={form.tdsAmount === 0 ? '' : form.tdsAmount}
+                      onChange={e => handleTdsAmountChange(e.target.value)}
+                      placeholder="0.00"
+                      className="w-full text-xs bg-white border border-slate-200 rounded-lg px-3 py-2 font-mono"
+                    />
+                  </div>
+                  <div className="bg-white border border-slate-200 rounded-lg px-3 py-1.5">
+                    <div className="text-[10px] font-semibold text-slate-500 uppercase">Net Payable</div>
+                    <div
+                      className={`text-sm font-mono font-bold tabular-nums ${
+                        netPayable < 0 ? 'text-rose-600' : 'text-emerald-700'
+                      }`}
+                    >
+                      {formatINR(netPayable)}
+                    </div>
+                  </div>
+                </div>
+
+                {tdsAmt > grossAmount && grossAmount > 0 && (
+                  <p className="text-[11px] text-rose-600 font-medium">
+                    TDS Amount cannot exceed Total Expense Amount ({formatINR(grossAmount)}).
+                  </p>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -977,10 +1339,24 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                   {resolveEntryTypeMeta(viewExpense.expenseType, entryTypeOptions).label} · {formatDateIN(viewExpense.expenseDate || viewExpense.date)}
                 </span>
               </div>
-              <div className="flex flex-wrap justify-between gap-1">
-                <span className="text-slate-500">Payee / Employee:</span>
-                <strong className="text-slate-900">{viewExpense.employeeName || viewExpense.vendorName}</strong>
-              </div>
+              {viewExpense.employeeName && (
+                <div className="flex flex-wrap justify-between gap-1">
+                  <span className="text-slate-500">Employee:</span>
+                  <strong className="text-slate-900">{viewExpense.employeeName}</strong>
+                </div>
+              )}
+              {viewExpense.vendorName && viewExpense.vendorName !== 'General Expense' && (
+                <div className="flex flex-wrap justify-between gap-1">
+                  <span className="text-slate-500">Vendor:</span>
+                  <strong className="text-slate-900">{viewExpense.vendorName}</strong>
+                </div>
+              )}
+              {viewExpense.creditorName && (
+                <div className="flex flex-wrap justify-between gap-1">
+                  <span className="text-slate-500">Creditor / Payee:</span>
+                  <strong className="text-slate-900">{viewExpense.creditorName}</strong>
+                </div>
+              )}
               <div className="flex flex-wrap justify-between gap-1">
                 <span className="text-slate-500">Category:</span>
                 <span className="text-slate-800">{viewExpense.category}</span>
@@ -988,6 +1364,20 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
               <div className="flex flex-wrap justify-between gap-1">
                 <span className="text-slate-500">Total Amount:</span>
                 <strong className="font-mono text-slate-900 text-sm">{formatINR(viewExpense.amount)}</strong>
+              </div>
+              <div className="flex flex-wrap justify-between gap-1">
+                <span className="text-slate-500">TDS ({round2(Number(viewExpense.tdsPercentage || 0))}%):</span>
+                <span className="font-mono text-amber-800">{formatINR(viewExpense.tdsAmount || 0)}</span>
+              </div>
+              <div className="flex flex-wrap justify-between gap-1">
+                <span className="text-slate-500">Net Payable:</span>
+                <strong className="font-mono text-emerald-700 text-sm">
+                  {formatINR(
+                    viewExpense.netPayable !== undefined
+                      ? viewExpense.netPayable
+                      : Math.max(0, Number(viewExpense.amount || 0) - Number(viewExpense.tdsAmount || 0))
+                  )}
+                </strong>
               </div>
               <div className="flex flex-wrap justify-between gap-1">
                 <span className="text-slate-500">GST / ITC:</span>
@@ -1064,6 +1454,22 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
           setCreatedEntryTypes(prev => [...prev.filter(x => x.code !== created.code), created]);
           setForm(prev => ({ ...prev, expenseType: created.code }));
           showToast(`Entry Type "${created.label}" created and selected.`, 'success');
+          void onRefresh();
+        }}
+      />
+
+      <QuickCreditorModal
+        isOpen={isCreateCreditorOpen}
+        initialQuery={createCreditorPrefill}
+        onClose={() => setIsCreateCreditorOpen(false)}
+        onCreated={created => {
+          setCreatedCreditors(prev => [created, ...prev.filter(c => c.id !== created.id)]);
+          setForm(prev => ({
+            ...prev,
+            creditorId: created.id,
+            creditorName: created.name
+          }));
+          showToast(`Creditor "${created.name}" created and selected.`, 'success');
           void onRefresh();
         }}
       />

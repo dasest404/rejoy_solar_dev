@@ -346,6 +346,7 @@ export const FinanceView: React.FC = () => {
               workspace={workspace}
               expenses={expenses}
               projects={projects}
+              vendors={vendors}
               employees={employees}
               settings={settings}
               canEdit={canManage || hasPermission('finance.expenses')}

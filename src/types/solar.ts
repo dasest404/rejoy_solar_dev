@@ -447,9 +447,15 @@ export interface ExpenseRecord {
   expenseNumber: string;
   projectId?: string;
   projectCode?: string;
+  vendorId?: string;
   vendorName: string;
+  creditorId?: string;
+  creditorName?: string;
   category: 'Material - Solar Panels' | 'Material - Inverter' | 'Material - Cables & BOS' | 'Civil Raw Materials' | 'Structure Steel' | 'Labor & Contractors' | 'Transport & Logistics' | 'Travel & Food' | 'Government Permits' | 'Tools & Safety' | string;
   amount: number;
+  tdsPercentage?: number;
+  tdsAmount?: number;
+  netPayable?: number;
   date: string;
   expenseDate?: string;
   paymentMode: string;
