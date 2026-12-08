@@ -308,6 +308,7 @@ function ensureRequiredTables($pdo, $force = false) {
     if (!$force && file_exists($stampPath)) {
         try {
             $pdo->query("SELECT 1 FROM `solar_users` LIMIT 1");
+            $pdo->query("SELECT `vendor_id`, `creditor_id`, `creditor_name`, `tds_percentage`, `tds_amount`, `net_payable` FROM `solar_expenses` LIMIT 1");
             $tablesVerified = true;
             return;
         } catch (Exception $e) {
@@ -433,6 +434,12 @@ function ensureRequiredTables($pdo, $force = false) {
             'status' => "VARCHAR(32) DEFAULT 'PAID'",
             'employee_id' => "VARCHAR(64) DEFAULT ''",
             'employee_name' => "VARCHAR(255) DEFAULT ''",
+            'vendor_id' => "VARCHAR(64) DEFAULT ''",
+            'creditor_id' => "VARCHAR(64) DEFAULT ''",
+            'creditor_name' => "VARCHAR(255) DEFAULT ''",
+            'tds_percentage' => "DECIMAL(5,2) NOT NULL DEFAULT 0.00",
+            'tds_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+            'net_payable' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
             'gst_amount' => "DECIMAL(14,2) DEFAULT 0.00",
             'itc_eligible' => "TINYINT(1) DEFAULT 0",
             'bank_account_id' => "VARCHAR(64) DEFAULT ''",
@@ -3138,9 +3145,23 @@ function saveExpenseToDb($pdo, $item) {
     $expNo = $item['expenseNumber'] ?? $item['expense_number'] ?? ($ex['expense_number'] ?? ('EXP-' . date('Y') . '-' . rand(100, 999)));
     $projectId = $item['projectId'] ?? $item['project_id'] ?? ($ex['project_id'] ?? '');
     $projectCode = $item['projectCode'] ?? $item['project_code'] ?? ($ex['project_code'] ?? '');
+    $vendorId = trim((string)($item['vendorId'] ?? ($item['vendor_id'] ?? ($ex['vendor_id'] ?? ''))));
     $vendorName = $item['vendorName'] ?? $item['vendor'] ?? $item['vendor_name'] ?? ($ex['vendor_name'] ?? 'Vendor');
+    $creditorId = trim((string)($item['creditorId'] ?? ($item['creditor_id'] ?? ($ex['creditor_id'] ?? ''))));
+    $creditorName = trim((string)($item['creditorName'] ?? ($item['creditor_name'] ?? ($ex['creditor_name'] ?? ''))));
     $category = $item['category'] ?? ($ex['category'] ?? 'Miscellaneous');
-    $amount = floatval($item['amount'] ?? ($ex['amount'] ?? 0));
+    $amount = round(floatval($item['amount'] ?? ($ex['amount'] ?? 0)), 2);
+    $rawTdsPct = $item['tdsPercentage'] ?? ($item['tds_percentage'] ?? ($ex['tds_percentage'] ?? 0));
+    $tdsPercentage = round(max(0.0, min(100.0, floatval($rawTdsPct))), 2);
+    $hasTdsAmt = isset($item['tdsAmount']) && $item['tdsAmount'] !== '' && $item['tdsAmount'] !== null;
+    $tdsAmount = $hasTdsAmt
+        ? round(max(0.0, min($amount, floatval($item['tdsAmount']))), 2)
+        : (isset($item['tds_amount']) && $item['tds_amount'] !== '' && $item['tds_amount'] !== null
+            ? round(max(0.0, min($amount, floatval($item['tds_amount']))), 2)
+            : (isset($item['tdsPercentage']) || isset($item['tds_percentage'])
+                ? round(max(0.0, min($amount, ($amount * $tdsPercentage) / 100.0)), 2)
+                : round(max(0.0, min($amount, floatval($ex['tds_amount'] ?? 0))), 2)));
+    $netPayable = round(max(0.0, $amount - $tdsAmount), 2);
     $rawExpDate = $item['expenseDate'] ?? $item['date'] ?? $item['expense_date'] ?? ($ex['expense_date'] ?? '');
     $expDate = !empty($rawExpDate) ? substr((string)$rawExpDate, 0, 10) : date('Y-m-d');
     $mode = $item['paymentMode'] ?? $item['paymentMethod'] ?? $item['payment_mode'] ?? ($ex['payment_mode'] ?? 'Bank Payment');
@@ -3165,19 +3186,25 @@ function saveExpenseToDb($pdo, $item) {
 
     $stmt = $pdo->prepare("
         INSERT INTO `solar_expenses` (
-            `id`, `expense_number`, `project_id`, `project_code`, `vendor_name`,
-            `category`, `amount`, `expense_date`, `payment_mode`, `reference_no`,
+            `id`, `expense_number`, `project_id`, `project_code`, `vendor_id`, `vendor_name`, `creditor_id`, `creditor_name`,
+            `category`, `amount`, `tds_percentage`, `tds_amount`, `net_payable`, `expense_date`, `payment_mode`, `reference_no`,
             `notes`, `receipt_url`, `approved_by`,
             `expense_type`, `status`, `employee_id`, `employee_name`, `gst_amount`, `itc_eligible`,
             `bank_account_id`, `expense_account_id`, `journal_entry_id`, `approved_at`, `rejection_reason`, `paid_at`, `paid_by`,
             `tally_sync_status`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
             `project_id` = VALUES(`project_id`),
             `project_code` = VALUES(`project_code`),
+            `vendor_id` = VALUES(`vendor_id`),
             `vendor_name` = VALUES(`vendor_name`),
+            `creditor_id` = VALUES(`creditor_id`),
+            `creditor_name` = VALUES(`creditor_name`),
             `category` = VALUES(`category`),
             `amount` = VALUES(`amount`),
+            `tds_percentage` = VALUES(`tds_percentage`),
+            `tds_amount` = VALUES(`tds_amount`),
+            `net_payable` = VALUES(`net_payable`),
             `expense_date` = VALUES(`expense_date`),
             `payment_mode` = VALUES(`payment_mode`),
             `reference_no` = VALUES(`reference_no`),
@@ -3200,8 +3227,8 @@ function saveExpenseToDb($pdo, $item) {
             `tally_sync_status` = VALUES(`tally_sync_status`)
     ");
     $stmt->execute([
-        $id, $expNo, $projectId, $projectCode, $vendorName,
-        $category, $amount, $expDate, $mode, $refNo,
+        $id, $expNo, $projectId, $projectCode, $vendorId, $vendorName, $creditorId, $creditorName,
+        $category, $amount, $tdsPercentage, $tdsAmount, $netPayable, $expDate, $mode, $refNo,
         $notes, $receiptUrl, $approvedBy,
         $expenseType, $status, $employeeId, $employeeName, $gstAmount, $itcEligible,
         $bankAccountId, $expenseAccountId, $journalEntryId, $approvedAt, $rejectionReason, $paidAt, $paidBy,
@@ -3212,9 +3239,15 @@ function saveExpenseToDb($pdo, $item) {
         'expenseNumber' => $expNo,
         'projectId' => $projectId,
         'projectCode' => $projectCode,
+        'vendorId' => $vendorId,
         'vendorName' => $vendorName,
+        'creditorId' => $creditorId,
+        'creditorName' => $creditorName,
         'category' => $category,
         'amount' => $amount,
+        'tdsPercentage' => $tdsPercentage,
+        'tdsAmount' => $tdsAmount,
+        'netPayable' => $netPayable,
         'expenseDate' => $expDate,
         'date' => $expDate,
         'paymentMode' => $mode,
@@ -12294,14 +12327,25 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         $stmt = $pdo->query('SELECT * FROM `solar_expenses` ORDER BY `created_at` DESC');
         $rows = $stmt->fetchAll();
         $data['expenses'] = array_map(function ($r) {
+            $amt = floatval($r['amount'] ?? 0);
+            $tdsAmt = floatval($r['tds_amount'] ?? 0);
+            $netPay = isset($r['net_payable']) && floatval($r['net_payable']) > 0
+                ? floatval($r['net_payable'])
+                : max(0.0, round($amt - $tdsAmt, 2));
             return [
                 'id' => $r['id'],
                 'expenseNumber' => $r['expense_number'],
                 'projectId' => $r['project_id'],
                 'projectCode' => $r['project_code'] ?? '',
+                'vendorId' => $r['vendor_id'] ?? '',
                 'vendorName' => $r['vendor_name'],
+                'creditorId' => $r['creditor_id'] ?? '',
+                'creditorName' => $r['creditor_name'] ?? '',
                 'category' => $r['category'],
-                'amount' => floatval($r['amount'] ?? 0),
+                'amount' => $amt,
+                'tdsPercentage' => floatval($r['tds_percentage'] ?? 0),
+                'tdsAmount' => $tdsAmt,
+                'netPayable' => $netPay,
                 'expenseDate' => $r['expense_date'],
                 'date' => $r['expense_date'],
                 'paymentMode' => $r['payment_mode'] ?? 'Bank Payment',
@@ -16755,14 +16799,25 @@ if (in_array($cleanPath, ['/expenses', '/expenses/'], true)) {
         $stmt = $pdo->query('SELECT * FROM `solar_expenses` ORDER BY `created_at` DESC');
         $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
         $items = array_map(function ($r) {
+            $amt = floatval($r['amount'] ?? 0);
+            $tdsAmt = floatval($r['tds_amount'] ?? 0);
+            $netPay = isset($r['net_payable']) && floatval($r['net_payable']) > 0
+                ? floatval($r['net_payable'])
+                : max(0.0, round($amt - $tdsAmt, 2));
             return [
                 'id' => $r['id'],
                 'expenseNumber' => $r['expense_number'],
                 'projectId' => $r['project_id'],
                 'projectCode' => $r['project_code'] ?? '',
+                'vendorId' => $r['vendor_id'] ?? '',
                 'vendorName' => $r['vendor_name'],
+                'creditorId' => $r['creditor_id'] ?? '',
+                'creditorName' => $r['creditor_name'] ?? '',
                 'category' => $r['category'],
-                'amount' => floatval($r['amount'] ?? 0),
+                'amount' => $amt,
+                'tdsPercentage' => floatval($r['tds_percentage'] ?? 0),
+                'tdsAmount' => $tdsAmt,
+                'netPayable' => $netPay,
                 'expenseDate' => $r['expense_date'],
                 'date' => $r['expense_date'],
                 'paymentMode' => $r['payment_mode'] ?? 'Bank Payment',

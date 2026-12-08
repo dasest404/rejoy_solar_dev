@@ -259,9 +259,15 @@ CREATE TABLE IF NOT EXISTS `solar_expenses` (
   `expense_number` VARCHAR(64) NOT NULL UNIQUE,
   `project_id` VARCHAR(64) DEFAULT '',
   `project_code` VARCHAR(64) DEFAULT '',
+  `vendor_id` VARCHAR(64) DEFAULT '',
   `vendor_name` VARCHAR(255) NOT NULL,
+  `creditor_id` VARCHAR(64) DEFAULT '',
+  `creditor_name` VARCHAR(255) DEFAULT '',
   `category` VARCHAR(128) NOT NULL,
   `amount` DECIMAL(14,2) NOT NULL,
+  `tds_percentage` DECIMAL(5,2) NOT NULL DEFAULT 0.00,
+  `tds_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `net_payable` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `expense_date` DATE NOT NULL,
   `payment_mode` VARCHAR(64) DEFAULT 'Bank Payment',
   `reference_no` VARCHAR(128) DEFAULT '',
@@ -272,6 +278,27 @@ CREATE TABLE IF NOT EXISTS `solar_expenses` (
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_expenses_project` (`project_id`),
   INDEX `idx_expenses_category` (`category`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `solar_acc_creditors` (
+  `id` VARCHAR(64) PRIMARY KEY,
+  `creditor_code` VARCHAR(64) DEFAULT '',
+  `name` VARCHAR(255) NOT NULL,
+  `company_name` VARCHAR(255) DEFAULT '',
+  `creditor_type` VARCHAR(64) DEFAULT 'Service Provider',
+  `contact_person` VARCHAR(255) DEFAULT '',
+  `phone` VARCHAR(64) DEFAULT '',
+  `email` VARCHAR(255) DEFAULT '',
+  `pan_number` VARCHAR(32) DEFAULT '',
+  `gst_number` VARCHAR(32) DEFAULT '',
+  `address` TEXT,
+  `notes` TEXT,
+  `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+  `created_by` VARCHAR(255) DEFAULT '',
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_creditor_name` (`name`),
+  INDEX `idx_creditor_active` (`is_active`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------

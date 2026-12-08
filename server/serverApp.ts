@@ -379,6 +379,14 @@ async function createServerApp(httpServer?: http.Server) {
     req.url = '/products' + (req.url === '/' ? '' : req.url);
     apiRouter(req, res, next);
   });
+  app.use('/accounting', (req, res, next) => {
+    req.url = '/accounting' + (req.url === '/' ? '' : req.url);
+    apiRouter(req, res, next);
+  });
+  app.use('/expenses', (req, res, next) => {
+    req.url = '/expenses' + (req.url === '/' ? '' : req.url);
+    apiRouter(req, res, next);
+  });
 
   // API Health & Status Check
   app.get(['/api/health', '/api/status', '/api/status.php'], (_req, res) => {
@@ -1321,11 +1329,11 @@ async function createServerApp(httpServer?: http.Server) {
   });
 
   // Explicit 404 handler for unknown API routes (registered after all API routes, before static/SPA)
-  // Ensures any unmatched /api or /api/* requests return a genuine JSON error response, never index.html
-  app.all(['/api', '/api/*'], (req, res) => {
+  // Ensures any unmatched /api or /api/* (or stripped /accounting/*) requests return a genuine JSON error response, never index.html
+  app.all(['/api', '/api/*', '/accounting', '/accounting/*'], (req, res) => {
     res.status(404).json({
       success: false,
-      error: 'API endpoint not found',
+      error: req.originalUrl.includes('/accounting') ? 'Accounting API endpoint not found' : 'API endpoint not found',
       path: req.originalUrl,
       method: req.method
     });

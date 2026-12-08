@@ -3729,6 +3729,19 @@ apiRouter.post('/expenses', async (req: Request, res: Response) => {
   }
 });
 
+apiRouter.put('/expenses/:id', async (req: Request, res: Response) => {
+  try {
+    const actor = (req as any).user;
+    if (!actor) return res.status(401).json({ success: false, error: 'Authentication required. Please log in.' });
+    if (isCustomerUser(actor)) return res.status(403).json({ success: false, error: 'Forbidden: Customer accounts cannot update internal expenses.' });
+    const ex = { ...(req.body || {}), id: req.params.id };
+    const saved = await dbManager.saveExpense(ex);
+    res.json({ success: true, data: saved });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to update expense');
+  }
+});
+
 // Batch Expense Import (Excel / CSV Hub)
 apiRouter.post(['/expenses/import', '/expenses/import/'], requireRole(['Admin', 'Super Admin', 'Accountant']), async (req: Request, res: Response) => {
   try {
@@ -4384,8 +4397,8 @@ const requireFinanceViewer = (req: Request, res: Response, next: () => void) => 
   if (isCustomerUser(user)) {
     return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot access internal accounting.' });
   }
-  const role = String(user.role || '').trim();
-  const allowed = ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager', 'HR Manager'];
+  const role = String(user.role || '').trim().toUpperCase();
+  const allowed = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'PROJECT MANAGER', 'SALES MANAGER', 'HR MANAGER'];
   if (allowed.includes(role)) {
     return next();
   }
@@ -4398,8 +4411,11 @@ const requireFinanceManager = (req: Request, res: Response, next: () => void) =>
   if (!user) {
     return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
   }
-  const role = String(user.role || '').trim();
-  if (['Admin', 'Super Admin', 'Accountant'].includes(role)) {
+  if (isCustomerUser(user)) {
+    return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot modify accounting records.' });
+  }
+  const role = String(user.role || '').trim().toUpperCase();
+  if (['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'].includes(role)) {
     return next();
   }
   return res.status(403).json({ success: false, message: 'Access denied: Admin or Accountant authorization required.' });
@@ -4727,6 +4743,15 @@ apiRouter.post('/accounting/creditors', requireFinanceViewer, async (req: Reques
 });
 
 // Expenses & Reimbursements Workflow
+apiRouter.get('/accounting/expenses', requireFinanceViewer, async (_req: Request, res: Response) => {
+  try {
+    const items = await dbManager.getExpenses();
+    res.json({ success: true, count: items.length, data: items });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to load expenses');
+  }
+});
+
 apiRouter.post('/accounting/expenses', requireFinanceViewer, async (req: Request, res: Response) => {
   try {
     const pool = getRequiredPool();
@@ -4734,6 +4759,16 @@ apiRouter.post('/accounting/expenses', requireFinanceViewer, async (req: Request
     res.status(201).json({ success: true, data: result });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to submit expense');
+  }
+});
+
+apiRouter.put('/accounting/expenses/:id', requireFinanceViewer, async (req: Request, res: Response) => {
+  try {
+    const pool = getRequiredPool();
+    const result = await accountingService.saveExpenseWithWorkflow(pool, { ...(req.body || {}), id: req.params.id }, (req as any).user);
+    res.json({ success: true, data: result });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to update expense');
   }
 });
 
@@ -4874,4 +4909,12 @@ apiRouter.post('/accounting/sync-erp-vouchers', requireFinanceManager, async (re
   }
 });
 
-
+// Explicit JSON 404 for unknown /api/accounting/* endpoints so sub-route typos fail deterministically
+apiRouter.all(['/accounting', '/accounting/*'], (req: Request, res: Response) => {
+  res.status(404).json({
+    success: false,
+    error: 'Accounting API endpoint not found',
+    path: req.originalUrl,
+    method: req.method
+  });
+});

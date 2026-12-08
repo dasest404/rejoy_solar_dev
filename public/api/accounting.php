@@ -4,6 +4,18 @@
  * Mirrors server/services/accountingService.ts for production Hostinger PHP runtime.
  */
 
+if (
+    isset($_SERVER['SCRIPT_FILENAME']) &&
+    realpath(__FILE__) &&
+    realpath($_SERVER['SCRIPT_FILENAME']) &&
+    realpath(__FILE__) === realpath($_SERVER['SCRIPT_FILENAME'])
+) {
+    header('Content-Type: application/json; charset=UTF-8');
+    http_response_code(404);
+    echo json_encode(['success' => false, 'error' => 'Accounting API endpoint not found']);
+    exit;
+}
+
 function accRound2($val) {
     return round(floatval($val), 2);
 }
@@ -284,6 +296,8 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
     if (!$force && file_exists($accStampPath)) {
         try {
             $pdo->query("SELECT 1 FROM `solar_acc_master_options` LIMIT 1");
+            $pdo->query("SELECT 1 FROM `solar_acc_creditors` LIMIT 1");
+            $pdo->query("SELECT `vendor_id`, `creditor_id`, `creditor_name`, `tds_percentage`, `tds_amount`, `net_payable` FROM `solar_expenses` LIMIT 1");
             $accReady = true;
             return;
         } catch (Exception $e) {
@@ -617,6 +631,12 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
         'status' => "VARCHAR(32) DEFAULT 'PAID'",
         'employee_id' => "VARCHAR(64) DEFAULT ''",
         'employee_name' => "VARCHAR(255) DEFAULT ''",
+        'vendor_id' => "VARCHAR(64) DEFAULT ''",
+        'creditor_id' => "VARCHAR(64) DEFAULT ''",
+        'creditor_name' => "VARCHAR(255) DEFAULT ''",
+        'tds_percentage' => "DECIMAL(5,2) NOT NULL DEFAULT 0.00",
+        'tds_amount' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+        'net_payable' => "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
         'gst_amount' => "DECIMAL(14,2) DEFAULT 0.00",
         'itc_eligible' => "TINYINT(1) DEFAULT 0",
         'bank_account_id' => "VARCHAR(64) DEFAULT ''",
@@ -884,20 +904,249 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
         $moIns->execute([$defMo['id'], $defMo['option_group'], $defMo['code'], $defMo['label'], json_encode($defMo['metadata'])]);
     }
 
+    $pdo->exec("CREATE TABLE IF NOT EXISTS `solar_acc_creditors` (
+        `id` VARCHAR(64) PRIMARY KEY,
+        `creditor_code` VARCHAR(64) DEFAULT '',
+        `name` VARCHAR(255) NOT NULL,
+        `company_name` VARCHAR(255) DEFAULT '',
+        `creditor_type` VARCHAR(64) DEFAULT 'Service Provider',
+        `contact_person` VARCHAR(255) DEFAULT '',
+        `phone` VARCHAR(64) DEFAULT '',
+        `email` VARCHAR(255) DEFAULT '',
+        `pan_number` VARCHAR(32) DEFAULT '',
+        `gst_number` VARCHAR(32) DEFAULT '',
+        `address` TEXT,
+        `notes` TEXT,
+        `is_active` TINYINT(1) NOT NULL DEFAULT 1,
+        `created_by` VARCHAR(255) DEFAULT '',
+        `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX `idx_creditor_name` (`name`),
+        INDEX `idx_creditor_active` (`is_active`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+    try {
+        $pdo->exec('UPDATE `solar_expenses` SET `net_payable` = ROUND(GREATEST(0, `amount` - COALESCE(`tds_amount`, 0)), 2) WHERE `net_payable` = 0 AND `amount` > 0 AND COALESCE(`tds_amount`, 0) = 0');
+    } catch (Exception $e) {}
+
     @file_put_contents($accStampPath, date('c'));
     $accReady = true;
 }
 
+function accMapCreditorRowPhp($r) {
+    return [
+        'id' => $r['id'],
+        'creditorCode' => $r['creditor_code'] ?? '',
+        'name' => $r['name'],
+        'companyName' => $r['company_name'] ?? '',
+        'creditorType' => $r['creditor_type'] ?? 'Service Provider',
+        'contactPerson' => $r['contact_person'] ?? '',
+        'phone' => $r['phone'] ?? '',
+        'email' => $r['email'] ?? '',
+        'panNumber' => $r['pan_number'] ?? '',
+        'gstNumber' => $r['gst_number'] ?? '',
+        'address' => $r['address'] ?? '',
+        'notes' => $r['notes'] ?? '',
+        'isActive' => intval($r['is_active'] ?? 1) !== 0,
+        'createdBy' => $r['created_by'] ?? '',
+        'createdAt' => $r['created_at'] ?? null,
+        'updatedAt' => $r['updated_at'] ?? null
+    ];
+}
+
+function accGetCreditorsPhp($pdo) {
+    ensureAccountingTablesPhp($pdo);
+    $rows = $pdo->query('SELECT * FROM `solar_acc_creditors` WHERE `is_active` = 1 ORDER BY `name` ASC, `created_at` DESC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    return array_map('accMapCreditorRowPhp', $rows);
+}
+
+function accSearchCreditorsPhp($pdo, $params = []) {
+    ensureAccountingTablesPhp($pdo);
+    $q = trim((string)($params['q'] ?? ''));
+    $page = max(1, intval($params['page'] ?? 1));
+    $limit = min(100, max(1, intval($params['limit'] ?? 20)));
+    $offset = ($page - 1) * $limit;
+
+    $whereParts = ['`is_active` = 1'];
+    $sqlParams = [];
+
+    if ($q !== '') {
+        $escapedQ = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $q);
+        $like = '%' . $escapedQ . '%';
+        $digits = preg_replace('/\D/', '', $q);
+        $textMatch = "(
+            LOWER(`name`) LIKE LOWER(?)
+            OR LOWER(COALESCE(`company_name`, '')) LIKE LOWER(?)
+            OR LOWER(COALESCE(`creditor_code`, '')) LIKE LOWER(?)
+            OR LOWER(COALESCE(`id`, '')) LIKE LOWER(?)
+            OR LOWER(COALESCE(`contact_person`, '')) LIKE LOWER(?)
+            OR LOWER(COALESCE(`phone`, '')) LIKE LOWER(?)
+            OR LOWER(COALESCE(`email`, '')) LIKE LOWER(?)
+            OR LOWER(COALESCE(`pan_number`, '')) LIKE LOWER(?)
+            OR LOWER(COALESCE(`gst_number`, '')) LIKE LOWER(?)
+            OR LOWER(COALESCE(`creditor_type`, '')) LIKE LOWER(?)
+        )";
+        if (strlen($digits) >= 3) {
+            $phoneDigitsLike = '%' . $digits . '%';
+            $whereParts[] = "({$textMatch} OR REPLACE(REPLACE(REPLACE(REPLACE(COALESCE(`phone`, ''), ' ', ''), '-', ''), '+', ''), '(', '') LIKE ?)";
+            $sqlParams = [$like, $like, $like, $like, $like, $like, $like, $like, $like, $like, $phoneDigitsLike];
+        } else {
+            $whereParts[] = $textMatch;
+            $sqlParams = [$like, $like, $like, $like, $like, $like, $like, $like, $like, $like];
+        }
+    }
+
+    $whereSql = 'WHERE ' . implode(' AND ', $whereParts);
+    $cntStmt = $pdo->prepare("SELECT COUNT(*) AS total FROM `solar_acc_creditors` {$whereSql}");
+    $cntStmt->execute($sqlParams);
+    $total = intval($cntStmt->fetchColumn() ?: 0);
+    $totalPages = max(1, (int)ceil($total / $limit));
+
+    $stmt = $pdo->prepare("SELECT * FROM `solar_acc_creditors` {$whereSql} ORDER BY `name` ASC, `created_at` DESC LIMIT {$limit} OFFSET {$offset}");
+    $stmt->execute($sqlParams);
+    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $data = array_map('accMapCreditorRowPhp', $rows);
+
+    return [
+        'data' => $data,
+        'pagination' => [
+            'page' => $page,
+            'limit' => $limit,
+            'total' => $total,
+            'totalPages' => $totalPages,
+            'hasMore' => ($offset + count($data)) < $total
+        ]
+    ];
+}
+
+function accCreateCreditorPhp($pdo, $data, $actor) {
+    ensureAccountingTablesPhp($pdo);
+    $name = preg_replace('/\s+/', ' ', trim((string)($data['name'] ?? '')));
+    if ($name === '' || strlen($name) < 2) {
+        throw new Exception('Creditor / Payee Name is required (at least 2 characters).', 400);
+    }
+    if (strlen($name) > 200) {
+        throw new Exception('Creditor / Payee Name must be 200 characters or fewer.', 400);
+    }
+
+    $companyName = preg_replace('/\s+/', ' ', trim((string)($data['companyName'] ?? '')));
+    $creditorType = substr(trim((string)($data['creditorType'] ?? 'Service Provider')), 0, 64) ?: 'Service Provider';
+    $contactPerson = substr(preg_replace('/\s+/', ' ', trim((string)($data['contactPerson'] ?? ''))), 0, 200);
+    $phone = substr(trim((string)($data['phone'] ?? '')), 0, 64);
+    $email = substr(strtolower(trim((string)($data['email'] ?? ''))), 0, 200);
+    $panNumber = preg_replace('/\s+/', '', strtoupper(trim((string)($data['panNumber'] ?? ''))));
+    $gstNumber = preg_replace('/\s+/', '', strtoupper(trim((string)($data['gstNumber'] ?? ''))));
+    $address = trim((string)($data['address'] ?? ''));
+    $notes = trim((string)($data['notes'] ?? ''));
+    $requestedCode = preg_replace('/\s+/', '', strtoupper(trim((string)($data['creditorCode'] ?? ''))));
+
+    if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        throw new Exception('Please enter a valid email address for the creditor.', 400);
+    }
+    if ($panNumber !== '' && !preg_match('/^[A-Z0-9]{10}$/', $panNumber)) {
+        throw new Exception('PAN number must be 10 alphanumeric characters (leave blank if unavailable).', 400);
+    }
+    if ($gstNumber !== '' && !preg_match('/^[A-Z0-9]{15}$/', $gstNumber)) {
+        throw new Exception('GSTIN must be 15 alphanumeric characters (leave blank if unregistered).', 400);
+    }
+
+    $phoneDigits = preg_replace('/\D/', '', $phone);
+    $phoneLast10 = strlen($phoneDigits) >= 10 ? substr($phoneDigits, -10) : $phoneDigits;
+
+    $pdo->beginTransaction();
+    try {
+        $existingRows = $pdo->query('SELECT `id`, `creditor_code`, `name`, `phone`, `email`, `pan_number`, `gst_number` FROM `solar_acc_creditors` FOR UPDATE')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        $normName = strtolower($name);
+        $existingCodes = [];
+        foreach ($existingRows as $row) {
+            $exCode = strtoupper(trim((string)($row['creditor_code'] ?? '')));
+            if ($exCode !== '') $existingCodes[$exCode] = true;
+            if ($requestedCode !== '' && $exCode !== '' && $exCode === $requestedCode) {
+                throw new Exception("Creditor code \"{$requestedCode}\" already exists.", 409);
+            }
+            $exNameNorm = strtolower(preg_replace('/\s+/', ' ', trim((string)($row['name'] ?? ''))));
+            if ($exNameNorm === $normName) {
+                throw new Exception("A creditor named \"{$name}\" already exists.", 409);
+            }
+            $exPan = strtoupper(trim((string)($row['pan_number'] ?? '')));
+            if ($panNumber !== '' && $exPan !== '' && $exPan === $panNumber) {
+                throw new Exception("A creditor with PAN \"{$panNumber}\" already exists ({$row['name']}).", 409);
+            }
+            $exGst = strtoupper(trim((string)($row['gst_number'] ?? '')));
+            if ($gstNumber !== '' && $exGst !== '' && $exGst === $gstNumber) {
+                throw new Exception("A creditor with GSTIN \"{$gstNumber}\" already exists ({$row['name']}).", 409);
+            }
+            $exEmail = strtolower(trim((string)($row['email'] ?? '')));
+            if ($email !== '' && $exEmail !== '' && $exEmail === $email) {
+                throw new Exception("A creditor with email \"{$email}\" already exists ({$row['name']}).", 409);
+            }
+            if (strlen($phoneDigits) >= 7) {
+                $exDigits = preg_replace('/\D/', '', (string)($row['phone'] ?? ''));
+                $exLast10 = strlen($exDigits) >= 10 ? substr($exDigits, -10) : $exDigits;
+                if ($exDigits !== '' && ($exDigits === $phoneDigits || (strlen($phoneLast10) >= 10 && $exLast10 === $phoneLast10))) {
+                    throw new Exception("A creditor with phone \"{$phone}\" already exists ({$row['name']}).", 409);
+                }
+            }
+        }
+
+        $creditorCode = $requestedCode;
+        if ($creditorCode === '') {
+            for ($attempt = 0; $attempt < 10; $attempt++) {
+                $candidate = 'CRD-' . accRandDigits(4);
+                if (!isset($existingCodes[$candidate])) {
+                    $creditorCode = $candidate;
+                    break;
+                }
+            }
+            if ($creditorCode === '') {
+                $creditorCode = 'CRD-' . strtoupper(accRandHex(3));
+            }
+        }
+
+        $id = 'crd-' . round(microtime(true) * 1000) . '-' . strtolower(accRandHex(2));
+        $actorName = (string)($actor['name'] ?? $actor['email'] ?? 'Admin');
+        $ins = $pdo->prepare("INSERT INTO `solar_acc_creditors`
+            (`id`, `creditor_code`, `name`, `company_name`, `creditor_type`, `contact_person`, `phone`, `email`, `pan_number`, `gst_number`, `address`, `notes`, `is_active`, `created_by`)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)");
+        $ins->execute([
+            $id,
+            $creditorCode,
+            $name,
+            $companyName !== '' ? $companyName : $name,
+            $creditorType,
+            $contactPerson !== '' ? $contactPerson : $name,
+            $phone,
+            $email,
+            $panNumber,
+            $gstNumber,
+            $address,
+            $notes,
+            $actorName
+        ]);
+
+        accLogAuditPhp($pdo, $actor, 'CREDITORS', 'CREATE_CREDITOR', $id, $creditorCode, "Created creditor {$name} ({$creditorCode})");
+
+        $sel = $pdo->prepare('SELECT * FROM `solar_acc_creditors` WHERE `id` = ? LIMIT 1');
+        $sel->execute([$id]);
+        $created = $sel->fetch(PDO::FETCH_ASSOC);
+        $pdo->commit();
+        return accMapCreditorRowPhp($created);
+    } catch (Exception $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+}
+
 function accRequireViewerPhp($actor) {
-    $role = trim((string)($actor['role'] ?? ''));
+    $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
     $acctType = strtoupper(trim((string)($actor['accountType'] ?? '')));
-    if ($acctType === 'CUSTOMER' || strtoupper($role) === 'CUSTOMER') {
+    if ($acctType === 'CUSTOMER' || $roleUpper === 'CUSTOMER') {
         http_response_code(403);
         echo json_encode(['success' => false, 'message' => 'Access denied: Customer accounts cannot access internal accounting.']);
         exit;
     }
-    $allowed = ['Admin', 'Super Admin', 'Accountant', 'Project Manager', 'Sales Manager', 'HR Manager'];
-    if (!in_array($role, $allowed, true)) {
+    $allowed = ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'PROJECT MANAGER', 'SALES MANAGER', 'HR MANAGER'];
+    if (!in_array($roleUpper, $allowed, true)) {
         http_response_code(403);
         echo json_encode(['success' => false, 'message' => 'Access denied: Finance module privileges required.']);
         exit;
@@ -905,8 +1154,8 @@ function accRequireViewerPhp($actor) {
 }
 
 function accRequireManagerPhp($actor) {
-    $role = trim((string)($actor['role'] ?? ''));
-    if (!in_array($role, ['Admin', 'Super Admin', 'Accountant'], true)) {
+    $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+    if (!in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'], true)) {
         http_response_code(403);
         echo json_encode(['success' => false, 'message' => 'Access denied: Admin or Accountant authorization required.']);
         exit;
@@ -1101,6 +1350,7 @@ function accGetWorkspacePhp($pdo) {
     $sRow = accGetSettingsRowPhp($pdo);
     $audits = $pdo->query('SELECT * FROM `solar_acc_audit_logs` ORDER BY `created_at` DESC LIMIT 200')->fetchAll(PDO::FETCH_ASSOC) ?: [];
     $masterOptionsRows = $pdo->query('SELECT * FROM `solar_acc_master_options` WHERE `is_active` = 1 ORDER BY `option_group` ASC, `is_system` DESC, `label` ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $creditorRows = $pdo->query('SELECT * FROM `solar_acc_creditors` WHERE `is_active` = 1 ORDER BY `name` ASC, `created_at` DESC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
     $sourceBankMaps = accResolveBankRegisterMapsPhp($pdo);
     $entryMetaMap = [];
@@ -1354,7 +1604,8 @@ function accGetWorkspacePhp($pdo) {
                 'entityRef' => $l['entity_ref'] ?? '', 'summary' => $l['summary'], 'details' => $det, 'createdAt' => $l['created_at']
             ];
         }, $audits),
-        'masterOptions' => array_map('accMapMasterOptionRowPhp', $masterOptionsRows)
+        'masterOptions' => array_map('accMapMasterOptionRowPhp', $masterOptionsRows),
+        'creditors' => array_map('accMapCreditorRowPhp', $creditorRows)
     ];
 }
 
@@ -3520,14 +3771,128 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
             exit;
         }
 
-        if ($cleanPath === '/accounting/expenses' && $method === 'POST') {
-            $amt = accRound2($body['amount'] ?? 0);
-            if ($amt <= 0) throw new Exception('Expense amount must be positive.', 400);
+        if ($cleanPath === '/accounting/creditors/search' && $method === 'GET') {
+            $res = accSearchCreditorsPhp($pdo, [
+                'q' => isset($_GET['q']) ? (string)$_GET['q'] : '',
+                'page' => isset($_GET['page']) ? intval($_GET['page']) : 1,
+                'limit' => isset($_GET['limit']) ? intval($_GET['limit']) : 20
+            ]);
+            echo json_encode([
+                'success' => true,
+                'count' => count($res['data']),
+                'data' => $res['data'],
+                'pagination' => $res['pagination']
+            ]);
+            exit;
+        }
+
+        if ($cleanPath === '/accounting/creditors' && $method === 'GET') {
+            $creditors = accGetCreditorsPhp($pdo);
+            echo json_encode(['success' => true, 'count' => count($creditors), 'data' => $creditors]);
+            exit;
+        }
+
+        if ($cleanPath === '/accounting/creditors' && $method === 'POST') {
+            $created = accCreateCreditorPhp($pdo, is_array($body) ? $body : [], $actor);
+            http_response_code(201);
+            echo json_encode(['success' => true, 'data' => $created]);
+            exit;
+        }
+
+        if ($cleanPath === '/accounting/expenses' && $method === 'GET') {
+            $rows = $pdo->query('SELECT * FROM `solar_expenses` ORDER BY `created_at` DESC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            $items = array_map(function ($r) {
+                $amt = floatval($r['amount'] ?? 0);
+                $tdsAmt = floatval($r['tds_amount'] ?? 0);
+                $netPay = isset($r['net_payable']) && floatval($r['net_payable']) > 0
+                    ? floatval($r['net_payable'])
+                    : max(0.0, accRound2($amt - $tdsAmt));
+                return [
+                    'id' => $r['id'],
+                    'expenseNumber' => $r['expense_number'],
+                    'projectId' => $r['project_id'] ?? '',
+                    'projectCode' => $r['project_code'] ?? '',
+                    'vendorId' => $r['vendor_id'] ?? '',
+                    'vendorName' => $r['vendor_name'] ?? '',
+                    'creditorId' => $r['creditor_id'] ?? '',
+                    'creditorName' => $r['creditor_name'] ?? '',
+                    'category' => $r['category'] ?? '',
+                    'amount' => $amt,
+                    'tdsPercentage' => floatval($r['tds_percentage'] ?? 0),
+                    'tdsAmount' => $tdsAmt,
+                    'netPayable' => $netPay,
+                    'expenseDate' => accToSqlDate($r['expense_date'] ?? '') ?: '',
+                    'date' => accToSqlDate($r['expense_date'] ?? '') ?: '',
+                    'paymentMode' => $r['payment_mode'] ?? 'Bank Payment',
+                    'referenceNo' => $r['reference_no'] ?? '',
+                    'notes' => $r['notes'] ?? '',
+                    'receiptUrl' => $r['receipt_url'] ?? '',
+                    'approvedBy' => $r['approved_by'] ?? '',
+                    'expenseType' => $r['expense_type'] ?? 'DIRECT_EXPENSE',
+                    'status' => $r['status'] ?? 'PAID',
+                    'employeeId' => $r['employee_id'] ?? '',
+                    'employeeName' => $r['employee_name'] ?? '',
+                    'gstAmount' => floatval($r['gst_amount'] ?? 0),
+                    'itcEligible' => !empty($r['itc_eligible']),
+                    'bankAccountId' => $r['bank_account_id'] ?? '',
+                    'expenseAccountId' => $r['expense_account_id'] ?? '',
+                    'journalEntryId' => $r['journal_entry_id'] ?? '',
+                    'approvedAt' => $r['approved_at'] ?? '',
+                    'rejectionReason' => $r['rejection_reason'] ?? '',
+                    'paidAt' => $r['paid_at'] ?? '',
+                    'paidBy' => $r['paid_by'] ?? '',
+                    'tallySyncStatus' => $r['tally_sync_status'] ?? 'NOT SYNCED',
+                    'createdAt' => $r['created_at'] ?? null
+                ];
+            }, $rows);
+            echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
+            exit;
+        }
+
+        $isAccExpUpdate = (preg_match('#^/accounting/expenses/([^/]+)$#', $cleanPath, $expUpdMatch) && $method === 'PUT');
+        if (($cleanPath === '/accounting/expenses' && $method === 'POST') || $isAccExpUpdate) {
+            $expPayload = is_array($body) ? $body : [];
+            if ($isAccExpUpdate) {
+                $expPayload['id'] = urldecode($expUpdMatch[1]);
+            }
+            $rawAmt = $expPayload['amount'] ?? 0;
+            if (!is_numeric($rawAmt) || !is_finite(floatval($rawAmt))) {
+                throw new Exception('Expense amount must be a valid number.', 400);
+            }
+            $amt = accRound2(floatval($rawAmt));
+            if ($amt <= 0) throw new Exception('Expense amount must be greater than zero.', 400);
+
+            $hasTdsPct = isset($expPayload['tdsPercentage']) && $expPayload['tdsPercentage'] !== '' && $expPayload['tdsPercentage'] !== null;
+            $rawTdsPct = $hasTdsPct ? floatval($expPayload['tdsPercentage']) : 0.0;
+            if ($hasTdsPct && (!is_numeric($expPayload['tdsPercentage']) || !is_finite($rawTdsPct))) {
+                throw new Exception('TDS percentage must be a valid number.', 400);
+            }
+            if ($rawTdsPct < 0) throw new Exception('TDS percentage cannot be negative.', 400);
+            if ($rawTdsPct > 100) throw new Exception('TDS percentage cannot exceed 100%.', 400);
+            $tdsPercentage = accRound2($rawTdsPct);
+
+            $hasExplicitTdsAmount = isset($expPayload['tdsAmount']) && $expPayload['tdsAmount'] !== '' && $expPayload['tdsAmount'] !== null;
+            if ($hasExplicitTdsAmount && (!is_numeric($expPayload['tdsAmount']) || !is_finite(floatval($expPayload['tdsAmount'])))) {
+                throw new Exception('TDS amount must be a valid number.', 400);
+            }
+            $rawTdsAmt = $hasExplicitTdsAmount ? floatval($expPayload['tdsAmount']) : accRound2(($amt * $tdsPercentage) / 100);
+            if ($rawTdsAmt < 0) throw new Exception('TDS amount cannot be negative.', 400);
+            $tdsAmount = accRound2($rawTdsAmt);
+            if ($tdsAmount > $amt) {
+                throw new Exception('TDS amount cannot exceed the total expense amount.', 400);
+            }
+            $netPayable = accRound2(max(0.0, $amt - $tdsAmount));
+
+            $gst = accRound2(floatval($expPayload['gstAmount'] ?? 0));
+            if ($gst < 0) {
+                throw new Exception('GST amount cannot be negative.', 400);
+            }
+
             $pdo->beginTransaction();
             try {
                 $settings = accGetSettingsRowPhp($pdo);
-                $id = !empty($body['id']) ? $body['id'] : ('exp-' . round(microtime(true) * 1000) . '-' . accRandHex(3));
-                $expDate = accToSqlDate($body['expenseDate'] ?? ($body['date'] ?? '')) ?: accTodaySql();
+                $id = !empty($expPayload['id']) ? (string)$expPayload['id'] : ('exp-' . round(microtime(true) * 1000) . '-' . accRandHex(3));
+                $expDate = accToSqlDate($expPayload['expenseDate'] ?? ($expPayload['date'] ?? '')) ?: accTodaySql();
 
                 $exStmt = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1');
                 $exStmt->execute([$id]);
@@ -3536,11 +3901,10 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                     throw new Exception('Disbursed expenses posted to the General Ledger cannot be edited.', 400);
                 }
 
-                $expNo = !empty($body['expenseNumber']) ? $body['expenseNumber'] : ($existing['expense_number'] ?? ('EXP-' . substr($expDate, 0, 4) . '-' . accRandDigits(4)));
-                $gst = accRound2($body['gstAmount'] ?? 0);
-                $itc = (!empty($body['itcEligible']) && $gst > 0) ? 1 : 0;
+                $expNo = !empty($expPayload['expenseNumber']) ? (string)$expPayload['expenseNumber'] : ($existing['expense_number'] ?? ('EXP-' . substr($expDate, 0, 4) . '-' . accRandDigits(4)));
+                $itc = (!empty($expPayload['itcEligible']) && $gst > 0) ? 1 : 0;
 
-                $rawEntryType = strtoupper(trim((string)($body['expenseType'] ?? 'DIRECT_EXPENSE')));
+                $rawEntryType = strtoupper(trim((string)($expPayload['expenseType'] ?? 'DIRECT_EXPENSE')));
                 $type = $rawEntryType !== '' ? $rawEntryType : 'DIRECT_EXPENSE';
                 $requiresEmployee = ($type === 'REIMBURSEMENT');
                 $customRequireApproval = ($type === 'REIMBURSEMENT');
@@ -3559,28 +3923,81 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                     }
                 }
 
+                $vendorId = trim((string)($expPayload['vendorId'] ?? ''));
+                $resolvedVendorName = '';
+                if ($vendorId !== '') {
+                    $vStmt = $pdo->prepare('SELECT `id`, `name` FROM `solar_vendors` WHERE `id` = ? LIMIT 1');
+                    $vStmt->execute([$vendorId]);
+                    $vRow = $vStmt->fetch(PDO::FETCH_ASSOC);
+                    if (!$vRow) {
+                        throw new Exception('Selected vendor record was not found.', 400);
+                    }
+                    $resolvedVendorName = trim((string)($vRow['name'] ?? ''));
+                }
+
+                $creditorId = trim((string)($expPayload['creditorId'] ?? ''));
+                $creditorName = '';
+                if ($creditorId !== '') {
+                    $cStmt = $pdo->prepare('SELECT `id`, `name` FROM `solar_acc_creditors` WHERE `id` = ? LIMIT 1');
+                    $cStmt->execute([$creditorId]);
+                    $cRow = $cStmt->fetch(PDO::FETCH_ASSOC);
+                    if (!$cRow) {
+                        throw new Exception('Selected creditor record was not found.', 400);
+                    }
+                    $creditorName = trim((string)($cRow['name'] ?? ''));
+                } elseif (!empty($expPayload['creditorName'])) {
+                    $creditorName = substr(trim((string)$expPayload['creditorName']), 0, 255);
+                }
+
+                $employeeName = trim((string)($expPayload['employeeName'] ?? ''));
+                $rawCustomVendor = trim((string)($expPayload['vendorName'] ?? ''));
+                if ($requiresEmployee && $employeeName !== '') {
+                    $storedVendorName = $employeeName;
+                } elseif ($resolvedVendorName !== '') {
+                    $storedVendorName = $resolvedVendorName;
+                } elseif ($creditorName !== '') {
+                    $storedVendorName = $creditorName;
+                } elseif ($rawCustomVendor !== '') {
+                    $storedVendorName = $rawCustomVendor;
+                } else {
+                    $storedVendorName = 'General Expense';
+                }
+
                 $needsApproval = !empty($settings['require_expense_approval']) && $amt >= floatval($settings['approval_threshold'] ?? 0);
-                $status = (!empty($body['status']) && $body['status'] !== 'PAID') ? $body['status'] : '';
+                $status = (!empty($expPayload['status']) && $expPayload['status'] !== 'PAID') ? (string)$expPayload['status'] : '';
                 if (!$status || ($existing && $existing['status'] === 'REJECTED')) {
                     $status = ($customRequireApproval || $needsApproval) ? 'PENDING_APPROVAL' : 'APPROVED';
                 }
-                $expAcc = !empty($body['expenseAccountId']) ? $body['expenseAccountId'] : ($requiresEmployee ? 'acc-5040' : 'acc-5050');
+                $expAcc = !empty($expPayload['expenseAccountId']) ? (string)$expPayload['expenseAccountId'] : ($requiresEmployee ? 'acc-5040' : 'acc-5050');
 
-                $stmt = $pdo->prepare("INSERT INTO `solar_expenses` (`id`,`expense_number`,`project_id`,`project_code`,`vendor_name`,`category`,`amount`,`expense_date`,`payment_mode`,`reference_no`,`notes`,`receipt_url`,`approved_by`,`expense_type`,`status`,`employee_id`,`employee_name`,`gst_amount`,`itc_eligible`,`bank_account_id`,`expense_account_id`,`rejection_reason`,`tally_sync_status`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','NOT SYNCED') ON DUPLICATE KEY UPDATE `project_id`=VALUES(`project_id`),`project_code`=VALUES(`project_code`),`vendor_name`=VALUES(`vendor_name`),`category`=VALUES(`category`),`amount`=VALUES(`amount`),`expense_date`=VALUES(`expense_date`),`payment_mode`=VALUES(`payment_mode`),`reference_no`=VALUES(`reference_no`),`notes`=VALUES(`notes`),`receipt_url`=VALUES(`receipt_url`),`approved_by`=VALUES(`approved_by`),`expense_type`=VALUES(`expense_type`),`status`=VALUES(`status`),`employee_id`=VALUES(`employee_id`),`employee_name`=VALUES(`employee_name`),`gst_amount`=VALUES(`gst_amount`),`itc_eligible`=VALUES(`itc_eligible`),`expense_account_id`=VALUES(`expense_account_id`),`rejection_reason`=''");
+                $stmt = $pdo->prepare("INSERT INTO `solar_expenses` (`id`,`expense_number`,`project_id`,`project_code`,`vendor_id`,`vendor_name`,`creditor_id`,`creditor_name`,`category`,`amount`,`tds_percentage`,`tds_amount`,`net_payable`,`expense_date`,`payment_mode`,`reference_no`,`notes`,`receipt_url`,`approved_by`,`expense_type`,`status`,`employee_id`,`employee_name`,`gst_amount`,`itc_eligible`,`bank_account_id`,`expense_account_id`,`rejection_reason`,`tally_sync_status`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','NOT SYNCED') ON DUPLICATE KEY UPDATE `project_id`=VALUES(`project_id`),`project_code`=VALUES(`project_code`),`vendor_id`=VALUES(`vendor_id`),`vendor_name`=VALUES(`vendor_name`),`creditor_id`=VALUES(`creditor_id`),`creditor_name`=VALUES(`creditor_name`),`category`=VALUES(`category`),`amount`=VALUES(`amount`),`tds_percentage`=VALUES(`tds_percentage`),`tds_amount`=VALUES(`tds_amount`),`net_payable`=VALUES(`net_payable`),`expense_date`=VALUES(`expense_date`),`payment_mode`=VALUES(`payment_mode`),`reference_no`=VALUES(`reference_no`),`notes`=VALUES(`notes`),`receipt_url`=VALUES(`receipt_url`),`approved_by`=VALUES(`approved_by`),`expense_type`=VALUES(`expense_type`),`status`=VALUES(`status`),`employee_id`=VALUES(`employee_id`),`employee_name`=VALUES(`employee_name`),`gst_amount`=VALUES(`gst_amount`),`itc_eligible`=VALUES(`itc_eligible`),`expense_account_id`=VALUES(`expense_account_id`),`rejection_reason`=''");
                 $stmt->execute([
-                    $id, $expNo, $body['projectId'] ?? '', $body['projectCode'] ?? '', $body['vendorName'] ?? ($body['employeeName'] ?? 'General Expense'),
-                    $body['category'] ?? 'Travel & Food', $amt, $expDate, $body['paymentMode'] ?? 'Bank Payment',
-                    $body['referenceNo'] ?? '', $body['notes'] ?? '', $body['receiptUrl'] ?? '',
+                    $id, $expNo, $expPayload['projectId'] ?? '', $expPayload['projectCode'] ?? '',
+                    $vendorId, $storedVendorName, $creditorId, $creditorName,
+                    $expPayload['category'] ?? 'Travel & Food', $amt, $tdsPercentage, $tdsAmount, $netPayable,
+                    $expDate, $expPayload['paymentMode'] ?? 'Bank Payment',
+                    $expPayload['referenceNo'] ?? '', $expPayload['notes'] ?? '', $expPayload['receiptUrl'] ?? '',
                     $status === 'APPROVED' ? ($actor['name'] ?? 'Auto-Approved') : '',
-                    $type, $status, $body['employeeId'] ?? '', $body['employeeName'] ?? '',
-                    $gst, $itc, $body['bankAccountId'] ?? '', $expAcc
+                    $type, $status, $expPayload['employeeId'] ?? '', $employeeName,
+                    $gst, $itc, $expPayload['bankAccountId'] ?? '', $expAcc
                 ]);
-                accLogAuditPhp($pdo, $actor, 'EXPENSES', $existing ? 'UPDATE_EXPENSE' : 'SAVE_EXPENSE', $id, $expNo, ($existing ? 'Updated ' : 'Submitted ') . "{$type} {$expNo} for {$amt} ({$status})");
+                $tdsNote = $tdsAmount > 0 ? ' (TDS ₹' . number_format($tdsAmount, 2, '.', '') . ', Net Payable ₹' . number_format($netPayable, 2, '.', '') . ')' : '';
+                accLogAuditPhp($pdo, $actor, 'EXPENSES', $existing ? 'UPDATE_EXPENSE' : 'SAVE_EXPENSE', $id, $expNo, ($existing ? 'Updated ' : 'Submitted ') . "{$type} {$expNo} for ₹" . number_format($amt, 2, '.', '') . "{$tdsNote} ({$status})");
                 $pdo->commit();
-                http_response_code(201);
-                echo json_encode(['success' => true, 'data' => ['id' => $id, 'expenseNumber' => $expNo, 'status' => $status]]);
+                http_response_code($isAccExpUpdate ? 200 : 201);
+                echo json_encode([
+                    'success' => true,
+                    'data' => [
+                        'id' => $id,
+                        'expenseNumber' => $expNo,
+                        'status' => $status,
+                        'tdsPercentage' => $tdsPercentage,
+                        'tdsAmount' => $tdsAmount,
+                        'netPayable' => $netPayable
+                    ]
+                ]);
             } catch (Exception $e) {
-                $pdo->rollBack();
+                if ($pdo->inTransaction()) $pdo->rollBack();
                 throw $e;
             }
             exit;
@@ -4402,33 +4819,127 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 $es = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1');
                 $es->execute([$id]);
                 $exp = $es->fetch(PDO::FETCH_ASSOC);
-                if (!$exp) throw new Exception('Expense not found.');
-                if ($exp['status'] === 'PAID' && !empty($exp['journal_entry_id'])) throw new Exception('Expense already paid.');
-                if ($exp['status'] === 'REJECTED') throw new Exception('Rejected expenses cannot be disbursed.');
+                if (!$exp) throw new Exception('Expense not found.', 404);
+                if ($exp['status'] === 'PAID' && !empty($exp['journal_entry_id'])) throw new Exception('Expense already paid.', 400);
+                if ($exp['status'] === 'REJECTED') throw new Exception('Rejected expenses cannot be disbursed.', 400);
                 $payDate = accToSqlDate($body['paidDate'] ?? '') ?: (accToSqlDate($exp['expense_date']) ?: accTodaySql());
                 accAssertNotLockedPhp($pdo, $payDate);
                 $bankId = $body['bankAccountId'] ?: ($exp['bank_account_id'] ?: 'bank-main-current');
                 $bs = $pdo->prepare('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1');
                 $bs->execute([$bankId]);
                 $bank = $bs->fetch(PDO::FETCH_ASSOC);
-                if (!$bank) throw new Exception('Valid bank/cash account required.');
+                if (!$bank) throw new Exception('Valid bank/cash account required.', 400);
+
                 $amt = accRound2(floatval($exp['amount']));
+                $tdsAmount = accRound2(max(0.0, min($amt, floatval($exp['tds_amount'] ?? 0))));
+                $netPayable = accRound2(max(0.0, $amt - $tdsAmount));
+                $tdsPercentage = accRound2(floatval($exp['tds_percentage'] ?? 0));
+
                 $gst = accRound2(floatval($exp['gst_amount'] ?? 0));
                 $itc = !empty($exp['itc_eligible']) && $gst > 0 && $gst < $amt;
                 $netExp = $itc ? accRound2($amt - $gst) : $amt;
                 $bankCoa = $bank['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $bank['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
-                $lines = [['accountId' => $exp['expense_account_id'] ?: 'acc-5040', 'description' => $exp['category'], 'projectId' => $exp['project_id'] ?? '', 'debit' => $netExp, 'credit' => 0]];
-                if ($itc) $lines[] = ['accountId' => $settings['default_input_gst_account_id'] ?? 'acc-1150', 'description' => 'Input GST Credit', 'debit' => $gst, 'credit' => 0];
-                $lines[] = ['accountId' => $bankCoa, 'description' => "Paid via {$bank['account_name']}", 'projectId' => $exp['project_id'] ?? '', 'bankAccountId' => $bank['id'], 'debit' => 0, 'credit' => $amt];
-                $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $payDate, 'referenceType' => 'EXPENSE_PAYMENT', 'referenceId' => $exp['id'], 'referenceNumber' => $exp['expense_number'], 'narration' => "Expense {$exp['expense_number']} ({$exp['category']})", 'status' => 'POSTED', 'lines' => $lines], $actor);
-                $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?')->execute([$amt, $bank['id']]);
+
+                $partyType = 'VENDOR';
+                $partyId = trim((string)($exp['vendor_id'] ?? ''));
+                $partyName = trim((string)($exp['vendor_name'] ?? ($exp['creditor_name'] ?? 'General Expense')));
+                if (!empty($exp['employee_id'])) {
+                    $partyType = 'EMPLOYEE';
+                    $partyId = trim((string)$exp['employee_id']);
+                    $partyName = trim((string)($exp['employee_name'] ?? ($exp['vendor_name'] ?? 'Employee')));
+                } elseif (!empty($exp['creditor_id']) && empty($exp['vendor_id'])) {
+                    $partyType = 'CREDITOR';
+                    $partyId = trim((string)$exp['creditor_id']);
+                    $partyName = trim((string)($exp['creditor_name'] ?? ($exp['vendor_name'] ?? 'Creditor')));
+                } elseif (!empty($exp['creditor_id']) && !empty($exp['creditor_name'])) {
+                    $partyType = 'CREDITOR';
+                    $partyId = trim((string)$exp['creditor_id']);
+                    $partyName = trim((string)$exp['creditor_name']);
+                }
+
+                $lines = [[
+                    'accountId' => $exp['expense_account_id'] ?: ($settings['default_cogs_account_id'] ?? 'acc-5040'),
+                    'description' => ($exp['category'] ?? 'Expense') . " - {$partyName}",
+                    'projectId' => $exp['project_id'] ?? '',
+                    'partyType' => $partyType,
+                    'partyId' => $partyId,
+                    'partyName' => $partyName,
+                    'debit' => $netExp,
+                    'credit' => 0
+                ]];
+                if ($itc) {
+                    $lines[] = [
+                        'accountId' => $settings['default_input_gst_account_id'] ?? 'acc-1150',
+                        'description' => "Input GST Credit - {$exp['expense_number']}",
+                        'projectId' => $exp['project_id'] ?? '',
+                        'debit' => $gst,
+                        'credit' => 0
+                    ];
+                }
+                if ($netPayable > 0) {
+                    $lines[] = [
+                        'accountId' => $bankCoa,
+                        'description' => "Disbursed via {$bank['account_name']}",
+                        'projectId' => $exp['project_id'] ?? '',
+                        'bankAccountId' => $bank['id'],
+                        'debit' => 0,
+                        'credit' => $netPayable
+                    ];
+                }
+                if ($tdsAmount > 0) {
+                    $lines[] = [
+                        'accountId' => $settings['default_tds_account_id'] ?? 'acc-2150',
+                        'description' => 'TDS Deducted' . ($tdsPercentage > 0 ? " ({$tdsPercentage}%)" : '') . " - {$exp['expense_number']}",
+                        'projectId' => $exp['project_id'] ?? '',
+                        'partyType' => $partyType,
+                        'partyId' => $partyId,
+                        'partyName' => $partyName,
+                        'debit' => 0,
+                        'credit' => $tdsAmount
+                    ];
+                }
+
+                $tdsNarr = $tdsAmount > 0 ? ' | Net ₹' . number_format($netPayable, 2, '.', '') . ', TDS ₹' . number_format($tdsAmount, 2, '.', '') : '';
+                $jeId = accInsertJournalTxPhp($pdo, [
+                    'entryDate' => $payDate,
+                    'referenceType' => 'EXPENSE_PAYMENT',
+                    'referenceId' => $exp['id'],
+                    'referenceNumber' => $exp['expense_number'],
+                    'narration' => "Expense disbursement {$exp['expense_number']} ({$exp['category']}){$tdsNarr}",
+                    'status' => 'POSTED',
+                    'lines' => $lines
+                ], $actor);
+
+                if ($netPayable > 0) {
+                    $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?')->execute([$netPayable, $bank['id']]);
+                }
                 $actorName = $actor['name'] ?? 'Admin';
-                $pdo->prepare('UPDATE `solar_expenses` SET `status`=?,`bank_account_id`=?,`journal_entry_id`=?,`paid_at`=?,`paid_by`=?,`approved_by`=COALESCE(NULLIF(`approved_by`,""),?) WHERE `id`=?')->execute(['PAID', $bank['id'], $jeId, gmdate('c'), $actorName, $actorName, $id]);
-                accLogAuditPhp($pdo, $actor, 'EXPENSES', 'PAY_EXPENSE', $id, $exp['expense_number'], "Paid {$amt} via {$bank['account_name']}");
+                $pdo->prepare('UPDATE `solar_expenses` SET `status`=?,`net_payable`=?,`bank_account_id`=?,`journal_entry_id`=?,`paid_at`=?,`paid_by`=?,`approved_by`=COALESCE(NULLIF(`approved_by`,""),?) WHERE `id`=?')
+                    ->execute(['PAID', $netPayable, $bank['id'], $jeId, gmdate('c'), $actorName, $actorName, $id]);
+
+                if ($tdsAmount > 0) {
+                    $pan = '';
+                    if (!empty($exp['creditor_id'])) {
+                        $cPanStmt = $pdo->prepare('SELECT `pan_number` FROM `solar_acc_creditors` WHERE `id` = ? LIMIT 1');
+                        $cPanStmt->execute([$exp['creditor_id']]);
+                        $pan = (string)($cPanStmt->fetchColumn() ?: '');
+                    }
+                    if ($pan === '' && !empty($exp['vendor_id'])) {
+                        $vPanStmt = $pdo->prepare('SELECT `pan_number` FROM `solar_vendors` WHERE `id` = ? LIMIT 1');
+                        $vPanStmt->execute([$exp['vendor_id']]);
+                        $pan = (string)($vPanStmt->fetchColumn() ?: '');
+                    }
+                    $effectiveRate = $tdsPercentage > 0 ? $tdsPercentage : accRound2(($tdsAmount / max(1.0, $amt)) * 100.0);
+                    $tdsId = 'tds-' . round(microtime(true) * 1000) . '-' . accRandHex(3);
+                    $pdo->prepare("INSERT INTO `solar_acc_tds_entries` (`id`, `section`, `party_type`, `party_id`, `party_name`, `pan_number`, `source_type`, `source_id`, `source_number`, `deduction_date`, `gross_amount`, `tds_rate`, `tds_amount`, `status`) VALUES (?, 'TDS-EXP', ?, ?, ?, ?, 'EXPENSE', ?, ?, ?, ?, ?, ?, 'DEDUCTED')")
+                        ->execute([$tdsId, $partyType, $partyId, $partyName, $pan, $exp['id'], $exp['expense_number'], $payDate, $amt, $effectiveRate, $tdsAmount]);
+                }
+
+                accLogAuditPhp($pdo, $actor, 'EXPENSES', 'PAY_EXPENSE', $id, $exp['expense_number'], "Disbursed ₹" . number_format($netPayable, 2, '.', '') . ($tdsAmount > 0 ? " (TDS ₹" . number_format($tdsAmount, 2, '.', '') . ")" : "") . " for {$exp['expense_number']} via {$bank['account_name']}");
                 $pdo->commit();
-                echo json_encode(['success' => true, 'data' => ['id' => $id, 'status' => 'PAID', 'journalEntryId' => $jeId]]);
+                echo json_encode(['success' => true, 'data' => ['id' => $id, 'status' => 'PAID', 'netPayable' => $netPayable, 'tdsAmount' => $tdsAmount, 'journalEntryId' => $jeId]]);
             } catch (Exception $e) {
-                $pdo->rollBack();
+                if ($pdo->inTransaction()) $pdo->rollBack();
                 throw $e;
             }
             exit;
@@ -4831,10 +5342,55 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                         if (isset($posted['EXPENSE_PAYMENT:' . $ex['id']])) continue;
                         $amt = accRound2(floatval($ex['amount'] ?? 0));
                         if ($amt <= 0) continue;
+                        $tdsAmt = accRound2(max(0.0, min($amt, floatval($ex['tds_amount'] ?? 0))));
+                        $netPay = accRound2(max(0.0, $amt - $tdsAmt));
                         $bankCoa = !empty($ex['bank_account_id'])
                             ? accResolveBankCoaTxPhp($pdo, $ex['bank_account_id'], $settings)
                             : (stripos($ex['payment_mode'] ?? '', 'cash') !== false ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($settings['default_bank_account_id'] ?? 'acc-1020'));
-                        $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $safeD($ex['expense_date'] ?? null), 'referenceType' => 'EXPENSE_PAYMENT', 'referenceId' => $ex['id'], 'referenceNumber' => $ex['expense_number'] ?? $ex['id'], 'narration' => "Expense " . ($ex['expense_number'] ?? $ex['id']) . (!empty($ex['vendor_name']) ? " - {$ex['vendor_name']}" : ''), 'status' => 'POSTED', 'lines' => [['accountId' => !empty($ex['expense_account_id']) ? $ex['expense_account_id'] : ($settings['default_cogs_account_id'] ?? 'acc-5040'), 'description' => $ex['category'] ?? 'Expense', 'debit' => $amt, 'credit' => 0, 'projectId' => $ex['project_id'] ?? '', 'partyType' => 'VENDOR', 'partyName' => $ex['vendor_name'] ?? ''], ['accountId' => $bankCoa, 'description' => $ex['payment_mode'] ?? 'Bank Payment', 'projectId' => $ex['project_id'] ?? '', 'bankAccountId' => $ex['bank_account_id'] ?? '', 'debit' => 0, 'credit' => $amt]]], $actor);
+                        $pType = !empty($ex['employee_id']) ? 'EMPLOYEE' : ((!empty($ex['creditor_id']) && empty($ex['vendor_id'])) ? 'CREDITOR' : 'VENDOR');
+                        $pId = $ex['employee_id'] ?: ($ex['creditor_id'] ?: ($ex['vendor_id'] ?? ''));
+                        $pName = $ex['employee_name'] ?: ($ex['creditor_name'] ?: ($ex['vendor_name'] ?? ''));
+                        $syncLines = [[
+                            'accountId' => !empty($ex['expense_account_id']) ? $ex['expense_account_id'] : ($settings['default_cogs_account_id'] ?? 'acc-5040'),
+                            'description' => $ex['category'] ?? 'Expense',
+                            'debit' => $amt,
+                            'credit' => 0,
+                            'projectId' => $ex['project_id'] ?? '',
+                            'partyType' => $pType,
+                            'partyId' => $pId,
+                            'partyName' => $pName
+                        ]];
+                        if ($netPay > 0) {
+                            $syncLines[] = [
+                                'accountId' => $bankCoa,
+                                'description' => $ex['payment_mode'] ?? 'Bank Payment',
+                                'projectId' => $ex['project_id'] ?? '',
+                                'bankAccountId' => $ex['bank_account_id'] ?? '',
+                                'debit' => 0,
+                                'credit' => $netPay
+                            ];
+                        }
+                        if ($tdsAmt > 0) {
+                            $syncLines[] = [
+                                'accountId' => $settings['default_tds_account_id'] ?? 'acc-2150',
+                                'description' => 'TDS Deducted - ' . ($ex['expense_number'] ?? $ex['id']),
+                                'projectId' => $ex['project_id'] ?? '',
+                                'partyType' => $pType,
+                                'partyId' => $pId,
+                                'partyName' => $pName,
+                                'debit' => 0,
+                                'credit' => $tdsAmt
+                            ];
+                        }
+                        $jeId = accInsertJournalTxPhp($pdo, [
+                            'entryDate' => $safeD($ex['expense_date'] ?? null),
+                            'referenceType' => 'EXPENSE_PAYMENT',
+                            'referenceId' => $ex['id'],
+                            'referenceNumber' => $ex['expense_number'] ?? $ex['id'],
+                            'narration' => "Expense " . ($ex['expense_number'] ?? $ex['id']) . ($pName !== '' ? " - {$pName}" : ''),
+                            'status' => 'POSTED',
+                            'lines' => $syncLines
+                        ], $actor);
                         if (isset($expCols['status']) && isset($expCols['journal_entry_id'])) {
                             $pdo->prepare('UPDATE `solar_expenses` SET `status`=?,`journal_entry_id`=? WHERE `id`=?')->execute(['PAID', $jeId, $ex['id']]);
                         } elseif (isset($expCols['journal_entry_id'])) {

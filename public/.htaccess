@@ -25,7 +25,8 @@
   RewriteCond %{REQUEST_URI} \.(css|js|map|png|jpg|jpeg|gif|svg|ico|webp|woff|woff2|ttf|eot)$ [NC]
   RewriteRule ^ - [R=404,L]
 
-  # 4. SPA History Fallback: Rewrite all other routes to index.html
+  # 4. SPA History Fallback: Rewrite all other non-API routes to index.html
+  RewriteCond %{REQUEST_URI} !^/api(/.*)?$ [NC]
   RewriteRule ^ index.html [L]
 </IfModule>
 
