@@ -9,10 +9,13 @@ import {
   SystemSettings
 } from '../../types/solar';
 import { apiClient } from '../../services/apiClient';
+import { storageService } from '../../services/storage';
 import { generateTallyReceiptXML, attemptTallySync } from '../../services/tally';
 import { formatINR, formatDateIN, round2 } from './accountingUtils';
 import { SearchableReceiptInvoiceSelect } from '../common/SearchableReceiptInvoiceSelect';
 import { SearchableProjectSelect } from '../common/SearchableProjectSelect';
+import { SearchableCustomerSelect } from '../common/SearchableCustomerSelect';
+import { QuickCustomerModal } from '../common/QuickCustomerModal';
 import { Plus, Search, AlertCircle, CheckCircle2, FileCode, RefreshCw, X, Eye, Edit2, Trash2 } from 'lucide-react';
 
 interface CustomerPaymentsTabProps {
@@ -72,6 +75,22 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
   });
   const [selectedInvoiceHint, setSelectedInvoiceHint] = useState<SalesInvoice | null>(null);
   const [selectedProjectHint, setSelectedProjectHint] = useState<SolarProject | null>(null);
+  const [createdCustomers, setCreatedCustomers] = useState<Customer[]>([]);
+  const [isQuickCustomerOpen, setIsQuickCustomerOpen] = useState(false);
+  const [quickCustomerPrefill, setQuickCustomerPrefill] = useState('');
+
+  const mergedCustomers = useMemo(() => {
+    const byId = new Map<string, Customer>();
+    for (const c of createdCustomers) {
+      byId.set(c.id, c);
+    }
+    for (const c of customers) {
+      if (!byId.has(c.id)) {
+        byId.set(c.id, c);
+      }
+    }
+    return Array.from(byId.values());
+  }, [createdCustomers, customers]);
 
   // Compute open & overdue customer invoices
   const invoiceRows = useMemo(() => {
@@ -138,9 +157,13 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
     if (inv) {
       setSelectedInvoiceHint(inv);
       setSelectedProjectHint(projects.find(p => p.id === inv.projectId) || null);
+      const matchedCustId =
+        inv.customerId ||
+        mergedCustomers.find(c => c.name.trim().toLowerCase() === (inv.customerName || '').trim().toLowerCase())?.id ||
+        '';
       setForm({
         invoiceId: inv.id,
-        customerId: inv.customerId || '',
+        customerId: matchedCustId,
         customerName: inv.customerName,
         projectId: inv.projectId || '',
         milestone: `Invoice ${inv.invoiceNumber}`,
@@ -177,9 +200,13 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
     setSelectedInvoiceHint(salesInvoices.find(i => i.id === p.invoiceId) || null);
     setSelectedProjectHint(projects.find(pr => pr.id === p.projectId) || null);
     const defaultBank = workspace.bankAccounts.find(b => b.isPrimary)?.id || workspace.bankAccounts[0]?.id || '';
+    const matchedCustId =
+      p.customerId ||
+      mergedCustomers.find(c => c.name.trim().toLowerCase() === (p.customerName || '').trim().toLowerCase())?.id ||
+      '';
     setForm({
       invoiceId: p.invoiceId || '',
-      customerId: p.customerId || '',
+      customerId: matchedCustId,
       customerName: p.customerName,
       projectId: p.projectId || '',
       milestone: p.milestone || 'Customer Receipt',
@@ -243,8 +270,12 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
     e.preventDefault();
     if (saving) return;
     setErrorMsg(null);
-    if (!form.customerName.trim() || Number(form.amount) <= 0) {
-      setErrorMsg('Customer name and a positive receipt amount are required.');
+    if (!form.customerName.trim() || (!form.customerId && !form.invoiceId && !editingReceiptId)) {
+      setErrorMsg('Please select an existing customer or create a new customer.');
+      return;
+    }
+    if (Number(form.amount) <= 0) {
+      setErrorMsg('A positive receipt amount is required.');
       return;
     }
     const activeBanks = workspace.bankAccounts.filter(b => b.isActive);
@@ -794,30 +825,28 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Customer *</label>
-                  <input
-                    type="text"
-                    required
-                    list="accounting-customers-list"
-                    value={form.customerName}
-                    onChange={e => {
-                      const c = customers.find(cu => cu.name === e.target.value);
-                      setForm({ ...form, customerName: e.target.value, customerId: c?.id || form.customerId });
+                  <label htmlFor="receipt-customer-select" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Customer *
+                  </label>
+                  <SearchableCustomerSelect
+                    id="receipt-customer-select"
+                    size="sm"
+                    value={form.customerId}
+                    fallbackName={form.customerName}
+                    customers={mergedCustomers}
+                    onChange={customer => {
+                      setForm(prev => ({
+                        ...prev,
+                        customerId: customer?.id || '',
+                        customerName: customer?.name || ''
+                      }));
                     }}
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
+                    onOpenAddModal={prefill => {
+                      setQuickCustomerPrefill(prefill || '');
+                      setIsQuickCustomerOpen(true);
+                    }}
+                    placeholder="Search customer by name, code, or city..."
                   />
-                  <datalist id="accounting-customers-list">
-                    {customers
-                      .filter(
-                        c =>
-                          !['INACTIVE', 'DISABLED', 'CANCELLED'].includes(
-                            String(c.status || 'ACTIVE').toUpperCase()
-                          )
-                      )
-                      .map(c => (
-                        <option key={c.id} value={c.name} />
-                      ))}
-                  </datalist>
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Project</label>
@@ -936,6 +965,22 @@ export const CustomerPaymentsTab: React.FC<CustomerPaymentsTabProps> = ({
           </div>
         </div>
       )}
+
+      <QuickCustomerModal
+        isOpen={isQuickCustomerOpen}
+        onClose={() => setIsQuickCustomerOpen(false)}
+        initialQuery={quickCustomerPrefill}
+        onCreated={newCustomer => {
+          setCreatedCustomers(prev => [newCustomer, ...prev.filter(c => c.id !== newCustomer.id)]);
+          setForm(prev => ({
+            ...prev,
+            customerId: newCustomer.id,
+            customerName: newCustomer.name
+          }));
+          storageService.refreshCollections(['customers'], { silent: true }).catch(() => undefined);
+          showToast(`Customer "${newCustomer.name}" saved to MySQL and selected.`, 'success');
+        }}
+      />
 
       {/* View Receipt Detail Modal */}
       {viewReceipt && (

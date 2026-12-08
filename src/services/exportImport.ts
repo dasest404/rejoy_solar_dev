@@ -380,10 +380,10 @@ export function parseAndValidateCSV(text: string, module: ExportModule): ImportV
       }
 
       const phoneDigits = phone.replace(/\D/g, '');
-      if (phoneDigits.length < 7) {
+      if (phone && phoneDigits.length < 7) {
         failed++;
-        failedRecords.push({ row: rowNum, reason: `Valid phone number is required (got "${phone || 'empty'}").` });
-        errors.push(`Row ${rowNum}: Valid phone number is required (got "${phone || 'empty'}").`);
+        failedRecords.push({ row: rowNum, reason: `Invalid phone number (got "${phone}").` });
+        errors.push(`Row ${rowNum}: Invalid phone number (got "${phone}").`);
         return;
       }
 

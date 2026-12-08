@@ -2087,6 +2087,42 @@ function requireCustomerManagePhp($pdo) {
     return $actor;
 }
 
+function requireCustomerCreatePhp($pdo) {
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Access denied: Insufficient privileges.']);
+        exit;
+    }
+    $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+    if (in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'SALES MANAGER', 'SALES EXECUTIVE'], true)) {
+        return $actor;
+    }
+    if (hasCustomerPermissionPhp($pdo, $actor['role'] ?? '', 'crm.customers.manage')) {
+        return $actor;
+    }
+    try {
+        $stmt = $pdo->prepare("SELECT `config_json` FROM `solar_acl_config` WHERE `id` = 'master_acl_config' LIMIT 1");
+        $stmt->execute();
+        $rawJson = $stmt->fetchColumn();
+        if ($rawJson) {
+            $parsed = is_string($rawJson) ? json_decode($rawJson, true) : $rawJson;
+            if (is_array($parsed)) {
+                foreach ($parsed as $k => $perms) {
+                    if (strtoupper((string)$k) === $roleUpper && is_array($perms)) {
+                        if (!empty($perms['finance.receipts']) || !empty($perms['finance.invoices'])) {
+                            return $actor;
+                        }
+                    }
+                }
+            }
+        }
+    } catch (Exception $e) {}
+    http_response_code(403);
+    echo json_encode(['success' => false, 'message' => 'Access denied: You do not have permission to create customer records.']);
+    exit;
+}
+
 function logCustomerAuditPhp($pdo, $action, $custId, $custRef, $summary, $actor = null, $details = null) {
     try {
         $pdo->exec("
@@ -2198,12 +2234,12 @@ function saveCustomerToDb($pdo, $item, $actor = null, $requireExisting = false) 
     $customerType = trim((string)($item['customerType'] ?? $item['customer_type'] ?? ($ex['customer_type'] ?? 'Residential'))) ?: 'Residential';
     $phone = trim((string)($item['phone'] ?? ($ex['phone'] ?? '')));
     $email = trim((string)($item['email'] ?? ($ex['email'] ?? '')));
-    if ($name === '' || $phone === '') {
-        throw new Exception('Customer name and phone number are required.', 400);
+    if ($name === '') {
+        throw new Exception('Customer name is required.', 400);
     }
 
     $normDigits = preg_replace('/\D/', '', $phone);
-    if (strlen($normDigits) < 7 || strlen($normDigits) > 15) {
+    if ($phone !== '' && (strlen($normDigits) < 7 || strlen($normDigits) > 15)) {
         throw new Exception('Please enter a valid phone number (7 to 15 digits).', 400);
     }
     if ($email !== '' && !filter_var($email, FILTER_VALIDATE_EMAIL)) {
@@ -2216,8 +2252,11 @@ function saveCustomerToDb($pdo, $item, $actor = null, $requireExisting = false) 
     if ($normGst !== '' && (strlen($normGst) !== 15 || !preg_match('/^[0-9A-Z]{15}$/', $normGst))) {
         throw new Exception('GSTIN must be a valid 15-character alphanumeric code.', 400);
     }
+    $normName = strtolower(preg_replace('/\s+/', ' ', $name));
+    $normCompany = strtolower(preg_replace('/\s+/', ' ', $companyName));
+    $normCity = strtolower(preg_replace('/\s+/', ' ', trim((string)($item['city'] ?? ($ex['city'] ?? '')))));
 
-    $dupStmt = $pdo->prepare('SELECT `id`, `name`, `phone`, `email`, `gst_number` FROM `solar_customers` WHERE `id` <> ?');
+    $dupStmt = $pdo->prepare('SELECT `id`, `name`, `company_name`, `city`, `phone`, `email`, `gst_number` FROM `solar_customers` WHERE `id` <> ?');
     $dupStmt->execute([$id]);
     $otherRows = $dupStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
     foreach ($otherRows as $row) {
@@ -2232,6 +2271,17 @@ function saveCustomerToDb($pdo, $item, $actor = null, $requireExisting = false) 
         $rowGst = strtoupper(preg_replace('/[\s-]/', '', trim((string)($row['gst_number'] ?? ''))));
         if ($normGst !== '' && $rowGst !== '' && $normGst === $rowGst) {
             throw new Exception("A customer with GSTIN \"$gstNumber\" already exists ({$row['name']}).", 409);
+        }
+        $rowName = strtolower(preg_replace('/\s+/', ' ', trim((string)($row['name'] ?? ''))));
+        $rowComp = strtolower(preg_replace('/\s+/', ' ', trim((string)($row['company_name'] ?? ''))));
+        $rowCity = strtolower(preg_replace('/\s+/', ' ', trim((string)($row['city'] ?? ''))));
+        if ($normName !== '' && $rowName === $normName) {
+            $sameComp = ($normCompany !== '' && $rowComp !== '' && $normCompany === $rowComp);
+            $sameCity = ($normCity !== '' && $rowCity !== '' && $normCity === $rowCity);
+            $bothWithoutPhoneEmail = ($phone === '' && trim((string)($row['phone'] ?? '')) === '' && $normEmail === '' && $rowEmail === '');
+            if ($sameComp || $sameCity || ($bothWithoutPhoneEmail && $normCity === $rowCity)) {
+                throw new Exception("Customer \"$name\" is already registered.", 409);
+            }
         }
     }
 
@@ -10390,9 +10440,9 @@ if ($method === 'POST' && in_array($cleanPath, ['/customers/import', '/customers
 
             $phoneRaw = trim($raw['phone'] ?? '');
             $phoneDigits = preg_replace('/\D/', '', $phoneRaw);
-            if (strlen($phoneDigits) < 7) {
-                $failed[] = ['row' => $rowNum, 'reason' => "Valid phone number is required (got \"$phoneRaw\")."];
-                $errors[] = "Row $rowNum: Valid phone number is required.";
+            if ($phoneRaw !== '' && strlen($phoneDigits) < 7) {
+                $failed[] = ['row' => $rowNum, 'reason' => "Invalid phone number (got \"$phoneRaw\")."];
+                $errors[] = "Row $rowNum: Invalid phone number.";
                 continue;
             }
 
@@ -10402,11 +10452,13 @@ if ($method === 'POST' && in_array($cleanPath, ['/customers/import', '/customers
             // Check duplicate
             $isDup = false;
             $dupReason = '';
-            foreach ($phoneMap as $exPhone => $cName) {
-                if ($exPhone === $phoneDigits || (strlen($phoneDigits) >= 10 && str_ends_with($exPhone, substr($phoneDigits, -10))) || (strlen($exPhone) >= 10 && str_ends_with($phoneDigits, substr($exPhone, -10)))) {
-                    $isDup = true;
-                    $dupReason = "Phone number \"$phoneRaw\" already registered to \"$cName\".";
-                    break;
+            if (strlen($phoneDigits) >= 7) {
+                foreach ($phoneMap as $exPhone => $cName) {
+                    if ($exPhone === $phoneDigits || (strlen($phoneDigits) >= 10 && str_ends_with($exPhone, substr($phoneDigits, -10))) || (strlen($exPhone) >= 10 && str_ends_with($phoneDigits, substr($exPhone, -10)))) {
+                        $isDup = true;
+                        $dupReason = "Phone number \"$phoneRaw\" already registered to \"$cName\".";
+                        break;
+                    }
                 }
             }
             if (!$isDup && !empty($email) && isset($emailMap[$email])) {
@@ -14184,13 +14236,15 @@ if (in_array($cleanPath, ['/customers', '/customers/'])) {
     }
 
     if ($method === 'POST') {
-        $actor = requireCustomerManagePhp($pdo);
-        if (empty($body['name']) || empty($body['phone'])) {
+        $actor = requireCustomerCreatePhp($pdo);
+        if (empty(trim((string)($body['name'] ?? '')))) {
             http_response_code(400);
-            echo json_encode(['success' => false, 'message' => 'Customer name and phone are required.']);
+            echo json_encode(['success' => false, 'message' => 'Customer name is required.']);
             exit;
         }
         try {
+            $body['name'] = trim((string)$body['name']);
+            $body['phone'] = trim((string)($body['phone'] ?? ''));
             $saved = saveCustomerToDb($pdo, $body, $actor, false);
             http_response_code(201);
             echo json_encode(['success' => true, 'data' => $saved]);

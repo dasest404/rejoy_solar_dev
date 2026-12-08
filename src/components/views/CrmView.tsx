@@ -559,8 +559,8 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
     const cleanGst = customerForm.gstNumber.trim().toUpperCase();
 
     if (!trimmedName) errs.name = 'Customer name is required';
-    if (!trimmedPhone || trimmedPhone.replace(/\D/g, '').length < 7) {
-      errs.phone = 'Valid phone number (at least 7 digits) is required';
+    if (trimmedPhone && trimmedPhone.replace(/\D/g, '').length < 7) {
+      errs.phone = 'If provided, phone number must have at least 7 digits';
     }
     if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
       errs.email = 'Please enter a valid email address';
@@ -2008,10 +2008,9 @@ export const CrmView: React.FC<{ defaultTab?: 'LEADS' | 'CUSTOMERS' | 'QUOTATION
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">Phone Number *</label>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Phone Number</label>
                   <input
                     type="tel"
-                    required
                     value={customerForm.phone}
                     onChange={e => {
                       setCustomerForm({ ...customerForm, phone: e.target.value });

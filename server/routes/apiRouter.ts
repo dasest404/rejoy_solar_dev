@@ -1024,6 +1024,28 @@ async function requireCustomerManageAccess(req: Request, res: Response): Promise
   return actor;
 }
 
+async function requireCustomerCreateAccess(req: Request, res: Response): Promise<any | null> {
+  const actor = (req as any).user;
+  if (!actor) {
+    res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    return null;
+  }
+  if (isCustomerUser(actor)) {
+    res.status(403).json({ success: false, message: 'Access denied: Insufficient privileges.' });
+    return null;
+  }
+  const roleUpper = String(actor.role || '').trim().toUpperCase();
+  if (['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'].includes(roleUpper)) {
+    return actor;
+  }
+  const canManage = await dbManager.hasCustomerPermission(actor.role, 'crm.customers.manage');
+  if (canManage) return actor;
+  const canReceiptOrInvoice = await dbManager.hasCustomerCreateFromFinancePermission(actor.role);
+  if (canReceiptOrInvoice) return actor;
+  res.status(403).json({ success: false, message: 'Access denied: You do not have permission to create customer records.' });
+  return null;
+}
+
 apiRouter.put('/customers/:id/password', async (req: Request, res: Response) => {
   try {
     const actor = await requireCustomerManageAccess(req, res);
@@ -1091,15 +1113,17 @@ apiRouter.get('/customers/:id/dependencies', async (req: Request, res: Response)
 
 apiRouter.post('/customers', async (req: Request, res: Response) => {
   try {
-    const actor = await requireCustomerManageAccess(req, res);
+    const actor = await requireCustomerCreateAccess(req, res);
     if (!actor) return;
     const payload = req.body;
-    if (!payload || !payload.name || !payload.phone) {
-      res.status(400).json({ success: false, message: 'Customer name and phone are required.' });
+    if (!payload || !String(payload.name || '').trim()) {
+      res.status(400).json({ success: false, message: 'Customer name is required.' });
       return;
     }
     const newCust = {
       ...payload,
+      name: String(payload.name).trim(),
+      phone: String(payload.phone || '').trim(),
       id: payload.id || `cust-${Date.now()}`,
       customerCode: payload.customerCode || `CUST-2026-${Math.floor(100 + Math.random() * 900)}`,
       password: payload.password || `Cust@${Date.now().toString().slice(-6)}`,

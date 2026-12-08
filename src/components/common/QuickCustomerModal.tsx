@@ -116,13 +116,18 @@ export const QuickCustomerModal: React.FC<QuickCustomerModalProps> = ({
 
     const trimmedName = name.trim();
     const trimmedPhone = phone.trim();
+    const trimmedEmail = email.trim();
 
     if (!trimmedName) {
       setErrorMsg('Customer name is required.');
       return;
     }
-    if (!trimmedPhone || trimmedPhone.replace(/\D/g, '').length < 7) {
-      setErrorMsg('Please enter a valid phone number (at least 7 digits).');
+    if (trimmedPhone && trimmedPhone.replace(/\D/g, '').length < 7) {
+      setErrorMsg('Please enter a valid phone number (at least 7 digits), or leave it blank.');
+      return;
+    }
+    if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      setErrorMsg('Please enter a valid email address.');
       return;
     }
 
@@ -233,14 +238,13 @@ export const QuickCustomerModal: React.FC<QuickCustomerModalProps> = ({
 
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Phone Number <span className="text-red-500">*</span>
+                Phone Number <span className="text-[11px] font-normal text-slate-400">(Optional)</span>
               </label>
               <input
                 type="tel"
-                required
                 value={phone}
                 onChange={e => setPhone(e.target.value)}
-                placeholder="e.g., 9876543210"
+                placeholder="Optional (e.g., 9876543210)"
                 className="w-full px-3 py-2 bg-white border border-slate-300 rounded-lg text-sm text-slate-900 placeholder:text-slate-400 tabular-nums focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500"
               />
             </div>

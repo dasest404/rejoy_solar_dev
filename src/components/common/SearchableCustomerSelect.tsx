@@ -1,13 +1,14 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Customer } from '../../types/solar';
 import { storageService } from '../../services/storage';
-import { Search, ChevronDown, X, UserPlus, Check, Loader2, Building2, Phone, Hash } from 'lucide-react';
+import { Search, ChevronDown, X, UserPlus, Check, Loader2, Building2, Phone, Hash, AlertCircle, RefreshCw } from 'lucide-react';
 
 interface SearchableCustomerSelectProps {
   value: string;
   customers: Customer[];
   onChange: (customer: Customer | null) => void;
   onOpenAddModal: (prefillQuery?: string) => void;
+  fallbackName?: string;
   placeholder?: string;
   disabled?: boolean;
   required?: boolean;
@@ -15,6 +16,7 @@ interface SearchableCustomerSelectProps {
   error?: string;
   id?: string;
   showClear?: boolean;
+  size?: 'sm' | 'md';
 }
 
 const PAGE_LIMIT = 20;
@@ -24,13 +26,15 @@ export const SearchableCustomerSelect: React.FC<SearchableCustomerSelectProps> =
   customers,
   onChange,
   onOpenAddModal,
+  fallbackName,
   placeholder = 'Search customer by name, phone, company, code, or GSTIN...',
   disabled = false,
   required = false,
   label,
   error,
   id,
-  showClear = true
+  showClear = true,
+  size = 'md'
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -42,6 +46,7 @@ export const SearchableCustomerSelect: React.FC<SearchableCustomerSelectProps> =
   const [totalRemote, setTotalRemote] = useState<number | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
+  const [fetchError, setFetchError] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -68,6 +73,7 @@ export const SearchableCustomerSelect: React.FC<SearchableCustomerSelectProps> =
   const fetchCustomersPage = useCallback(
     async (searchTerm: string, nextPage: number, append: boolean) => {
       const reqId = ++searchReqIdRef.current;
+      setFetchError(null);
       if (append) {
         setIsLoadingMore(true);
       } else {
@@ -91,12 +97,15 @@ export const SearchableCustomerSelect: React.FC<SearchableCustomerSelectProps> =
         setTotalRemote(
           typeof res.pagination?.total === 'number' ? res.pagination.total : null
         );
-      } catch {
-        // Fallback smoothly to passed-in hydrated customers prop without throwing
-        if (reqId === searchReqIdRef.current && !append) {
-          setRemoteRows([]);
-          setHasMore(false);
-          setTotalRemote(null);
+      } catch (err: any) {
+        // Fallback smoothly to passed-in hydrated customers prop while surfacing optional retry
+        if (reqId === searchReqIdRef.current) {
+          setFetchError(err?.message || 'Unable to load customers from MySQL.');
+          if (!append) {
+            setRemoteRows([]);
+            setHasMore(false);
+            setTotalRemote(null);
+          }
         }
       } finally {
         if (reqId === searchReqIdRef.current) {
@@ -290,16 +299,18 @@ export const SearchableCustomerSelect: React.FC<SearchableCustomerSelectProps> =
               handleOpen();
             }
           }}
-          className={`w-full flex items-center justify-between gap-2 px-3 py-2 border rounded-lg text-sm transition-colors select-none ${
+          className={`w-full flex items-center justify-between gap-2 px-3 py-2 border rounded-lg ${
+            size === 'sm' ? 'text-xs' : 'text-sm'
+          } transition-colors select-none ${
             disabled
               ? 'bg-slate-100 border-slate-200 text-slate-500 cursor-not-allowed'
               : error
               ? 'bg-white border-red-400 text-slate-900 cursor-pointer hover:border-red-500 focus:outline-none focus:ring-2 focus:ring-red-500/20'
-              : 'bg-white border-slate-300 text-slate-900 cursor-pointer hover:border-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500'
+              : 'bg-white border-slate-200 text-slate-900 cursor-pointer hover:border-slate-300 focus:outline-none focus:ring-2 focus:ring-amber-500/20 focus:border-amber-500'
           }`}
         >
           <div className="min-w-0 flex-1 flex items-center gap-2">
-            <Search className="w-4 h-4 text-slate-400 shrink-0" />
+            <Search className={`${size === 'sm' ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-slate-400 shrink-0`} />
             {selectedCustomer ? (
               <div className="min-w-0 flex-1 truncate">
                 <span className="font-medium text-slate-900">{selectedCustomer.name}</span>
@@ -313,27 +324,29 @@ export const SearchableCustomerSelect: React.FC<SearchableCustomerSelectProps> =
                   </span>
                 )}
               </div>
+            ) : fallbackName ? (
+              <span className="font-medium text-slate-900 truncate">{fallbackName}</span>
             ) : (
               <span className="text-slate-400 truncate">{placeholder}</span>
             )}
           </div>
           <div className="flex items-center gap-1 shrink-0">
-            {selectedCustomer && showClear && !disabled && (
+            {(selectedCustomer || fallbackName) && showClear && !disabled && (
               <button
                 type="button"
                 onClick={handleClear}
                 aria-label="Clear selected customer"
-                className="p-1 rounded hover:bg-slate-100 text-slate-400 hover:text-slate-600"
+                className="p-0.5 rounded hover:bg-slate-100 text-slate-400 hover:text-slate-600"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             )}
-            <ChevronDown className="w-4 h-4 text-slate-400" />
+            <ChevronDown className={`${size === 'sm' ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-slate-400`} />
           </div>
         </div>
       ) : (
         <div className="relative">
-          <Search className="w-4 h-4 text-amber-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <Search className={`${size === 'sm' ? 'w-3.5 h-3.5' : 'w-4 h-4'} text-amber-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none`} />
           <input
             ref={inputRef}
             id={id}
@@ -353,7 +366,9 @@ export const SearchableCustomerSelect: React.FC<SearchableCustomerSelectProps> =
             }}
             onKeyDown={handleKeyDown}
             placeholder={placeholder}
-            className="w-full pl-9 pr-9 py-2 bg-white border border-amber-500 rounded-lg text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+            className={`w-full pl-9 pr-9 py-2 bg-white border border-amber-500 rounded-lg ${
+              size === 'sm' ? 'text-xs' : 'text-sm'
+            } text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500/20`}
             autoComplete="off"
           />
           {isLoading ? (
@@ -384,8 +399,44 @@ export const SearchableCustomerSelect: React.FC<SearchableCustomerSelectProps> =
         <div
           id={listboxId}
           role="listbox"
-          className="absolute z-50 mt-1 w-full bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden"
+          className="absolute z-50 mt-1 w-full min-w-[270px] bg-white border border-slate-200 rounded-xl shadow-xl overflow-hidden"
         >
+          <button
+            type="button"
+            onMouseDown={e => e.preventDefault()}
+            onClick={() => {
+              const prefill = query.trim();
+              setIsOpen(false);
+              setQuery('');
+              onOpenAddModal(prefill);
+            }}
+            className="w-full px-3.5 py-2 bg-amber-50 hover:bg-amber-100/80 border-b border-amber-200/80 flex items-center justify-between gap-2 text-xs font-bold text-amber-800 transition-colors cursor-pointer"
+          >
+            <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+              <UserPlus className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+              <span className="truncate">+ Create New Customer{query.trim() ? `: "${query.trim()}"` : ''}</span>
+            </span>
+            <span className="text-[10px] font-medium text-amber-700 shrink-0">Quick Create</span>
+          </button>
+
+          {fetchError && (
+            <div className="px-3.5 py-2 bg-rose-50 border-b border-rose-200 flex items-center justify-between gap-2 text-[11px] text-rose-700">
+              <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                <span className="truncate">{fetchError}</span>
+              </span>
+              <button
+                type="button"
+                onMouseDown={e => e.preventDefault()}
+                onClick={() => fetchCustomersPage(debouncedQuery, 1, false)}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-rose-300 text-rose-700 hover:bg-rose-100 font-semibold shrink-0 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                Retry
+              </button>
+            </div>
+          )}
+
           <div ref={listRef} className="max-h-64 overflow-y-auto divide-y divide-slate-100">
             {filteredCustomers.length === 0 ? (
               <div className="px-4 py-5 text-center">
@@ -410,10 +461,10 @@ export const SearchableCustomerSelect: React.FC<SearchableCustomerSelectProps> =
                         setQuery('');
                         onOpenAddModal(prefill);
                       }}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold rounded-lg transition-colors"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
                     >
                       <UserPlus className="w-3.5 h-3.5" />
-                      Add New Customer{query.trim() ? `: "${query.trim()}"` : ''}
+                      + Create New Customer{query.trim() ? `: "${query.trim()}"` : ''}
                     </button>
                   </div>
                 )}
@@ -537,10 +588,10 @@ export const SearchableCustomerSelect: React.FC<SearchableCustomerSelectProps> =
                 setQuery('');
                 onOpenAddModal(prefill);
               }}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-amber-700 hover:text-amber-800 hover:bg-amber-100/70 rounded-md transition-colors whitespace-nowrap"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-amber-700 hover:text-amber-800 hover:bg-amber-100/70 rounded-md transition-colors whitespace-nowrap cursor-pointer"
             >
               <UserPlus className="w-3.5 h-3.5" />
-              + Add New Customer
+              + Create New Customer
             </button>
           </div>
         </div>

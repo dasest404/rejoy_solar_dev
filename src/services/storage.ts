@@ -1046,7 +1046,7 @@ class StorageService {
     name: string;
     companyName?: string;
     customerType?: CustomerType;
-    phone: string;
+    phone?: string;
     email?: string;
     password?: string;
     siteAddress?: string;
@@ -1067,7 +1067,7 @@ class StorageService {
       {
         name: customerData.name,
         companyName: customerData.companyName,
-        phone: customerData.phone,
+        phone: (customerData.phone || '').trim(),
         email: customerData.email,
         gstNumber: customerData.gstNumber,
         city: customerData.city
@@ -1092,7 +1092,7 @@ class StorageService {
       name: customerData.name,
       companyName: customerData.companyName || customerData.name,
       customerType: customerData.customerType || 'Commercial',
-      phone: customerData.phone,
+      phone: (customerData.phone || '').trim(),
       email: customerData.email || '',
       password: customerData.password || `Cust@${Date.now().toString().slice(-6)}`,
       siteAddress: customerData.siteAddress || '',
@@ -1183,7 +1183,7 @@ class StorageService {
   }
 
   async saveCustomerAsync(
-    customerData: Partial<Customer> & { name: string; phone: string },
+    customerData: Partial<Customer> & { name: string; phone?: string },
     options?: { createDefaultProject?: boolean; capacityKw?: number; estimatedValue?: number; createdByName?: string; role?: string }
   ): Promise<{ customer: Customer; project?: SolarProject }> {
     const existingCustomers = this.getCustomers();
@@ -1207,7 +1207,7 @@ class StorageService {
       name: customerData.name.trim(),
       companyName: (customerData.companyName ?? existing?.companyName ?? '').trim(),
       customerType: (customerData.customerType || existing?.customerType || 'Residential') as any,
-      phone: customerData.phone.trim(),
+      phone: (customerData.phone ?? existing?.phone ?? '').trim(),
       email: (customerData.email ?? existing?.email ?? '').trim(),
       password: customerData.password || (existing ? undefined : `Cust@${Date.now().toString().slice(-6)}`),
       siteAddress: (customerData.siteAddress ?? existing?.siteAddress ?? '').trim(),

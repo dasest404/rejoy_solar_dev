@@ -1666,6 +1666,39 @@ class MySqlDatabaseManager {
     return ['SALES MANAGER', 'SALES EXECUTIVE'].includes(roleUpper);
   }
 
+  public async hasCustomerCreateFromFinancePermission(role: string): Promise<boolean> {
+    const cleanRole = String(role || '').trim();
+    const roleUpper = cleanRole.toUpperCase();
+    if (!roleUpper) return false;
+    if (['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT', 'SALES MANAGER', 'SALES EXECUTIVE'].includes(roleUpper)) return true;
+    if (roleUpper === 'CUSTOMER' || roleUpper === 'CLIENT') return false;
+    try {
+      if (this.isConnected && this.pool) {
+        const [rows]: any = await this.pool.query(
+          'SELECT `config_json` FROM `solar_acl_config` WHERE `id` = ? LIMIT 1',
+          ['master_acl_config']
+        );
+        const rawJson = rows?.[0]?.config_json;
+        if (rawJson) {
+          const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+          if (parsed && typeof parsed === 'object') {
+            const matchedKey = Object.keys(parsed).find(k => k.toUpperCase() === roleUpper);
+            if (matchedKey && parsed[matchedKey] && typeof parsed[matchedKey] === 'object') {
+              return Boolean(
+                parsed[matchedKey]['crm.customers.manage'] ||
+                parsed[matchedKey]['finance.receipts'] ||
+                parsed[matchedKey]['finance.invoices']
+              );
+            }
+          }
+        }
+      }
+    } catch {
+      // Fallback safely
+    }
+    return false;
+  }
+
   private async logCustomerAudit(
     action: 'CREATE_CUSTOMER' | 'UPDATE_CUSTOMER' | 'DEACTIVATE_CUSTOMER' | 'REACTIVATE_CUSTOMER' | 'UPDATE_CUSTOMER_STATUS' | 'DELETE_CUSTOMER' | 'UPDATE_CUSTOMER_PASSWORD',
     customerId: string,
@@ -1835,14 +1868,15 @@ class MySqlDatabaseManager {
     const customerType = String(item.customerType ?? item.customer_type ?? existing?.customer_type ?? 'Residential').trim() || 'Residential';
     const phone = String(item.phone ?? existing?.phone ?? '').trim();
     const email = String(item.email ?? existing?.email ?? '').trim();
-    if (!name || !phone) {
-      const err: any = new Error('Customer name and phone number are required.');
+    if (!name) {
+      const err: any = new Error('Customer name is required.');
       err.statusCode = 400;
+      err.field = 'name';
       throw err;
     }
 
     const normDigits = phone.replace(/\D/g, '');
-    if (normDigits.length < 7 || normDigits.length > 15) {
+    if (phone && (normDigits.length < 7 || normDigits.length > 15)) {
       const err: any = new Error('Please enter a valid phone number (7 to 15 digits).');
       err.statusCode = 400;
       err.field = 'phone';
@@ -1866,9 +1900,12 @@ class MySqlDatabaseManager {
 
     // Duplicate prevention against other records in solar_customers
     const normEmail = email.toLowerCase();
+    const normName = name.toLowerCase().replace(/\s+/g, ' ');
+    const normCompany = companyName.toLowerCase().replace(/\s+/g, ' ');
+    const normCity = String(item.city ?? existing?.city ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
 
     const [otherRows]: any = await this.pool!.query(
-      'SELECT `id`, `name`, `phone`, `email`, `gst_number` FROM `solar_customers` WHERE `id` <> ?',
+      'SELECT `id`, `name`, `company_name`, `city`, `phone`, `email`, `gst_number` FROM `solar_customers` WHERE `id` <> ?',
       [id]
     );
     for (const row of (otherRows as any[]) || []) {
@@ -1899,6 +1936,21 @@ class MySqlDatabaseManager {
         err.code = 'DUPLICATE_CUSTOMER_GST';
         err.field = 'gstNumber';
         throw err;
+      }
+      const rowName = String(row.name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      const rowComp = String(row.company_name || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      const rowCity = String(row.city || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      if (normName && rowName === normName) {
+        const sameComp = Boolean(normCompany && rowComp && normCompany === rowComp);
+        const sameCity = Boolean(normCity && rowCity && normCity === rowCity);
+        const bothWithoutPhoneEmail = !phone && !String(row.phone || '').trim() && !normEmail && !rowEmail;
+        if (sameComp || sameCity || (bothWithoutPhoneEmail && normCity === rowCity)) {
+          const err: any = new Error(`Customer "${name}" is already registered.`);
+          err.statusCode = 409;
+          err.code = 'DUPLICATE_CUSTOMER_NAME';
+          err.field = 'name';
+          throw err;
+        }
       }
     }
 
@@ -2313,9 +2365,9 @@ class MySqlDatabaseManager {
 
       const phoneRaw = String(raw.phone || '').trim();
       const phoneDigits = normalizeDigits(phoneRaw);
-      if (phoneDigits.length < 7) {
-        failedRecords.push({ row: rowNum, reason: `Valid phone number is required (got "${phoneRaw || 'empty'}").` });
-        errors.push(`Row ${rowNum}: Valid phone number is required (got "${phoneRaw || 'empty'}").`);
+      if (phoneRaw && phoneDigits.length < 7) {
+        failedRecords.push({ row: rowNum, reason: `Invalid phone number (got "${phoneRaw}").` });
+        errors.push(`Row ${rowNum}: Invalid phone number (got "${phoneRaw}").`);
         continue;
       }
 
@@ -2331,15 +2383,17 @@ class MySqlDatabaseManager {
       let isDuplicate = false;
       let dupReason = '';
 
-      for (const [existingPhone, custName] of phoneSet.entries()) {
-        if (
-          existingPhone === phoneDigits ||
-          (phoneDigits.length >= 10 && existingPhone.endsWith(phoneDigits.slice(-10))) ||
-          (existingPhone.length >= 10 && phoneDigits.endsWith(existingPhone.slice(-10)))
-        ) {
-          isDuplicate = true;
-          dupReason = `Phone number "${phoneRaw}" is already registered to "${custName}".`;
-          break;
+      if (phoneDigits.length >= 7) {
+        for (const [existingPhone, custName] of phoneSet.entries()) {
+          if (
+            existingPhone === phoneDigits ||
+            (phoneDigits.length >= 10 && existingPhone.endsWith(phoneDigits.slice(-10))) ||
+            (existingPhone.length >= 10 && phoneDigits.endsWith(existingPhone.slice(-10)))
+          ) {
+            isDuplicate = true;
+            dupReason = `Phone number "${phoneRaw}" is already registered to "${custName}".`;
+            break;
+          }
         }
       }
 
