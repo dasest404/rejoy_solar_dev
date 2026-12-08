@@ -448,6 +448,7 @@ export interface BankRegisterSourceMaps {
   assetPurchaseBankById?: Map<string, string>;
   salesReturnBankById?: Map<string, string>;
   purchaseReturnBankById?: Map<string, string>;
+  suspenseTransferBankById?: Map<string, string>;
 }
 
 export interface BankRegisterResult {
@@ -542,6 +543,9 @@ export function buildBankRegisterLedger(
       if (bid) return bid;
     } else if (refType === 'PURCHASE_RETURN_REFUND' && refId) {
       const bid = sourceBankMaps?.purchaseReturnBankById?.get(refId);
+      if (bid) return bid;
+    } else if (refType === 'SUSPENSE_TRANSFER' && refId) {
+      const bid = sourceBankMaps?.suspenseTransferBankById?.get(refId);
       if (bid) return bid;
     } else if (refType === 'CONTRA_TRANSFER' && refId) {
       const tr = transferById.get(refId);

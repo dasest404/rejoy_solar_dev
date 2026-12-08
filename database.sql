@@ -1354,6 +1354,8 @@ CREATE TABLE IF NOT EXISTS `solar_acc_settings` (
   `default_payroll_account_id` VARCHAR(64) DEFAULT 'acc-5030',
   `default_dep_expense_account_id` VARCHAR(64) DEFAULT 'acc-5060',
   `default_disposal_gain_loss_account_id` VARCHAR(64) DEFAULT 'acc-4090',
+  `default_suspense_account_id` VARCHAR(64) DEFAULT 'acc-2400',
+  `default_suspense_clearing_account_id` VARCHAR(64) DEFAULT 'acc-1090',
   `updated_by` VARCHAR(255) DEFAULT '',
   `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -1393,6 +1395,56 @@ CREATE TABLE IF NOT EXISTS `solar_acc_creditors` (
   `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_creditor_name` (`name`),
   INDEX `idx_creditor_active` (`is_active`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `solar_acc_suspense_entries` (
+  `id` VARCHAR(64) PRIMARY KEY,
+  `suspense_number` VARCHAR(64) NOT NULL UNIQUE,
+  `transaction_date` DATE NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `transferred_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `remaining_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `payment_reference` VARCHAR(128) DEFAULT '',
+  `sender_info` VARCHAR(255) DEFAULT '',
+  `party_type` VARCHAR(32) NOT NULL DEFAULT 'UNKNOWN',
+  `party_id` VARCHAR(64) DEFAULT '',
+  `party_name` VARCHAR(255) DEFAULT '',
+  `remarks` TEXT,
+  `suspense_account_id` VARCHAR(64) DEFAULT 'acc-2400',
+  `clearing_account_id` VARCHAR(64) DEFAULT 'acc-1090',
+  `receipt_journal_id` VARCHAR(64) DEFAULT '',
+  `status` VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+  `created_by` VARCHAR(255) DEFAULT '',
+  `resolved_at` VARCHAR(64) DEFAULT NULL,
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX `idx_susp_status` (`status`),
+  INDEX `idx_susp_date` (`transaction_date`),
+  INDEX `idx_susp_ref` (`payment_reference`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `solar_acc_suspense_transfers` (
+  `id` VARCHAR(64) PRIMARY KEY,
+  `suspense_id` VARCHAR(64) NOT NULL,
+  `transfer_number` VARCHAR(64) NOT NULL UNIQUE,
+  `transfer_date` DATE NOT NULL,
+  `amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `bank_account_id` VARCHAR(64) NOT NULL,
+  `bank_account_name` VARCHAR(255) DEFAULT '',
+  `verified_party_type` VARCHAR(32) NOT NULL DEFAULT 'OTHER',
+  `verified_party_id` VARCHAR(64) DEFAULT '',
+  `verified_party_name` VARCHAR(255) NOT NULL,
+  `settlement_account_id` VARCHAR(64) DEFAULT 'acc-2300',
+  `transaction_reference` VARCHAR(128) DEFAULT '',
+  `original_reference` VARCHAR(128) DEFAULT '',
+  `remarks` TEXT,
+  `journal_entry_id` VARCHAR(64) DEFAULT '',
+  `verified_by` VARCHAR(255) DEFAULT '',
+  `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  INDEX `idx_st_suspense` (`suspense_id`),
+  INDEX `idx_st_bank` (`bank_account_id`),
+  INDEX `idx_st_date` (`transfer_date`),
+  CONSTRAINT `fk_st_suspense` FOREIGN KEY (`suspense_id`) REFERENCES `solar_acc_suspense_entries` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ==========================================================

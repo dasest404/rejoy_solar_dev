@@ -334,6 +334,8 @@ export interface AccountingSettings {
   defaultPayrollAccountId: string;
   defaultDepExpenseAccountId: string;
   defaultDisposalGainLossAccountId: string;
+  defaultSuspenseAccountId?: string;
+  defaultSuspenseClearingAccountId?: string;
   updatedBy?: string;
   updatedAt?: string;
 }
@@ -352,6 +354,56 @@ export interface AccountingAuditLog {
   createdAt: string;
 }
 
+export type SuspenseStatus = 'PENDING' | 'PARTIALLY_RESOLVED' | 'RESOLVED';
+
+export interface SuspenseTransfer {
+  id: string;
+  suspenseId: string;
+  transferNumber: string;
+  transferDate: string;
+  amount: number;
+  bankAccountId: string;
+  bankAccountName: string;
+  verifiedPartyType: 'CUSTOMER' | 'CREDITOR' | 'VENDOR' | 'OTHER' | string;
+  verifiedPartyId?: string;
+  verifiedPartyName: string;
+  settlementAccountId: string;
+  settlementAccountCode?: string;
+  settlementAccountName?: string;
+  transactionReference: string;
+  originalReference?: string;
+  remarks?: string;
+  journalEntryId?: string;
+  journalEntryNumber?: string;
+  verifiedBy?: string;
+  createdAt?: string;
+}
+
+export interface SuspenseEntry {
+  id: string;
+  suspenseNumber: string;
+  transactionDate: string;
+  amount: number;
+  transferredAmount: number;
+  remainingAmount: number;
+  paymentReference: string;
+  senderInfo: string;
+  partyType: 'UNKNOWN' | 'CUSTOMER' | 'CREDITOR' | 'OTHER' | string;
+  partyId?: string;
+  partyName?: string;
+  remarks?: string;
+  suspenseAccountId: string;
+  clearingAccountId: string;
+  receiptJournalId?: string;
+  receiptJournalNumber?: string;
+  status: SuspenseStatus;
+  transfers: SuspenseTransfer[];
+  createdBy?: string;
+  resolvedAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
 export interface AccountingWorkspace {
   accounts: ChartAccount[];
   journals: JournalEntry[];
@@ -368,4 +420,6 @@ export interface AccountingWorkspace {
   auditLogs: AccountingAuditLog[];
   masterOptions?: FinanceMasterOption[];
   creditors?: Creditor[];
+  suspenseEntries?: SuspenseEntry[];
 }
+

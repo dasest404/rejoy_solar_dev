@@ -23,6 +23,7 @@ const randDigits = (digits = 4): number => crypto.randomInt(Math.pow(10, digits 
 const DEFAULT_COA = [
   { id: 'acc-1010', code: '1010', name: 'Cash in Hand (Petty Cash)', account_type: 'ASSET', sub_type: 'Cash', is_system: 1, description: 'Physical office & site petty cash register' },
   { id: 'acc-1020', code: '1020', name: 'Primary Current Bank Account', account_type: 'ASSET', sub_type: 'Bank', is_system: 1, description: 'Primary operating corporate bank account' },
+  { id: 'acc-1090', code: '1090', name: 'Unidentified Funds Clearing', account_type: 'ASSET', sub_type: 'Current Asset', is_system: 1, description: 'Temporary holding clearing account for unidentified receipts pending bank verification' },
   { id: 'acc-1100', code: '1100', name: 'Accounts Receivable (Sundry Debtors)', account_type: 'ASSET', sub_type: 'Current Asset', is_system: 1, description: 'Customer EPC milestone & sales receivables' },
   { id: 'acc-1150', code: '1150', name: 'Input GST Credit (ITC Receivable)', account_type: 'ASSET', sub_type: 'Tax Asset', is_system: 1, description: 'Eligible CGST/SGST/IGST Input Tax Credit on purchases' },
   { id: 'acc-1200', code: '1200', name: 'Solar Inventory & Stock-in-Hand', account_type: 'ASSET', sub_type: 'Inventory', is_system: 1, description: 'Modules, inverters, BOS & warehouse stock valuation' },
@@ -33,6 +34,7 @@ const DEFAULT_COA = [
   { id: 'acc-2150', code: '2150', name: 'TDS Payable', account_type: 'LIABILITY', sub_type: 'Tax Liability', is_system: 1, description: 'Tax deducted at source pending government challan deposit' },
   { id: 'acc-2200', code: '2200', name: 'Payroll & Salary Payable', account_type: 'LIABILITY', sub_type: 'Current Liability', is_system: 1, description: 'Accrued monthly employee salaries & reimbursements' },
   { id: 'acc-2300', code: '2300', name: 'Customer Advance & Booking Deposits', account_type: 'LIABILITY', sub_type: 'Current Liability', is_system: 1, description: 'Unbilled milestone advances received from customers' },
+  { id: 'acc-2400', code: '2400', name: 'Suspense Account', account_type: 'LIABILITY', sub_type: 'Current Liability', is_system: 1, description: 'Unidentified incoming receipts held under liabilities pending verification and bank allocation' },
   { id: 'acc-3010', code: '3010', name: 'Share Capital / Owner Equity', account_type: 'EQUITY', sub_type: 'Capital', is_system: 1, description: 'Paid-up share capital and owner equity' },
   { id: 'acc-3020', code: '3020', name: 'Retained Earnings & Reserves', account_type: 'EQUITY', sub_type: 'Reserves', is_system: 1, description: 'Accumulated prior-period earnings' },
   { id: 'acc-4010', code: '4010', name: 'Solar EPC Installation Revenue', account_type: 'REVENUE', sub_type: 'Operating Revenue', is_system: 1, description: 'Revenue from rooftop & ground-mount EPC contracts' },
@@ -748,6 +750,23 @@ class AccountingService {
           [acc.id, acc.code, acc.name, acc.account_type, acc.sub_type, acc.description, acc.is_system]
         );
       }
+    } else {
+      // Idempotently seed new mandatory system accounts on existing databases
+      for (const sysId of ['acc-1090', 'acc-2400']) {
+        const def = DEFAULT_COA.find(a => a.id === sysId);
+        if (!def) continue;
+        const [existsRows]: any = await pool.query(
+          'SELECT `id` FROM `solar_acc_accounts` WHERE `id` = ? OR `code` = ? LIMIT 1',
+          [def.id, def.code]
+        );
+        if (!existsRows?.length) {
+          await pool.query(
+            `INSERT IGNORE INTO \`solar_acc_accounts\` (\`id\`, \`code\`, \`name\`, \`account_type\`, \`sub_type\`, \`description\`, \`opening_balance\`, \`current_balance\`, \`is_system\`, \`is_active\`)
+             VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, 1)`,
+            [def.id, def.code, def.name, def.account_type, def.sub_type, def.description, def.is_system]
+          );
+        }
+      }
     }
 
     // Seed default Cash & Primary Bank accounts if empty
@@ -825,6 +844,65 @@ class AccountingService {
         INDEX \`idx_creditor_active\` (\`is_active\`)
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS \`solar_acc_suspense_entries\` (
+        \`id\` VARCHAR(64) PRIMARY KEY,
+        \`suspense_number\` VARCHAR(64) NOT NULL UNIQUE,
+        \`transaction_date\` DATE NOT NULL,
+        \`amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        \`transferred_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        \`remaining_amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        \`payment_reference\` VARCHAR(128) DEFAULT '',
+        \`sender_info\` VARCHAR(255) DEFAULT '',
+        \`party_type\` VARCHAR(32) DEFAULT 'UNKNOWN',
+        \`party_id\` VARCHAR(64) DEFAULT '',
+        \`party_name\` VARCHAR(255) DEFAULT '',
+        \`remarks\` TEXT,
+        \`suspense_account_id\` VARCHAR(64) DEFAULT 'acc-2400',
+        \`clearing_account_id\` VARCHAR(64) DEFAULT 'acc-1090',
+        \`receipt_journal_id\` VARCHAR(64) DEFAULT '',
+        \`status\` VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+        \`created_by\` VARCHAR(255) DEFAULT '',
+        \`resolved_at\` VARCHAR(64) DEFAULT NULL,
+        \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        \`updated_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX \`idx_susp_status\` (\`status\`),
+        INDEX \`idx_susp_date\` (\`transaction_date\`),
+        INDEX \`idx_susp_party\` (\`party_type\`, \`party_id\`)
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS \`solar_acc_suspense_transfers\` (
+        \`id\` VARCHAR(64) PRIMARY KEY,
+        \`suspense_id\` VARCHAR(64) NOT NULL,
+        \`transfer_number\` VARCHAR(64) NOT NULL UNIQUE,
+        \`transfer_date\` DATE NOT NULL,
+        \`amount\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        \`bank_account_id\` VARCHAR(64) NOT NULL,
+        \`bank_account_name\` VARCHAR(255) DEFAULT '',
+        \`verified_party_type\` VARCHAR(32) DEFAULT 'OTHER',
+        \`verified_party_id\` VARCHAR(64) DEFAULT '',
+        \`verified_party_name\` VARCHAR(255) NOT NULL,
+        \`settlement_account_id\` VARCHAR(64) NOT NULL DEFAULT 'acc-2300',
+        \`transaction_reference\` VARCHAR(128) DEFAULT '',
+        \`original_reference\` VARCHAR(128) DEFAULT '',
+        \`remarks\` TEXT,
+        \`journal_entry_id\` VARCHAR(64) DEFAULT '',
+        \`verified_by\` VARCHAR(255) DEFAULT '',
+        \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX \`idx_st_suspense\` (\`suspense_id\`),
+        INDEX \`idx_st_bank\` (\`bank_account_id\`),
+        INDEX \`idx_st_date\` (\`transfer_date\`),
+        CONSTRAINT \`fk_st_suspense\` FOREIGN KEY (\`suspense_id\`) REFERENCES \`solar_acc_suspense_entries\` (\`id\`) ON DELETE CASCADE
+      ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+    `);
+
+    await this.ensureTableColumns(pool, 'solar_acc_settings', [
+      ['default_suspense_account_id', "VARCHAR(64) DEFAULT 'acc-2400'"],
+      ['default_suspense_clearing_account_id', "VARCHAR(64) DEFAULT 'acc-1090'"]
+    ]);
 
     await pool.query(
       'UPDATE `solar_expenses` SET `net_payable` = ROUND(GREATEST(0, `amount` - COALESCE(`tds_amount`, 0)), 2) WHERE `net_payable` = 0 AND `amount` > 0 AND COALESCE(`tds_amount`, 0) = 0'
@@ -1274,7 +1352,9 @@ class AccountingService {
       default_tds_account_id: 'acc-2150',
       default_payroll_account_id: 'acc-5030',
       default_dep_expense_account_id: 'acc-5060',
-      default_disposal_gain_loss_account_id: 'acc-4090'
+      default_disposal_gain_loss_account_id: 'acc-4090',
+      default_suspense_account_id: 'acc-2400',
+      default_suspense_clearing_account_id: 'acc-1090'
     };
   }
 
@@ -1488,7 +1568,9 @@ class AccountingService {
       [settingsRows],
       [auditLogs],
       [masterOptionsRows],
-      [creditorRows]
+      [creditorRows],
+      [suspenseRows],
+      [suspenseTransferRows]
     ]: any = await Promise.all([
       pool.query('SELECT * FROM `solar_acc_accounts` ORDER BY `code` ASC'),
       pool.query('SELECT * FROM `solar_acc_journal_entries` ORDER BY `entry_date` DESC, `created_at` DESC'),
@@ -1505,16 +1587,20 @@ class AccountingService {
       pool.query("SELECT * FROM `solar_acc_settings` WHERE `id` = 'default' LIMIT 1"),
       pool.query('SELECT * FROM `solar_acc_audit_logs` ORDER BY `created_at` DESC LIMIT 200'),
       pool.query('SELECT * FROM `solar_acc_master_options` WHERE `is_active` = 1 ORDER BY `option_group` ASC, `is_system` DESC, `label` ASC'),
-      pool.query('SELECT * FROM `solar_acc_creditors` WHERE `is_active` = 1 ORDER BY `name` ASC, `created_at` DESC')
+      pool.query('SELECT * FROM `solar_acc_creditors` WHERE `is_active` = 1 ORDER BY `name` ASC, `created_at` DESC'),
+      pool.query('SELECT * FROM `solar_acc_suspense_entries` ORDER BY `transaction_date` DESC, `created_at` DESC'),
+      pool.query('SELECT * FROM `solar_acc_suspense_transfers` ORDER BY `transfer_date` ASC, `created_at` ASC')
     ]);
 
     const sourceBankMaps = await this.resolveBankRegisterMaps(pool);
     const entryMetaMap = new Map<string, { refType: string; refId: string }>();
+    const entryNumberMap = new Map<string, string>();
     for (const e of entries || []) {
       entryMetaMap.set(e.id, {
         refType: String(e.reference_type || '').trim().toUpperCase(),
         refId: String(e.reference_id || '').trim()
       });
+      entryNumberMap.set(e.id, e.entry_number || '');
     }
     const transferMap = new Map<string, any>((bankTransfers || []).map((t: any) => [t.id, t]));
     const coaCounts = new Map<string, number>();
@@ -1555,6 +1641,9 @@ class AccountingService {
           if (bid) return bid;
         } else if (meta.refType === 'PURCHASE_RETURN_REFUND') {
           const bid = sourceBankMaps.purchaseReturnBankById.get(meta.refId);
+          if (bid) return bid;
+        } else if (meta.refType === 'SUSPENSE_TRANSFER') {
+          const bid = sourceBankMaps.suspenseTransferBankById.get(meta.refId);
           if (bid) return bid;
         } else if (meta.refType === 'CONTRA_TRANSFER') {
           const tr = transferMap.get(meta.refId);
@@ -1878,6 +1967,8 @@ class AccountingService {
         defaultPayrollAccountId: sRow.default_payroll_account_id || 'acc-5030',
         defaultDepExpenseAccountId: sRow.default_dep_expense_account_id || 'acc-5060',
         defaultDisposalGainLossAccountId: sRow.default_disposal_gain_loss_account_id || 'acc-4090',
+        defaultSuspenseAccountId: sRow.default_suspense_account_id || 'acc-2400',
+        defaultSuspenseClearingAccountId: sRow.default_suspense_clearing_account_id || 'acc-1090',
         updatedBy: sRow.updated_by || '',
         updatedAt: sRow.updated_at || ''
       },
@@ -1901,7 +1992,14 @@ class AccountingService {
         };
       }),
       masterOptions: (masterOptionsRows || []).map((r: any) => this.mapMasterOptionRow(r)),
-      creditors: (creditorRows || []).map((r: any) => this.mapCreditorRow(r))
+      creditors: (creditorRows || []).map((r: any) => this.mapCreditorRow(r)),
+      suspenseEntries: this.mapSuspenseRows(
+        suspenseRows || [],
+        suspenseTransferRows || [],
+        accounts || [],
+        bankAccounts || [],
+        entryNumberMap
+      )
     };
   }
 
@@ -1913,6 +2011,7 @@ class AccountingService {
     assetPurchaseBankById: Map<string, string>;
     salesReturnBankById: Map<string, string>;
     purchaseReturnBankById: Map<string, string>;
+    suspenseTransferBankById: Map<string, string>;
   }> {
     const safeQuery = async (sql: string): Promise<any[]> => {
       try {
@@ -1930,7 +2029,8 @@ class AccountingService {
       expRows,
       assetRows,
       srRows,
-      prRows
+      prRows,
+      suspTransferRows
     ] = await Promise.all([
       safeQuery("SELECT `id`, `bank_account_id` FROM `solar_payments` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''"),
       safeQuery("SELECT `id`, `bank_account_id` FROM `solar_acc_vendor_payments` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''"),
@@ -1938,7 +2038,8 @@ class AccountingService {
       safeQuery("SELECT `id`, `bank_account_id` FROM `solar_expenses` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''"),
       safeQuery("SELECT `id`, `payment_bank_account_id` FROM `solar_acc_fixed_assets` WHERE `payment_bank_account_id` IS NOT NULL AND `payment_bank_account_id` != ''"),
       safeQuery("SELECT `id`, `bank_account_id` FROM `solar_sales_returns` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''"),
-      safeQuery("SELECT `id`, `bank_account_id` FROM `solar_purchase_returns` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''")
+      safeQuery("SELECT `id`, `bank_account_id` FROM `solar_purchase_returns` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''"),
+      safeQuery("SELECT `id`, `bank_account_id` FROM `solar_acc_suspense_transfers` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''")
     ]);
 
     const toMap = (rows: any[], col: string) => {
@@ -1957,7 +2058,8 @@ class AccountingService {
       expenseBankById: toMap(expRows, 'bank_account_id'),
       assetPurchaseBankById: toMap(assetRows, 'payment_bank_account_id'),
       salesReturnBankById: toMap(srRows, 'bank_account_id'),
-      purchaseReturnBankById: toMap(prRows, 'bank_account_id')
+      purchaseReturnBankById: toMap(prRows, 'bank_account_id'),
+      suspenseTransferBankById: toMap(suspTransferRows, 'bank_account_id')
     };
   }
 
@@ -2080,6 +2182,9 @@ class AccountingService {
         if (bid) return bid;
       } else if (refType === 'PURCHASE_RETURN_REFUND' && refId) {
         const bid = sourceBankMaps.purchaseReturnBankById.get(refId);
+        if (bid) return bid;
+      } else if (refType === 'SUSPENSE_TRANSFER' && refId) {
+        const bid = sourceBankMaps.suspenseTransferBankById.get(refId);
         if (bid) return bid;
       } else if (refType === 'CONTRA_TRANSFER' && refId) {
         const tr = transferById.get(refId);
@@ -3408,7 +3513,8 @@ class AccountingService {
       ['solar_acc_bank_transfers', 'from_account_id = ? OR to_account_id = ?', [id, id]],
       ['solar_acc_bank_reconciliations', 'bank_account_id = ?', [id]],
       ['solar_expenses', 'bank_account_id = ?', [id]],
-      ['solar_acc_fixed_assets', 'payment_bank_account_id = ?', [id]]
+      ['solar_acc_fixed_assets', 'payment_bank_account_id = ?', [id]],
+      ['solar_acc_suspense_transfers', 'bank_account_id = ?', [id]]
     ];
     for (const [tbl, cond, params] of checks) {
       const [cntRows]: any = await pool.query(`SELECT COUNT(*) AS cnt FROM \`${tbl}\` WHERE ${cond}`, params);
@@ -7509,6 +7615,528 @@ class AccountingService {
         `Deleted & reversed Purchase Return ${pr.return_number} (₹${retAmt.toFixed(2)})`
       );
       await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  private mapSuspenseRows(
+    suspenseRows: any[],
+    transferRows: any[],
+    accounts: any[],
+    bankAccounts: any[],
+    entryNumberMap: Map<string, string>
+  ): any[] {
+    const accMeta = new Map<string, { code: string; name: string }>();
+    for (const a of accounts || []) {
+      accMeta.set(a.id, { code: a.code || '', name: a.name || '' });
+    }
+    const bankNameMap = new Map<string, string>();
+    for (const b of bankAccounts || []) {
+      bankNameMap.set(b.id, b.account_name || '');
+    }
+
+    const transfersBySuspense = new Map<string, any[]>();
+    for (const t of transferRows || []) {
+      const settMeta = accMeta.get(t.settlement_account_id);
+      const item = {
+        id: t.id,
+        suspenseId: t.suspense_id,
+        transferNumber: t.transfer_number,
+        transferDate: toSqlDate(t.transfer_date) || '',
+        amount: round2(Number(t.amount || 0)),
+        bankAccountId: t.bank_account_id,
+        bankAccountName: t.bank_account_name || bankNameMap.get(t.bank_account_id) || t.bank_account_id,
+        verifiedPartyType: t.verified_party_type || 'OTHER',
+        verifiedPartyId: t.verified_party_id || '',
+        verifiedPartyName: t.verified_party_name || '',
+        settlementAccountId: t.settlement_account_id || 'acc-2300',
+        settlementAccountCode: settMeta?.code || '',
+        settlementAccountName: settMeta?.name || '',
+        transactionReference: t.transaction_reference || '',
+        originalReference: t.original_reference || '',
+        remarks: t.remarks || '',
+        journalEntryId: t.journal_entry_id || '',
+        journalEntryNumber: entryNumberMap.get(t.journal_entry_id) || '',
+        verifiedBy: t.verified_by || '',
+        createdAt: t.created_at
+      };
+      const arr = transfersBySuspense.get(t.suspense_id) || [];
+      arr.push(item);
+      transfersBySuspense.set(t.suspense_id, arr);
+    }
+
+    return (suspenseRows || []).map((s: any) => ({
+      id: s.id,
+      suspenseNumber: s.suspense_number,
+      transactionDate: toSqlDate(s.transaction_date) || '',
+      amount: round2(Number(s.amount || 0)),
+      transferredAmount: round2(Number(s.transferred_amount || 0)),
+      remainingAmount: round2(Number(s.remaining_amount || 0)),
+      paymentReference: s.payment_reference || '',
+      senderInfo: s.sender_info || '',
+      partyType: s.party_type || 'UNKNOWN',
+      partyId: s.party_id || '',
+      partyName: s.party_name || '',
+      remarks: s.remarks || '',
+      suspenseAccountId: s.suspense_account_id || 'acc-2400',
+      clearingAccountId: s.clearing_account_id || 'acc-1090',
+      receiptJournalId: s.receipt_journal_id || '',
+      receiptJournalNumber: entryNumberMap.get(s.receipt_journal_id) || '',
+      status: s.status || 'PENDING',
+      transfers: transfersBySuspense.get(s.id) || [],
+      createdBy: s.created_by || '',
+      resolvedAt: s.resolved_at || null,
+      createdAt: s.created_at,
+      updatedAt: s.updated_at
+    }));
+  }
+
+  private async resolveSuspenseControlAccountsTx(
+    conn: mysql.PoolConnection,
+    settings: any
+  ): Promise<{ suspenseAccountId: string; clearingAccountId: string }> {
+    const pickOrSeed = async (
+      preferredId: string,
+      fallbackCode: string,
+      expectedGroup: 'ASSET' | 'LIABILITY',
+      defId: string
+    ): Promise<string> => {
+      const [rows]: any = await conn.query(
+        'SELECT `id`, `account_type`, `is_active` FROM `solar_acc_accounts` WHERE `id` = ? OR `code` = ? LIMIT 1',
+        [preferredId, fallbackCode]
+      );
+      if (rows?.[0]?.id) {
+        if (rows[0].is_active === 0) {
+          await conn.query('UPDATE `solar_acc_accounts` SET `is_active` = 1 WHERE `id` = ?', [rows[0].id]);
+        }
+        return rows[0].id;
+      }
+      const def = DEFAULT_COA.find(a => a.id === defId)!;
+      await conn.query(
+        `INSERT IGNORE INTO \`solar_acc_accounts\` (\`id\`, \`code\`, \`name\`, \`account_type\`, \`sub_type\`, \`description\`, \`opening_balance\`, \`current_balance\`, \`is_system\`, \`is_active\`)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 0, 1, 1)`,
+        [def.id, def.code, def.name, expectedGroup, def.sub_type, def.description]
+      );
+      return def.id;
+    };
+
+    const suspenseAccountId = await pickOrSeed(
+      settings.default_suspense_account_id || 'acc-2400',
+      '2400',
+      'LIABILITY',
+      'acc-2400'
+    );
+    const clearingAccountId = await pickOrSeed(
+      settings.default_suspense_clearing_account_id || 'acc-1090',
+      '1090',
+      'ASSET',
+      'acc-1090'
+    );
+    return { suspenseAccountId, clearingAccountId };
+  }
+
+  public async getSuspenseEntries(pool: mysql.Pool, statusFilter?: string): Promise<any[]> {
+    await this.ensureAccountingSchema(pool);
+    const cleanStatus = String(statusFilter || '').trim().toUpperCase();
+    const hasFilter = ['PENDING', 'PARTIALLY_RESOLVED', 'RESOLVED'].includes(cleanStatus);
+
+    const [
+      [suspenseRows],
+      [transferRows],
+      [accounts],
+      [bankAccounts],
+      [entries]
+    ]: any = await Promise.all([
+      hasFilter
+        ? pool.query(
+            'SELECT * FROM `solar_acc_suspense_entries` WHERE `status` = ? ORDER BY `transaction_date` DESC, `created_at` DESC',
+            [cleanStatus]
+          )
+        : pool.query('SELECT * FROM `solar_acc_suspense_entries` ORDER BY `transaction_date` DESC, `created_at` DESC'),
+      pool.query('SELECT * FROM `solar_acc_suspense_transfers` ORDER BY `transfer_date` ASC, `created_at` ASC'),
+      pool.query('SELECT `id`, `code`, `name` FROM `solar_acc_accounts`'),
+      pool.query('SELECT `id`, `account_name` FROM `solar_acc_bank_accounts`'),
+      pool.query("SELECT `id`, `entry_number` FROM `solar_acc_journal_entries` WHERE `reference_type` IN ('SUSPENSE_RECEIPT', 'SUSPENSE_TRANSFER')")
+    ]);
+
+    const entryNumberMap = new Map<string, string>();
+    for (const e of entries || []) {
+      entryNumberMap.set(e.id, e.entry_number || '');
+    }
+    return this.mapSuspenseRows(
+      suspenseRows || [],
+      transferRows || [],
+      accounts || [],
+      bankAccounts || [],
+      entryNumberMap
+    );
+  }
+
+  public async recordSuspenseReceipt(pool: mysql.Pool, data: any, actor: any): Promise<any> {
+    await this.ensureAccountingSchema(pool);
+    const amount = round2(data?.amount || 0);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw createHttpError('Unidentified receipt amount must be greater than zero.', 400);
+    }
+
+    const transactionDate = toSqlDate(data?.transactionDate) || todaySql();
+    const paymentReference = String(data?.paymentReference || '').trim().slice(0, 128);
+    const senderInfo = String(data?.senderInfo || '').trim().slice(0, 255);
+    const remarks = String(data?.remarks || '').trim();
+    const rawPartyType = String(data?.partyType || 'UNKNOWN').trim().toUpperCase();
+    const partyType = ['UNKNOWN', 'CUSTOMER', 'CREDITOR', 'OTHER'].includes(rawPartyType) ? rawPartyType : 'UNKNOWN';
+    let partyId = String(data?.partyId || '').trim().slice(0, 64);
+    let partyName = String(data?.partyName || '').trim().slice(0, 255);
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await this.assertNotLockedDate(conn, transactionDate);
+      const settings = await this.getSettingsRow(conn);
+      const { suspenseAccountId, clearingAccountId } = await this.resolveSuspenseControlAccountsTx(conn, settings);
+
+      if (partyType === 'CUSTOMER' && partyId && !partyName) {
+        const [cRows]: any = await conn.query('SELECT `name`, `company_name` FROM `solar_customers` WHERE `id` = ? LIMIT 1', [partyId]);
+        if (cRows?.[0]) partyName = cRows[0].name || cRows[0].company_name || '';
+      } else if (partyType === 'CREDITOR' && partyId && !partyName) {
+        const [crRows]: any = await conn.query('SELECT `name` FROM `solar_acc_creditors` WHERE `id` = ? LIMIT 1', [partyId]);
+        if (crRows?.[0]) partyName = crRows[0].name || '';
+      }
+      if (partyType === 'UNKNOWN' && !partyName) {
+        partyId = '';
+      }
+
+      const id = `susp-${Date.now()}-${randHex(3)}`;
+      const suspenseNumber = `SUSP-${transactionDate.slice(0, 4)}-${randDigits(4)}`;
+      const displaySender = senderInfo || partyName || 'Unidentified Sender';
+      const narration = `Unidentified Receipt ${suspenseNumber} (${displaySender})${paymentReference ? ` · Ref: ${paymentReference}` : ''}`;
+
+      const receiptJournalId = await this.insertAndPostJournalTx(
+        conn,
+        {
+          entryDate: transactionDate,
+          referenceType: 'SUSPENSE_RECEIPT',
+          referenceId: id,
+          referenceNumber: paymentReference || suspenseNumber,
+          narration,
+          status: 'POSTED',
+          lines: [
+            {
+              accountId: clearingAccountId,
+              description: `Unidentified funds holding (${displaySender}${paymentReference ? ` · ${paymentReference}` : ''})`,
+              partyType: partyType === 'CUSTOMER' || partyType === 'CREDITOR' ? partyType : 'NONE',
+              partyId,
+              partyName: displaySender,
+              debit: amount,
+              credit: 0
+            },
+            {
+              accountId: suspenseAccountId,
+              description: `Suspense liability credited (${displaySender}${paymentReference ? ` · ${paymentReference}` : ''})`,
+              partyType: partyType === 'CUSTOMER' || partyType === 'CREDITOR' ? partyType : 'NONE',
+              partyId,
+              partyName: displaySender,
+              debit: 0,
+              credit: amount
+            }
+          ]
+        },
+        actor
+      );
+
+      const actorName = String(actor?.name || actor?.email || 'Admin');
+      await conn.query(
+        `INSERT INTO \`solar_acc_suspense_entries\`
+         (\`id\`, \`suspense_number\`, \`transaction_date\`, \`amount\`, \`transferred_amount\`, \`remaining_amount\`, \`payment_reference\`, \`sender_info\`, \`party_type\`, \`party_id\`, \`party_name\`, \`remarks\`, \`suspense_account_id\`, \`clearing_account_id\`, \`receipt_journal_id\`, \`status\`, \`created_by\`)
+         VALUES (?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)`,
+        [
+          id,
+          suspenseNumber,
+          transactionDate,
+          amount,
+          amount,
+          paymentReference,
+          senderInfo,
+          partyType,
+          partyId,
+          partyName,
+          remarks,
+          suspenseAccountId,
+          clearingAccountId,
+          receiptJournalId,
+          actorName
+        ]
+      );
+
+      await this.logAudit(
+        conn,
+        actor,
+        'SUSPENSE',
+        'CREATE_SUSPENSE_RECEIPT',
+        id,
+        suspenseNumber,
+        `Recorded unidentified suspense receipt ${suspenseNumber} of ₹${amount.toFixed(2)} (${displaySender})`,
+        { paymentReference, senderInfo, partyType, partyId, partyName, suspenseAccountId, clearingAccountId, receiptJournalId }
+      );
+
+      await conn.commit();
+      return {
+        id,
+        suspenseNumber,
+        amount,
+        remainingAmount: amount,
+        status: 'PENDING',
+        receiptJournalId
+      };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  public async transferSuspenseToBank(pool: mysql.Pool, suspenseId: string, data: any, actor: any): Promise<any> {
+    await this.ensureAccountingSchema(pool);
+    const requestedAmount = round2(data?.amount || 0);
+    if (!Number.isFinite(requestedAmount) || requestedAmount <= 0) {
+      throw createHttpError('Transfer amount must be greater than zero.', 400);
+    }
+
+    const verifiedPartyName = String(data?.verifiedPartyName || '').trim().slice(0, 255);
+    if (verifiedPartyName.length < 2) {
+      throw createHttpError('Verified sender / party name is required (minimum 2 characters).', 400);
+    }
+
+    const bankAccountId = String(data?.bankAccountId || '').trim();
+    if (!bankAccountId) {
+      throw createHttpError('Destination bank account is required.', 400);
+    }
+
+    const transferDate = toSqlDate(data?.transferDate) || todaySql();
+    const transactionReference = String(data?.transactionReference || '').trim().slice(0, 128);
+    const remarks = String(data?.remarks || '').trim();
+    const rawVerifiedPartyType = String(data?.verifiedPartyType || 'OTHER').trim().toUpperCase();
+    const verifiedPartyType = ['CUSTOMER', 'CREDITOR', 'VENDOR', 'OTHER'].includes(rawVerifiedPartyType)
+      ? rawVerifiedPartyType
+      : 'OTHER';
+    const verifiedPartyId = String(data?.verifiedPartyId || '').trim().slice(0, 64);
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await this.assertNotLockedDate(conn, transferDate);
+
+      const [entryRows]: any = await conn.query(
+        'SELECT * FROM `solar_acc_suspense_entries` WHERE `id` = ? FOR UPDATE',
+        [suspenseId]
+      );
+      const entry = entryRows?.[0];
+      if (!entry) {
+        throw createHttpError('Suspense entry not found.', 404);
+      }
+
+      const remainingBefore = round2(Number(entry.remaining_amount || 0));
+      if (String(entry.status || '').toUpperCase() === 'RESOLVED' || remainingBefore <= 0.005) {
+        throw createHttpError('This suspense entry has already been fully resolved.', 400);
+      }
+
+      if (requestedAmount > remainingBefore + 0.005) {
+        throw createHttpError(
+          `Transfer amount (₹${requestedAmount.toFixed(2)}) exceeds remaining unallocated suspense balance (₹${remainingBefore.toFixed(2)}).`,
+          400
+        );
+      }
+
+      const transferAmount = Math.abs(requestedAmount - remainingBefore) <= 0.01 ? remainingBefore : requestedAmount;
+      const settings = await this.getSettingsRow(conn);
+      const resolvedControl = await this.resolveSuspenseControlAccountsTx(conn, settings);
+      const suspenseAccountId = entry.suspense_account_id || resolvedControl.suspenseAccountId;
+      const clearingAccountId = entry.clearing_account_id || resolvedControl.clearingAccountId;
+
+      const { bank, coaId: bankCoaId } = await this.resolveBankAccountTx(conn, bankAccountId, settings);
+
+      // Default verified counterparty credit to Customer Advance / Unapplied Party Deposits (Balance Sheet Liability)
+      // and strictly block REVENUE / EXPENSE / SUSPENSE accounts so artificial income/expense is never created.
+      const settlementAccountId = String(data?.settlementAccountId || 'acc-2300').trim() || 'acc-2300';
+      const [settRows]: any = await conn.query(
+        'SELECT `id`, `code`, `name`, `account_type`, `sub_type`, `is_active` FROM `solar_acc_accounts` WHERE `id` = ? LIMIT 1',
+        [settlementAccountId]
+      );
+      const settAcc = settRows?.[0];
+      if (!settAcc || settAcc.is_active === 0) {
+        throw createHttpError('Selected verified settlement ledger account was not found or is inactive.', 400);
+      }
+      if (settAcc.id === suspenseAccountId || settAcc.id === clearingAccountId) {
+        throw createHttpError('Verified settlement account cannot be Suspense Account or Unidentified Clearing.', 400);
+      }
+      const settTypeUpper = String(settAcc.account_type || '').toUpperCase();
+      if (settTypeUpper === 'REVENUE' || settTypeUpper === 'EXPENSE') {
+        throw createHttpError('Unidentified suspense receipts cannot be booked directly to Revenue or Expense accounts.', 400);
+      }
+      const [moRows]: any = await conn.query(
+        "SELECT `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'ACCOUNT_TYPE' AND `code` = ? LIMIT 1",
+        [settTypeUpper]
+      );
+      if (moRows?.[0]?.metadata_json) {
+        try {
+          const meta = JSON.parse(moRows[0].metadata_json);
+          const bg = String(meta?.baseGroup || '').toUpperCase();
+          if (bg === 'REVENUE' || bg === 'EXPENSE') {
+            throw createHttpError('Unidentified suspense receipts cannot be booked directly to Revenue or Expense accounts.', 400);
+          }
+        } catch (parseErr: any) {
+          if (parseErr?.statusCode) throw parseErr;
+        }
+      }
+
+      const transferId = `strf-${Date.now()}-${randHex(3)}`;
+      const transferNumber = `STRF-${transferDate.slice(0, 4)}-${randDigits(4)}`;
+      const originalReference = String(entry.payment_reference || entry.suspense_number || '').trim();
+      const effectiveRef = transactionReference || originalReference || transferNumber;
+      const partyTagType = ['CUSTOMER', 'CREDITOR', 'VENDOR'].includes(verifiedPartyType) ? verifiedPartyType : 'NONE';
+
+      const narration = `Suspense Transfer ${transferNumber} (${entry.suspense_number} → ${bank.account_name}) · Verified: ${verifiedPartyName}${effectiveRef ? ` · Ref: ${effectiveRef}` : ''}`;
+
+      const journalEntryId = await this.insertAndPostJournalTx(
+        conn,
+        {
+          entryDate: transferDate,
+          referenceType: 'SUSPENSE_TRANSFER',
+          referenceId: transferId,
+          referenceNumber: effectiveRef,
+          narration,
+          status: 'POSTED',
+          lines: [
+            {
+              accountId: bankCoaId,
+              description: `Verified suspense deposit from ${verifiedPartyName} (Orig Ref: ${originalReference || entry.suspense_number})`,
+              partyType: partyTagType,
+              partyId: verifiedPartyId,
+              partyName: verifiedPartyName,
+              bankAccountId: bank.id,
+              debit: transferAmount,
+              credit: 0
+            },
+            {
+              accountId: clearingAccountId,
+              description: `Release unidentified clearing for ${entry.suspense_number}`,
+              partyType: partyTagType,
+              partyId: verifiedPartyId,
+              partyName: verifiedPartyName,
+              debit: 0,
+              credit: transferAmount
+            },
+            {
+              accountId: suspenseAccountId,
+              description: `Debit Suspense Account (${entry.suspense_number} verified as ${verifiedPartyName})`,
+              partyType: partyTagType,
+              partyId: verifiedPartyId,
+              partyName: verifiedPartyName,
+              debit: transferAmount,
+              credit: 0
+            },
+            {
+              accountId: settAcc.id,
+              description: `Verified counterparty credit: ${verifiedPartyName}${remarks ? ` (${remarks})` : ''}`,
+              partyType: partyTagType,
+              partyId: verifiedPartyId,
+              partyName: verifiedPartyName,
+              debit: 0,
+              credit: transferAmount
+            }
+          ]
+        },
+        actor
+      );
+
+      await conn.query(
+        'UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?',
+        [transferAmount, bank.id]
+      );
+
+      const actorName = String(actor?.name || actor?.email || 'Admin');
+      await conn.query(
+        `INSERT INTO \`solar_acc_suspense_transfers\`
+         (\`id\`, \`suspense_id\`, \`transfer_number\`, \`transfer_date\`, \`amount\`, \`bank_account_id\`, \`bank_account_name\`, \`verified_party_type\`, \`verified_party_id\`, \`verified_party_name\`, \`settlement_account_id\`, \`transaction_reference\`, \`original_reference\`, \`remarks\`, \`journal_entry_id\`, \`verified_by\`)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          transferId,
+          entry.id,
+          transferNumber,
+          transferDate,
+          transferAmount,
+          bank.id,
+          bank.account_name,
+          verifiedPartyType,
+          verifiedPartyId,
+          verifiedPartyName,
+          settAcc.id,
+          effectiveRef,
+          originalReference,
+          remarks,
+          journalEntryId,
+          actorName
+        ]
+      );
+
+      const newTransferred = round2(Number(entry.transferred_amount || 0) + transferAmount);
+      const newRemaining = round2(Math.max(0, Number(entry.amount || 0) - newTransferred));
+      const newStatus = newRemaining <= 0.01 ? 'RESOLVED' : 'PARTIALLY_RESOLVED';
+      const resolvedAt = newStatus === 'RESOLVED' ? new Date().toISOString() : null;
+
+      await conn.query(
+        `UPDATE \`solar_acc_suspense_entries\`
+         SET \`transferred_amount\` = ?, \`remaining_amount\` = ?, \`status\` = ?, \`resolved_at\` = ?
+         WHERE \`id\` = ?`,
+        [newTransferred, newRemaining <= 0.01 ? 0 : newRemaining, newStatus, resolvedAt, entry.id]
+      );
+
+      await this.logAudit(
+        conn,
+        actor,
+        'SUSPENSE',
+        'VERIFY_TRANSFER_SUSPENSE',
+        entry.id,
+        transferNumber,
+        `Verified & transferred ₹${transferAmount.toFixed(2)} from ${entry.suspense_number} to ${bank.account_name} (Party: ${verifiedPartyName}, Remaining: ₹${(newRemaining <= 0.01 ? 0 : newRemaining).toFixed(2)}, Status: ${newStatus})`,
+        {
+          suspenseId: entry.id,
+          suspenseNumber: entry.suspense_number,
+          transferId,
+          transferNumber,
+          bankAccountId: bank.id,
+          bankAccountName: bank.account_name,
+          verifiedPartyType,
+          verifiedPartyId,
+          verifiedPartyName,
+          settlementAccountId: settAcc.id,
+          originalReference,
+          transactionReference: effectiveRef,
+          journalEntryId,
+          transferredAmount: transferAmount,
+          remainingAmount: newRemaining <= 0.01 ? 0 : newRemaining,
+          status: newStatus
+        }
+      );
+
+      await conn.commit();
+      return {
+        transferId,
+        transferNumber,
+        suspenseId: entry.id,
+        suspenseNumber: entry.suspense_number,
+        transferredAmount: transferAmount,
+        remainingAmount: newRemaining <= 0.01 ? 0 : newRemaining,
+        status: newStatus,
+        bankAccountId: bank.id,
+        bankAccountName: bank.account_name,
+        journalEntryId
+      };
     } catch (err) {
       await conn.rollback();
       throw err;

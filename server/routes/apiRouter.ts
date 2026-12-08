@@ -4732,6 +4732,38 @@ apiRouter.delete('/accounting/bank-transfers/:id', requireFinanceManager, async 
   }
 });
 
+// Suspense Account Register & Bank Transfers
+apiRouter.get('/accounting/suspense', requireFinanceViewer, async (req: Request, res: Response) => {
+  try {
+    const pool = getRequiredPool();
+    const status = typeof req.query.status === 'string' ? req.query.status : undefined;
+    const items = await accountingService.getSuspenseEntries(pool, status);
+    res.json({ success: true, count: items.length, data: items });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to load suspense entries');
+  }
+});
+
+apiRouter.post('/accounting/suspense', requireFinanceManager, async (req: Request, res: Response) => {
+  try {
+    const pool = getRequiredPool();
+    const created = await accountingService.recordSuspenseReceipt(pool, req.body || {}, (req as any).user);
+    res.status(201).json({ success: true, data: created });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to record unidentified suspense receipt');
+  }
+});
+
+apiRouter.post('/accounting/suspense/:id/transfer', requireFinanceManager, async (req: Request, res: Response) => {
+  try {
+    const pool = getRequiredPool();
+    const result = await accountingService.transferSuspenseToBank(pool, req.params.id, req.body || {}, (req as any).user);
+    res.status(201).json({ success: true, data: result });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to verify and transfer suspense amount');
+  }
+});
+
 apiRouter.post('/accounting/bank-reconciliations', requireFinanceManager, async (req: Request, res: Response) => {
   try {
     const pool = getRequiredPool();

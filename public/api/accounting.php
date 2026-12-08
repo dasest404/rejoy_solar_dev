@@ -297,6 +297,7 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
         try {
             $pdo->query("SELECT 1 FROM `solar_acc_master_options` LIMIT 1");
             $pdo->query("SELECT 1 FROM `solar_acc_creditors` LIMIT 1");
+            $pdo->query("SELECT 1 FROM `solar_acc_suspense_entries` LIMIT 1");
             $pdo->query("SELECT `vendor_id`, `creditor_id`, `creditor_name`, `tds_percentage`, `tds_amount`, `net_payable` FROM `solar_expenses` LIMIT 1");
             $accReady = true;
             return;
@@ -592,6 +593,8 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
         `default_payroll_account_id` VARCHAR(64) DEFAULT 'acc-5030',
         `default_dep_expense_account_id` VARCHAR(64) DEFAULT 'acc-5060',
         `default_disposal_gain_loss_account_id` VARCHAR(64) DEFAULT 'acc-4090',
+        `default_suspense_account_id` VARCHAR(64) DEFAULT 'acc-2400',
+        `default_suspense_clearing_account_id` VARCHAR(64) DEFAULT 'acc-1090',
         `updated_by` VARCHAR(255) DEFAULT '',
         `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
@@ -611,6 +614,61 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
         INDEX `idx_acc_audit_module` (`module`),
         INDEX `idx_acc_audit_created` (`created_at`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+    $pdo->exec("CREATE TABLE IF NOT EXISTS `solar_acc_suspense_entries` (
+        `id` VARCHAR(64) PRIMARY KEY,
+        `suspense_number` VARCHAR(64) NOT NULL UNIQUE,
+        `transaction_date` DATE NOT NULL,
+        `amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `transferred_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `remaining_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `payment_reference` VARCHAR(128) DEFAULT '',
+        `sender_info` VARCHAR(255) DEFAULT '',
+        `party_type` VARCHAR(32) NOT NULL DEFAULT 'UNKNOWN',
+        `party_id` VARCHAR(64) DEFAULT '',
+        `party_name` VARCHAR(255) DEFAULT '',
+        `remarks` TEXT,
+        `suspense_account_id` VARCHAR(64) DEFAULT 'acc-2400',
+        `clearing_account_id` VARCHAR(64) DEFAULT 'acc-1090',
+        `receipt_journal_id` VARCHAR(64) DEFAULT '',
+        `status` VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+        `created_by` VARCHAR(255) DEFAULT '',
+        `resolved_at` VARCHAR(64) DEFAULT NULL,
+        `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        `updated_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX `idx_susp_status` (`status`),
+        INDEX `idx_susp_date` (`transaction_date`),
+        INDEX `idx_susp_ref` (`payment_reference`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+    $pdo->exec("CREATE TABLE IF NOT EXISTS `solar_acc_suspense_transfers` (
+        `id` VARCHAR(64) PRIMARY KEY,
+        `suspense_id` VARCHAR(64) NOT NULL,
+        `transfer_number` VARCHAR(64) NOT NULL UNIQUE,
+        `transfer_date` DATE NOT NULL,
+        `amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+        `bank_account_id` VARCHAR(64) NOT NULL,
+        `bank_account_name` VARCHAR(255) DEFAULT '',
+        `verified_party_type` VARCHAR(32) NOT NULL DEFAULT 'OTHER',
+        `verified_party_id` VARCHAR(64) DEFAULT '',
+        `verified_party_name` VARCHAR(255) NOT NULL,
+        `settlement_account_id` VARCHAR(64) DEFAULT 'acc-2300',
+        `transaction_reference` VARCHAR(128) DEFAULT '',
+        `original_reference` VARCHAR(128) DEFAULT '',
+        `remarks` TEXT,
+        `journal_entry_id` VARCHAR(64) DEFAULT '',
+        `verified_by` VARCHAR(255) DEFAULT '',
+        `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        INDEX `idx_st_suspense` (`suspense_id`),
+        INDEX `idx_st_bank` (`bank_account_id`),
+        INDEX `idx_st_date` (`transfer_date`),
+        CONSTRAINT `fk_st_suspense` FOREIGN KEY (`suspense_id`) REFERENCES `solar_acc_suspense_entries` (`id`) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+    accEnsureTableColumnsPhp($pdo, 'solar_acc_settings', [
+        'default_suspense_account_id' => "VARCHAR(64) DEFAULT 'acc-2400'",
+        'default_suspense_clearing_account_id' => "VARCHAR(64) DEFAULT 'acc-1090'"
+    ]);
 
     accEnsureTableColumnsPhp($pdo, 'solar_acc_journal_lines', [
         'bank_account_id' => "VARCHAR(64) DEFAULT ''"
@@ -838,11 +896,17 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
         CONSTRAINT `fk_pri_return` FOREIGN KEY (`return_id`) REFERENCES `solar_purchase_returns` (`id`) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
+    $suspenseDefaults = [
+        ['acc-1090','1090','Unidentified Funds Clearing','ASSET','Current Asset','Temporary holding ledger for unidentified receipts prior to bank & party verification'],
+        ['acc-2400','2400','Suspense Account','LIABILITY','Current Liability','Unidentified incoming receipts held under liabilities pending verification and bank allocation'],
+    ];
+
     $cnt = (int)$pdo->query('SELECT COUNT(*) FROM `solar_acc_accounts`')->fetchColumn();
     if ($cnt === 0) {
         $defaults = [
             ['acc-1010','1010','Cash in Hand (Petty Cash)','ASSET','Cash','Physical office & site petty cash register'],
             ['acc-1020','1020','Primary Current Bank Account','ASSET','Bank','Primary operating corporate bank account'],
+            ['acc-1090','1090','Unidentified Funds Clearing','ASSET','Current Asset','Temporary holding ledger for unidentified receipts prior to bank & party verification'],
             ['acc-1100','1100','Accounts Receivable (Sundry Debtors)','ASSET','Current Asset','Customer EPC milestone & sales receivables'],
             ['acc-1150','1150','Input GST Credit (ITC Receivable)','ASSET','Tax Asset','Eligible CGST/SGST/IGST Input Tax Credit on purchases'],
             ['acc-1200','1200','Solar Inventory & Stock-in-Hand','ASSET','Inventory','Modules, inverters, BOS & warehouse stock valuation'],
@@ -853,6 +917,7 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
             ['acc-2150','2150','TDS Payable','LIABILITY','Tax Liability','Tax deducted at source pending government challan deposit'],
             ['acc-2200','2200','Payroll & Salary Payable','LIABILITY','Current Liability','Accrued monthly employee salaries & reimbursements'],
             ['acc-2300','2300','Customer Advance & Booking Deposits','LIABILITY','Current Liability','Unbilled milestone advances received from customers'],
+            ['acc-2400','2400','Suspense Account','LIABILITY','Current Liability','Unidentified incoming receipts held under liabilities pending verification and bank allocation'],
             ['acc-3010','3010','Share Capital / Owner Equity','EQUITY','Capital','Paid-up share capital and owner equity'],
             ['acc-3020','3020','Retained Earnings & Reserves','EQUITY','Reserves','Accumulated prior-period earnings'],
             ['acc-4010','4010','Solar EPC Installation Revenue','REVENUE','Operating Revenue','Revenue from rooftop & ground-mount EPC contracts'],
@@ -869,6 +934,15 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
         ];
         $ins = $pdo->prepare("INSERT IGNORE INTO `solar_acc_accounts` (`id`,`code`,`name`,`account_type`,`sub_type`,`description`,`opening_balance`,`current_balance`,`is_system`,`is_active`) VALUES (?,?,?,?,?,?,0,0,1,1)");
         foreach ($defaults as $d) $ins->execute($d);
+    } else {
+        $chkAcc = $pdo->prepare('SELECT `id` FROM `solar_acc_accounts` WHERE `id` = ? OR `code` = ? LIMIT 1');
+        $insSys = $pdo->prepare("INSERT IGNORE INTO `solar_acc_accounts` (`id`,`code`,`name`,`account_type`,`sub_type`,`description`,`opening_balance`,`current_balance`,`is_system`,`is_active`) VALUES (?,?,?,?,?,?,0,0,1,1)");
+        foreach ($suspenseDefaults as $sd) {
+            $chkAcc->execute([$sd[0], $sd[1]]);
+            if (!$chkAcc->fetch(PDO::FETCH_ASSOC)) {
+                $insSys->execute($sd);
+            }
+        }
     }
 
     $bcnt = (int)$pdo->query('SELECT COUNT(*) FROM `solar_acc_bank_accounts`')->fetchColumn();
@@ -1174,7 +1248,8 @@ function accGetSettingsRowPhp($pdo) {
         'default_sales_account_id' => 'acc-4010', 'default_cogs_account_id' => 'acc-5010',
         'default_output_gst_account_id' => 'acc-2100', 'default_input_gst_account_id' => 'acc-1150',
         'default_tds_account_id' => 'acc-2150', 'default_payroll_account_id' => 'acc-5030',
-        'default_dep_expense_account_id' => 'acc-5060', 'default_disposal_gain_loss_account_id' => 'acc-4090'
+        'default_dep_expense_account_id' => 'acc-5060', 'default_disposal_gain_loss_account_id' => 'acc-4090',
+        'default_suspense_account_id' => 'acc-2400', 'default_suspense_clearing_account_id' => 'acc-1090'
     ];
 }
 
@@ -1330,6 +1405,7 @@ function accResolveBankRegisterMapsPhp($pdo) {
         'assetPurchaseBankById' => $safeMap("SELECT `id`, `payment_bank_account_id` FROM `solar_acc_fixed_assets` WHERE `payment_bank_account_id` IS NOT NULL AND `payment_bank_account_id` != ''", 'payment_bank_account_id'),
         'salesReturnBankById' => $safeMap("SELECT `id`, `bank_account_id` FROM `solar_sales_returns` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''", 'bank_account_id'),
         'purchaseReturnBankById' => $safeMap("SELECT `id`, `bank_account_id` FROM `solar_purchase_returns` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''", 'bank_account_id'),
+        'suspenseTransferBankById' => $safeMap("SELECT `id`, `bank_account_id` FROM `solar_acc_suspense_transfers` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''", 'bank_account_id'),
     ];
 }
 
@@ -1351,14 +1427,18 @@ function accGetWorkspacePhp($pdo) {
     $audits = $pdo->query('SELECT * FROM `solar_acc_audit_logs` ORDER BY `created_at` DESC LIMIT 200')->fetchAll(PDO::FETCH_ASSOC) ?: [];
     $masterOptionsRows = $pdo->query('SELECT * FROM `solar_acc_master_options` WHERE `is_active` = 1 ORDER BY `option_group` ASC, `is_system` DESC, `label` ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
     $creditorRows = $pdo->query('SELECT * FROM `solar_acc_creditors` WHERE `is_active` = 1 ORDER BY `name` ASC, `created_at` DESC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $suspenseRows = $pdo->query('SELECT * FROM `solar_acc_suspense_entries` ORDER BY `transaction_date` DESC, `created_at` DESC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $suspenseTransferRows = $pdo->query('SELECT * FROM `solar_acc_suspense_transfers` ORDER BY `transfer_date` ASC, `created_at` ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
     $sourceBankMaps = accResolveBankRegisterMapsPhp($pdo);
     $entryMetaMap = [];
+    $entryNumberMap = [];
     foreach ($entries as $e) {
         $entryMetaMap[$e['id']] = [
             'refType' => strtoupper(trim((string)($e['reference_type'] ?? ''))),
             'refId' => trim((string)($e['reference_id'] ?? ''))
         ];
+        $entryNumberMap[$e['id']] = $e['entry_number'] ?? '';
     }
     $transferMap = [];
     foreach ($transfers as $t) $transferMap[$t['id']] = $t;
@@ -1390,6 +1470,7 @@ function accGetWorkspacePhp($pdo) {
             if ($rt === 'ASSET_PURCHASE' && isset($sourceBankMaps['assetPurchaseBankById'][$ri])) return $sourceBankMaps['assetPurchaseBankById'][$ri];
             if ($rt === 'SALES_RETURN_REFUND' && isset($sourceBankMaps['salesReturnBankById'][$ri])) return $sourceBankMaps['salesReturnBankById'][$ri];
             if ($rt === 'PURCHASE_RETURN_REFUND' && isset($sourceBankMaps['purchaseReturnBankById'][$ri])) return $sourceBankMaps['purchaseReturnBankById'][$ri];
+            if ($rt === 'SUSPENSE_TRANSFER' && isset($sourceBankMaps['suspenseTransferBankById'][$ri])) return $sourceBankMaps['suspenseTransferBankById'][$ri];
             if ($rt === 'CONTRA_TRANSFER' && isset($transferMap[$ri])) {
                 $tr = $transferMap[$ri];
                 return floatval($l['debit'] ?? 0) > 0 ? (string)($tr['to_account_id'] ?? '') : (string)($tr['from_account_id'] ?? '');
@@ -1593,6 +1674,8 @@ function accGetWorkspacePhp($pdo) {
             'defaultPayrollAccountId' => $sRow['default_payroll_account_id'] ?? 'acc-5030',
             'defaultDepExpenseAccountId' => $sRow['default_dep_expense_account_id'] ?? 'acc-5060',
             'defaultDisposalGainLossAccountId' => $sRow['default_disposal_gain_loss_account_id'] ?? 'acc-4090',
+            'defaultSuspenseAccountId' => $sRow['default_suspense_account_id'] ?? 'acc-2400',
+            'defaultSuspenseClearingAccountId' => $sRow['default_suspense_clearing_account_id'] ?? 'acc-1090',
             'updatedBy' => $sRow['updated_by'] ?? '',
             'updatedAt' => $sRow['updated_at'] ?? ''
         ],
@@ -1605,7 +1688,8 @@ function accGetWorkspacePhp($pdo) {
             ];
         }, $audits),
         'masterOptions' => array_map('accMapMasterOptionRowPhp', $masterOptionsRows),
-        'creditors' => array_map('accMapCreditorRowPhp', $creditorRows)
+        'creditors' => array_map('accMapCreditorRowPhp', $creditorRows),
+        'suspenseEntries' => accMapSuspenseRowsPhp($suspenseRows, $suspenseTransferRows, $accounts, $banks, $entryNumberMap)
     ];
 }
 
@@ -1706,6 +1790,8 @@ function accGetBankRegisterPhp($pdo, $params) {
             return $sourceBankMaps['salesReturnBankById'][$refId];
         } elseif ($refType === 'PURCHASE_RETURN_REFUND' && $refId !== '' && isset($sourceBankMaps['purchaseReturnBankById'][$refId])) {
             return $sourceBankMaps['purchaseReturnBankById'][$refId];
+        } elseif ($refType === 'SUSPENSE_TRANSFER' && $refId !== '' && isset($sourceBankMaps['suspenseTransferBankById'][$refId])) {
+            return $sourceBankMaps['suspenseTransferBankById'][$refId];
         } elseif ($refType === 'CONTRA_TRANSFER' && $refId !== '' && isset($transferById[$refId])) {
             $tr = $transferById[$refId];
             return floatval($line['debit'] ?? 0) > 0 ? (string)($tr['to_account_id'] ?? '') : (string)($tr['from_account_id'] ?? '');
@@ -3778,6 +3864,427 @@ function accDeletePurchaseReturnPhp($pdo, $id, $actor) {
     }
 }
 
+function accMapSuspenseRowsPhp($suspenseRows, $transferRows, $accounts, $bankAccounts, $entryNumberMap = []) {
+    $accMeta = [];
+    foreach ($accounts ?: [] as $a) {
+        $accMeta[$a['id']] = ['code' => $a['code'] ?? '', 'name' => $a['name'] ?? ''];
+    }
+    $bankNameMap = [];
+    foreach ($bankAccounts ?: [] as $b) {
+        $bankNameMap[$b['id']] = $b['account_name'] ?? '';
+    }
+
+    $transfersBySuspense = [];
+    foreach ($transferRows ?: [] as $t) {
+        $settId = $t['settlement_account_id'] ?? 'acc-2300';
+        $settMeta = $accMeta[$settId] ?? ['code' => '', 'name' => ''];
+        $item = [
+            'id' => $t['id'],
+            'suspenseId' => $t['suspense_id'],
+            'transferNumber' => $t['transfer_number'],
+            'transferDate' => accToSqlDate($t['transfer_date'] ?? '') ?: '',
+            'amount' => accRound2($t['amount'] ?? 0),
+            'bankAccountId' => $t['bank_account_id'],
+            'bankAccountName' => !empty($t['bank_account_name']) ? $t['bank_account_name'] : ($bankNameMap[$t['bank_account_id']] ?? $t['bank_account_id']),
+            'verifiedPartyType' => $t['verified_party_type'] ?? 'OTHER',
+            'verifiedPartyId' => $t['verified_party_id'] ?? '',
+            'verifiedPartyName' => $t['verified_party_name'] ?? '',
+            'settlementAccountId' => $settId,
+            'settlementAccountCode' => $settMeta['code'],
+            'settlementAccountName' => $settMeta['name'],
+            'transactionReference' => $t['transaction_reference'] ?? '',
+            'originalReference' => $t['original_reference'] ?? '',
+            'remarks' => $t['remarks'] ?? '',
+            'journalEntryId' => $t['journal_entry_id'] ?? '',
+            'journalEntryNumber' => $entryNumberMap[$t['journal_entry_id'] ?? ''] ?? '',
+            'verifiedBy' => $t['verified_by'] ?? '',
+            'createdAt' => $t['created_at'] ?? null
+        ];
+        $transfersBySuspense[$t['suspense_id']][] = $item;
+    }
+
+    return array_map(function ($s) use ($transfersBySuspense, $entryNumberMap) {
+        return [
+            'id' => $s['id'],
+            'suspenseNumber' => $s['suspense_number'],
+            'transactionDate' => accToSqlDate($s['transaction_date'] ?? '') ?: '',
+            'amount' => accRound2($s['amount'] ?? 0),
+            'transferredAmount' => accRound2($s['transferred_amount'] ?? 0),
+            'remainingAmount' => accRound2($s['remaining_amount'] ?? 0),
+            'paymentReference' => $s['payment_reference'] ?? '',
+            'senderInfo' => $s['sender_info'] ?? '',
+            'partyType' => $s['party_type'] ?? 'UNKNOWN',
+            'partyId' => $s['party_id'] ?? '',
+            'partyName' => $s['party_name'] ?? '',
+            'remarks' => $s['remarks'] ?? '',
+            'suspenseAccountId' => $s['suspense_account_id'] ?? 'acc-2400',
+            'clearingAccountId' => $s['clearing_account_id'] ?? 'acc-1090',
+            'receiptJournalId' => $s['receipt_journal_id'] ?? '',
+            'receiptJournalNumber' => $entryNumberMap[$s['receipt_journal_id'] ?? ''] ?? '',
+            'status' => $s['status'] ?? 'PENDING',
+            'transfers' => $transfersBySuspense[$s['id']] ?? [],
+            'createdBy' => $s['created_by'] ?? '',
+            'resolvedAt' => $s['resolved_at'] ?? null,
+            'createdAt' => $s['created_at'] ?? null,
+            'updatedAt' => $s['updated_at'] ?? null
+        ];
+    }, $suspenseRows ?: []);
+}
+
+function accResolveSuspenseControlAccountsTxPhp($pdo, $settings) {
+    $defs = [
+        'acc-2400' => ['acc-2400','2400','Suspense Account','LIABILITY','Current Liability','Unidentified incoming receipts held under liabilities pending verification and bank allocation'],
+        'acc-1090' => ['acc-1090','1090','Unidentified Funds Clearing','ASSET','Current Asset','Temporary holding ledger for unidentified receipts prior to bank & party verification']
+    ];
+    $pickOrSeed = function ($preferredId, $fallbackCode, $defId) use ($pdo, $defs) {
+        $stmt = $pdo->prepare('SELECT `id`, `is_active` FROM `solar_acc_accounts` WHERE `id` = ? OR `code` = ? LIMIT 1');
+        $stmt->execute([$preferredId, $fallbackCode]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($row && !empty($row['id'])) {
+            if (intval($row['is_active'] ?? 1) === 0) {
+                $pdo->prepare('UPDATE `solar_acc_accounts` SET `is_active` = 1 WHERE `id` = ?')->execute([$row['id']]);
+            }
+            return (string)$row['id'];
+        }
+        $d = $defs[$defId];
+        $pdo->prepare("INSERT IGNORE INTO `solar_acc_accounts` (`id`,`code`,`name`,`account_type`,`sub_type`,`description`,`opening_balance`,`current_balance`,`is_system`,`is_active`) VALUES (?,?,?,?,?,?,0,0,1,1)")
+            ->execute($d);
+        return $d[0];
+    };
+
+    $suspenseAccountId = $pickOrSeed($settings['default_suspense_account_id'] ?? 'acc-2400', '2400', 'acc-2400');
+    $clearingAccountId = $pickOrSeed($settings['default_suspense_clearing_account_id'] ?? 'acc-1090', '1090', 'acc-1090');
+    return ['suspenseAccountId' => $suspenseAccountId, 'clearingAccountId' => $clearingAccountId];
+}
+
+function accGetSuspenseEntriesPhp($pdo, $statusFilter = '') {
+    ensureAccountingTablesPhp($pdo);
+    $cleanStatus = strtoupper(trim((string)$statusFilter));
+    $hasFilter = in_array($cleanStatus, ['PENDING', 'PARTIALLY_RESOLVED', 'RESOLVED'], true);
+
+    if ($hasFilter) {
+        $st = $pdo->prepare('SELECT * FROM `solar_acc_suspense_entries` WHERE `status` = ? ORDER BY `transaction_date` DESC, `created_at` DESC');
+        $st->execute([$cleanStatus]);
+        $suspenseRows = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    } else {
+        $suspenseRows = $pdo->query('SELECT * FROM `solar_acc_suspense_entries` ORDER BY `transaction_date` DESC, `created_at` DESC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+    $transferRows = $pdo->query('SELECT * FROM `solar_acc_suspense_transfers` ORDER BY `transfer_date` ASC, `created_at` ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $accounts = $pdo->query('SELECT `id`, `code`, `name` FROM `solar_acc_accounts`')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $bankAccounts = $pdo->query('SELECT `id`, `account_name` FROM `solar_acc_bank_accounts`')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $entries = $pdo->query("SELECT `id`, `entry_number` FROM `solar_acc_journal_entries` WHERE `reference_type` IN ('SUSPENSE_RECEIPT', 'SUSPENSE_TRANSFER')")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $entryNumberMap = [];
+    foreach ($entries as $e) {
+        $entryNumberMap[$e['id']] = $e['entry_number'] ?? '';
+    }
+    return accMapSuspenseRowsPhp($suspenseRows, $transferRows, $accounts, $bankAccounts, $entryNumberMap);
+}
+
+function accRecordSuspenseReceiptPhp($pdo, $data, $actor) {
+    ensureAccountingTablesPhp($pdo);
+    $amount = accRound2($data['amount'] ?? 0);
+    if (!is_finite($amount) || $amount <= 0) {
+        throw new Exception('Unidentified receipt amount must be greater than zero.', 400);
+    }
+
+    $transactionDate = accToSqlDate($data['transactionDate'] ?? '') ?: accTodaySql();
+    $paymentReference = substr(trim((string)($data['paymentReference'] ?? '')), 0, 128);
+    $senderInfo = substr(trim((string)($data['senderInfo'] ?? '')), 0, 255);
+    $remarks = trim((string)($data['remarks'] ?? ''));
+    $rawPartyType = strtoupper(trim((string)($data['partyType'] ?? 'UNKNOWN')));
+    $partyType = in_array($rawPartyType, ['UNKNOWN', 'CUSTOMER', 'CREDITOR', 'OTHER'], true) ? $rawPartyType : 'UNKNOWN';
+    $partyId = substr(trim((string)($data['partyId'] ?? '')), 0, 64);
+    $partyName = substr(trim((string)($data['partyName'] ?? '')), 0, 255);
+
+    $pdo->beginTransaction();
+    try {
+        accAssertNotLockedPhp($pdo, $transactionDate);
+        $settings = accGetSettingsRowPhp($pdo);
+        $ctrl = accResolveSuspenseControlAccountsTxPhp($pdo, $settings);
+        $suspenseAccountId = $ctrl['suspenseAccountId'];
+        $clearingAccountId = $ctrl['clearingAccountId'];
+
+        if ($partyType === 'CUSTOMER' && $partyId !== '' && $partyName === '') {
+            $cs = $pdo->prepare('SELECT `name`, `company_name` FROM `solar_customers` WHERE `id` = ? LIMIT 1');
+            $cs->execute([$partyId]);
+            $cRow = $cs->fetch(PDO::FETCH_ASSOC);
+            if ($cRow) $partyName = (string)($cRow['name'] ?: ($cRow['company_name'] ?? ''));
+        } elseif ($partyType === 'CREDITOR' && $partyId !== '' && $partyName === '') {
+            $crs = $pdo->prepare('SELECT `name` FROM `solar_acc_creditors` WHERE `id` = ? LIMIT 1');
+            $crs->execute([$partyId]);
+            $crRow = $crs->fetch(PDO::FETCH_ASSOC);
+            if ($crRow) $partyName = (string)($crRow['name'] ?? '');
+        }
+        if ($partyType === 'UNKNOWN' && $partyName === '') {
+            $partyId = '';
+        }
+
+        $id = 'susp-' . round(microtime(true) * 1000) . '-' . accRandHex(3);
+        $suspenseNumber = 'SUSP-' . substr($transactionDate, 0, 4) . '-' . accRandDigits(4);
+        $displaySender = $senderInfo !== '' ? $senderInfo : ($partyName !== '' ? $partyName : 'Unidentified Sender');
+        $refSuffix = $paymentReference !== '' ? " · Ref: {$paymentReference}" : '';
+        $narration = "Unidentified Receipt {$suspenseNumber} ({$displaySender}){$refSuffix}";
+        $jePartyType = in_array($partyType, ['CUSTOMER', 'CREDITOR'], true) ? $partyType : 'NONE';
+
+        $receiptJournalId = accInsertJournalTxPhp($pdo, [
+            'entryDate' => $transactionDate,
+            'referenceType' => 'SUSPENSE_RECEIPT',
+            'referenceId' => $id,
+            'referenceNumber' => $paymentReference !== '' ? $paymentReference : $suspenseNumber,
+            'narration' => $narration,
+            'status' => 'POSTED',
+            'lines' => [
+                [
+                    'accountId' => $clearingAccountId,
+                    'description' => "Unidentified funds holding ({$displaySender}" . ($paymentReference !== '' ? " · {$paymentReference}" : '') . ")",
+                    'partyType' => $jePartyType,
+                    'partyId' => $partyId,
+                    'partyName' => $displaySender,
+                    'debit' => $amount,
+                    'credit' => 0
+                ],
+                [
+                    'accountId' => $suspenseAccountId,
+                    'description' => "Suspense liability credited ({$displaySender}" . ($paymentReference !== '' ? " · {$paymentReference}" : '') . ")",
+                    'partyType' => $jePartyType,
+                    'partyId' => $partyId,
+                    'partyName' => $displaySender,
+                    'debit' => 0,
+                    'credit' => $amount
+                ]
+            ]
+        ], $actor);
+
+        $actorName = (string)($actor['name'] ?? $actor['email'] ?? 'Admin');
+        $pdo->prepare("INSERT INTO `solar_acc_suspense_entries`
+            (`id`, `suspense_number`, `transaction_date`, `amount`, `transferred_amount`, `remaining_amount`, `payment_reference`, `sender_info`, `party_type`, `party_id`, `party_name`, `remarks`, `suspense_account_id`, `clearing_account_id`, `receipt_journal_id`, `status`, `created_by`)
+            VALUES (?, ?, ?, ?, 0.00, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)")
+            ->execute([
+                $id, $suspenseNumber, $transactionDate, $amount, $amount,
+                $paymentReference, $senderInfo, $partyType, $partyId, $partyName, $remarks,
+                $suspenseAccountId, $clearingAccountId, $receiptJournalId, $actorName
+            ]);
+
+        accLogAuditPhp($pdo, $actor, 'SUSPENSE', 'CREATE_SUSPENSE_RECEIPT', $id, $suspenseNumber,
+            "Recorded unidentified suspense receipt {$suspenseNumber} of ₹" . number_format($amount, 2, '.', '') . " ({$displaySender})",
+            ['paymentReference' => $paymentReference, 'senderInfo' => $senderInfo, 'partyType' => $partyType, 'partyId' => $partyId, 'partyName' => $partyName, 'suspenseAccountId' => $suspenseAccountId, 'clearingAccountId' => $clearingAccountId, 'receiptJournalId' => $receiptJournalId]
+        );
+
+        $pdo->commit();
+        return [
+            'id' => $id,
+            'suspenseNumber' => $suspenseNumber,
+            'amount' => $amount,
+            'remainingAmount' => $amount,
+            'status' => 'PENDING',
+            'receiptJournalId' => $receiptJournalId
+        ];
+    } catch (Exception $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+}
+
+function accTransferSuspenseToBankPhp($pdo, $suspenseId, $data, $actor) {
+    ensureAccountingTablesPhp($pdo);
+    $requestedAmount = accRound2($data['amount'] ?? 0);
+    if (!is_finite($requestedAmount) || $requestedAmount <= 0) {
+        throw new Exception('Transfer amount must be greater than zero.', 400);
+    }
+
+    $verifiedPartyName = substr(trim((string)($data['verifiedPartyName'] ?? '')), 0, 255);
+    if (strlen($verifiedPartyName) < 2) {
+        throw new Exception('Verified sender / party name is required (minimum 2 characters).', 400);
+    }
+
+    $bankAccountId = trim((string)($data['bankAccountId'] ?? ''));
+    if ($bankAccountId === '') {
+        throw new Exception('Destination bank account is required.', 400);
+    }
+
+    $transferDate = accToSqlDate($data['transferDate'] ?? '') ?: accTodaySql();
+    $transactionReference = substr(trim((string)($data['transactionReference'] ?? '')), 0, 128);
+    $remarks = trim((string)($data['remarks'] ?? ''));
+    $rawVerifiedPartyType = strtoupper(trim((string)($data['verifiedPartyType'] ?? 'OTHER')));
+    $verifiedPartyType = in_array($rawVerifiedPartyType, ['CUSTOMER', 'CREDITOR', 'VENDOR', 'OTHER'], true) ? $rawVerifiedPartyType : 'OTHER';
+    $verifiedPartyId = substr(trim((string)($data['verifiedPartyId'] ?? '')), 0, 64);
+
+    $pdo->beginTransaction();
+    try {
+        accAssertNotLockedPhp($pdo, $transferDate);
+        $es = $pdo->prepare('SELECT * FROM `solar_acc_suspense_entries` WHERE `id` = ? FOR UPDATE');
+        $es->execute([$suspenseId]);
+        $entry = $es->fetch(PDO::FETCH_ASSOC);
+        if (!$entry) {
+            throw new Exception('Suspense entry not found.', 404);
+        }
+
+        $remainingBefore = accRound2(floatval($entry['remaining_amount'] ?? 0));
+        if (strtoupper(trim((string)($entry['status'] ?? ''))) === 'RESOLVED' || $remainingBefore <= 0.005) {
+            throw new Exception('This suspense entry has already been fully resolved.', 400);
+        }
+
+        if ($requestedAmount > $remainingBefore + 0.005) {
+            throw new Exception(
+                'Transfer amount (₹' . number_format($requestedAmount, 2, '.', '') . ') exceeds remaining unallocated suspense balance (₹' . number_format($remainingBefore, 2, '.', '') . ').',
+                400
+            );
+        }
+
+        $transferAmount = abs($requestedAmount - $remainingBefore) <= 0.01 ? $remainingBefore : $requestedAmount;
+        $settings = accGetSettingsRowPhp($pdo);
+        $ctrl = accResolveSuspenseControlAccountsTxPhp($pdo, $settings);
+        $suspenseAccountId = !empty($entry['suspense_account_id']) ? $entry['suspense_account_id'] : $ctrl['suspenseAccountId'];
+        $clearingAccountId = !empty($entry['clearing_account_id']) ? $entry['clearing_account_id'] : $ctrl['clearingAccountId'];
+
+        $bankResolved = accResolveBankAccountTxPhp($pdo, $bankAccountId, $settings);
+        $bank = $bankResolved['bank'];
+        $bankCoaId = $bankResolved['coaId'];
+
+        $settlementAccountId = trim((string)($data['settlementAccountId'] ?? 'acc-2300')) ?: 'acc-2300';
+        $ss = $pdo->prepare('SELECT `id`, `code`, `name`, `account_type`, `sub_type`, `is_active` FROM `solar_acc_accounts` WHERE `id` = ? LIMIT 1');
+        $ss->execute([$settlementAccountId]);
+        $settAcc = $ss->fetch(PDO::FETCH_ASSOC);
+        if (!$settAcc || intval($settAcc['is_active'] ?? 1) === 0) {
+            throw new Exception('Selected verified settlement ledger account was not found or is inactive.', 400);
+        }
+        if ($settAcc['id'] === $suspenseAccountId || $settAcc['id'] === $clearingAccountId) {
+            throw new Exception('Verified settlement account cannot be Suspense Account or Unidentified Clearing.', 400);
+        }
+        $settTypeUpper = strtoupper(trim((string)($settAcc['account_type'] ?? '')));
+        if ($settTypeUpper === 'REVENUE' || $settTypeUpper === 'EXPENSE') {
+            throw new Exception('Unidentified suspense receipts cannot be booked directly to Revenue or Expense accounts.', 400);
+        }
+        $mos = $pdo->prepare("SELECT `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'ACCOUNT_TYPE' AND `code` = ? LIMIT 1");
+        $mos->execute([$settTypeUpper]);
+        $moRow = $mos->fetch(PDO::FETCH_ASSOC);
+        if ($moRow && !empty($moRow['metadata_json'])) {
+            $moMeta = json_decode((string)$moRow['metadata_json'], true);
+            $bg = strtoupper(trim((string)($moMeta['baseGroup'] ?? '')));
+            if ($bg === 'REVENUE' || $bg === 'EXPENSE') {
+                throw new Exception('Unidentified suspense receipts cannot be booked directly to Revenue or Expense accounts.', 400);
+            }
+        }
+
+        $transferId = 'strf-' . round(microtime(true) * 1000) . '-' . accRandHex(3);
+        $transferNumber = 'STRF-' . substr($transferDate, 0, 4) . '-' . accRandDigits(4);
+        $originalReference = trim((string)($entry['payment_reference'] ?: ($entry['suspense_number'] ?? '')));
+        $effectiveRef = $transactionReference !== '' ? $transactionReference : ($originalReference !== '' ? $originalReference : $transferNumber);
+        $partyTagType = in_array($verifiedPartyType, ['CUSTOMER', 'CREDITOR', 'VENDOR'], true) ? $verifiedPartyType : 'NONE';
+        $refSuffix = $effectiveRef !== '' ? " · Ref: {$effectiveRef}" : '';
+        $narration = "Suspense Transfer {$transferNumber} ({$entry['suspense_number']} → {$bank['account_name']}) · Verified: {$verifiedPartyName}{$refSuffix}";
+
+        $journalEntryId = accInsertJournalTxPhp($pdo, [
+            'entryDate' => $transferDate,
+            'referenceType' => 'SUSPENSE_TRANSFER',
+            'referenceId' => $transferId,
+            'referenceNumber' => $effectiveRef,
+            'narration' => $narration,
+            'status' => 'POSTED',
+            'lines' => [
+                [
+                    'accountId' => $bankCoaId,
+                    'description' => "Verified suspense deposit from {$verifiedPartyName} (Orig Ref: " . ($originalReference ?: $entry['suspense_number']) . ")",
+                    'partyType' => $partyTagType,
+                    'partyId' => $verifiedPartyId,
+                    'partyName' => $verifiedPartyName,
+                    'bankAccountId' => $bank['id'],
+                    'debit' => $transferAmount,
+                    'credit' => 0
+                ],
+                [
+                    'accountId' => $clearingAccountId,
+                    'description' => "Release unidentified clearing for {$entry['suspense_number']}",
+                    'partyType' => $partyTagType,
+                    'partyId' => $verifiedPartyId,
+                    'partyName' => $verifiedPartyName,
+                    'debit' => 0,
+                    'credit' => $transferAmount
+                ],
+                [
+                    'accountId' => $suspenseAccountId,
+                    'description' => "Debit Suspense Account ({$entry['suspense_number']} verified as {$verifiedPartyName})",
+                    'partyType' => $partyTagType,
+                    'partyId' => $verifiedPartyId,
+                    'partyName' => $verifiedPartyName,
+                    'debit' => $transferAmount,
+                    'credit' => 0
+                ],
+                [
+                    'accountId' => $settAcc['id'],
+                    'description' => "Verified counterparty credit: {$verifiedPartyName}" . ($remarks !== '' ? " ({$remarks})" : ''),
+                    'partyType' => $partyTagType,
+                    'partyId' => $verifiedPartyId,
+                    'partyName' => $verifiedPartyName,
+                    'debit' => 0,
+                    'credit' => $transferAmount
+                ]
+            ]
+        ], $actor);
+
+        $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?')
+            ->execute([$transferAmount, $bank['id']]);
+
+        $actorName = (string)($actor['name'] ?? $actor['email'] ?? 'Admin');
+        $pdo->prepare("INSERT INTO `solar_acc_suspense_transfers`
+            (`id`, `suspense_id`, `transfer_number`, `transfer_date`, `amount`, `bank_account_id`, `bank_account_name`, `verified_party_type`, `verified_party_id`, `verified_party_name`, `settlement_account_id`, `transaction_reference`, `original_reference`, `remarks`, `journal_entry_id`, `verified_by`)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            ->execute([
+                $transferId, $entry['id'], $transferNumber, $transferDate, $transferAmount,
+                $bank['id'], $bank['account_name'], $verifiedPartyType, $verifiedPartyId, $verifiedPartyName,
+                $settAcc['id'], $effectiveRef, $originalReference, $remarks, $journalEntryId, $actorName
+            ]);
+
+        $newTransferred = accRound2(floatval($entry['transferred_amount'] ?? 0) + $transferAmount);
+        $newRemainingRaw = accRound2(max(0, floatval($entry['amount'] ?? 0) - $newTransferred));
+        $newRemaining = $newRemainingRaw <= 0.01 ? 0.0 : $newRemainingRaw;
+        $newStatus = $newRemaining <= 0.01 ? 'RESOLVED' : 'PARTIALLY_RESOLVED';
+        $resolvedAt = $newStatus === 'RESOLVED' ? gmdate('c') : null;
+
+        $pdo->prepare('UPDATE `solar_acc_suspense_entries` SET `transferred_amount` = ?, `remaining_amount` = ?, `status` = ?, `resolved_at` = ? WHERE `id` = ?')
+            ->execute([$newTransferred, $newRemaining, $newStatus, $resolvedAt, $entry['id']]);
+
+        accLogAuditPhp($pdo, $actor, 'SUSPENSE', 'VERIFY_TRANSFER_SUSPENSE', $entry['id'], $transferNumber,
+            "Verified & transferred ₹" . number_format($transferAmount, 2, '.', '') . " from {$entry['suspense_number']} to {$bank['account_name']} (Party: {$verifiedPartyName}, Remaining: ₹" . number_format($newRemaining, 2, '.', '') . ", Status: {$newStatus})",
+            [
+                'suspenseId' => $entry['id'],
+                'suspenseNumber' => $entry['suspense_number'],
+                'transferId' => $transferId,
+                'transferNumber' => $transferNumber,
+                'bankAccountId' => $bank['id'],
+                'bankAccountName' => $bank['account_name'],
+                'verifiedPartyType' => $verifiedPartyType,
+                'verifiedPartyId' => $verifiedPartyId,
+                'verifiedPartyName' => $verifiedPartyName,
+                'settlementAccountId' => $settAcc['id'],
+                'originalReference' => $originalReference,
+                'transactionReference' => $effectiveRef,
+                'journalEntryId' => $journalEntryId,
+                'transferredAmount' => $transferAmount,
+                'remainingAmount' => $newRemaining,
+                'status' => $newStatus
+            ]
+        );
+
+        $pdo->commit();
+        return [
+            'transferId' => $transferId,
+            'transferNumber' => $transferNumber,
+            'suspenseId' => $entry['id'],
+            'suspenseNumber' => $entry['suspense_number'],
+            'transferredAmount' => $transferAmount,
+            'remainingAmount' => $newRemaining,
+            'status' => $newStatus,
+            'bankAccountId' => $bank['id'],
+            'bankAccountName' => $bank['account_name'],
+            'journalEntryId' => $journalEntryId
+        ];
+    } catch (Exception $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+}
+
 function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
     ensureAccountingTablesPhp($pdo);
 
@@ -3832,6 +4339,13 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 'source' => isset($_GET['source']) ? (string)$_GET['source'] : ''
             ]);
             echo json_encode(['success' => true, 'data' => $data]);
+            exit;
+        }
+
+        if ($cleanPath === '/accounting/suspense' && $method === 'GET') {
+            $status = isset($_GET['status']) ? (string)$_GET['status'] : '';
+            $data = accGetSuspenseEntriesPhp($pdo, $status);
+            echo json_encode(['success' => true, 'count' => count($data), 'data' => $data]);
             exit;
         }
 
@@ -4945,6 +5459,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 ['solar_sales_returns', 'bank_account_id = ?', [$id]],
                 ['solar_purchase_returns', 'bank_account_id = ?', [$id]],
                 ['solar_vendor_sales_payments', 'bank_account_id = ?', [$id]],
+                ['solar_acc_suspense_transfers', 'bank_account_id = ?', [$id]],
             ];
             foreach ($checks as $chk) {
                 $cs = $pdo->prepare("SELECT COUNT(*) FROM `{$chk[0]}` WHERE {$chk[1]}");
@@ -5047,6 +5562,19 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
             $pdo->prepare('DELETE FROM `solar_acc_bank_reconciliations` WHERE `id` = ?')->execute([$id]);
             accLogAuditPhp($pdo, $actor, 'CASH_BANK', 'DELETE_BANK_RECONCILIATION', $id, accToSqlDate($rec['statement_date'] ?? '') ?: $id, "Deleted draft bank reconciliation {$id}");
             echo json_encode(['success' => true, 'message' => 'Draft bank reconciliation deleted.']);
+            exit;
+        }
+
+        if ($cleanPath === '/accounting/suspense' && $method === 'POST') {
+            $data = accRecordSuspenseReceiptPhp($pdo, is_array($body) ? $body : [], $actor);
+            http_response_code(201);
+            echo json_encode(['success' => true, 'data' => $data]);
+            exit;
+        }
+
+        if (preg_match('#^/accounting/suspense/([^/]+)/transfer$#', $cleanPath, $m) && $method === 'POST') {
+            $data = accTransferSuspenseToBankPhp($pdo, urldecode($m[1]), is_array($body) ? $body : [], $actor);
+            echo json_encode(['success' => true, 'data' => $data]);
             exit;
         }
 

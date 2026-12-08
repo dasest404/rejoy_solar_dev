@@ -3,7 +3,7 @@
  * Provides unified async communication with /api/* endpoints
  */
 
-import type { CustomerInvoiceBomLookupResult, Creditor, BankAccount } from '../types/solar';
+import type { CustomerInvoiceBomLookupResult, Creditor, BankAccount, SuspenseEntry } from '../types/solar';
 import type { BankRegisterResult } from '../components/finance/accountingUtils';
 
 export type ApiErrorCategory = 'AUTH' | 'DB' | 'NETWORK' | 'TIMEOUT' | 'SERVER';
@@ -2549,6 +2549,58 @@ class ApiClient {
       method: 'DELETE'
     });
     await this.parseJsonResponse(res, 'Failed to reverse fund transfer');
+  }
+
+  async getSuspenseEntries(status?: string): Promise<SuspenseEntry[]> {
+    const qs = status && status !== 'ALL' ? `?status=${encodeURIComponent(status)}` : '';
+    const res = await this.request(`${this.baseUrl}/accounting/suspense${qs}`);
+    const data = await this.parseJsonResponse(res, 'Failed to load suspense register');
+    return Array.isArray(data?.data) ? data.data : [];
+  }
+
+  async recordSuspenseReceipt(payload: {
+    transactionDate: string;
+    amount: number;
+    paymentReference?: string;
+    senderInfo?: string;
+    partyType?: 'UNKNOWN' | 'CUSTOMER' | 'CREDITOR' | 'OTHER';
+    partyId?: string;
+    partyName?: string;
+    remarks?: string;
+  }): Promise<any> {
+    const res = await this.request(`${this.baseUrl}/accounting/suspense`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await this.parseJsonResponse(res, 'Failed to record unidentified suspense receipt');
+    return data.data;
+  }
+
+  async transferSuspenseToBank(
+    suspenseId: string,
+    payload: {
+      bankAccountId: string;
+      transferDate: string;
+      amount: number;
+      verifiedPartyType?: 'CUSTOMER' | 'CREDITOR' | 'VENDOR' | 'OTHER';
+      verifiedPartyId?: string;
+      verifiedPartyName: string;
+      settlementAccountId?: string;
+      transactionReference?: string;
+      remarks?: string;
+    }
+  ): Promise<any> {
+    const res = await this.request(
+      `${this.baseUrl}/accounting/suspense/${encodeURIComponent(suspenseId)}/transfer`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }
+    );
+    const data = await this.parseJsonResponse(res, 'Failed to verify and transfer suspense amount');
+    return data.data;
   }
 
   async saveBankReconciliation(payload: any): Promise<any> {

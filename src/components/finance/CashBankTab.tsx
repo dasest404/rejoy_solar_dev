@@ -257,9 +257,15 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
           .map(a => [a.id, String((a as any).paymentBankAccountId)])
       ),
       salesReturnBankById: new Map((salesReturns || []).filter(sr => sr.id && sr.bankAccountId).map(sr => [sr.id, sr.bankAccountId!])),
-      purchaseReturnBankById: new Map((purchaseReturns || []).filter(pr => pr.id && pr.bankAccountId).map(pr => [pr.id, pr.bankAccountId!]))
+      purchaseReturnBankById: new Map((purchaseReturns || []).filter(pr => pr.id && pr.bankAccountId).map(pr => [pr.id, pr.bankAccountId!])),
+      suspenseTransferBankById: new Map(
+        (workspace.suspenseEntries || [])
+          .flatMap(se => se.transfers || [])
+          .filter(t => t.id && t.bankAccountId)
+          .map(t => [t.id, t.bankAccountId])
+      )
     };
-  }, [payments, workspace.vendorPayments, expenses, vendorSalesInvoices, workspace.fixedAssets, salesReturns, purchaseReturns]);
+  }, [payments, workspace.vendorPayments, expenses, vendorSalesInvoices, workspace.fixedAssets, salesReturns, purchaseReturns, workspace.suspenseEntries]);
 
   const localCashBookLedger = useMemo(
     () =>
@@ -327,6 +333,11 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
         .filter(m => m.optionGroup === 'ENTRY_TYPE')
         .map(m => [String(m.code || '').toUpperCase(), m])
     );
+    const suspenseTransferById = new Map(
+      (workspace.suspenseEntries || [])
+        .flatMap(se => (se.transfers || []).map(tr => ({ ...tr, suspenseNumber: se.suspenseNumber })))
+        .map(tr => [tr.id, tr])
+    );
     return {
       journalById,
       paymentById,
@@ -342,7 +353,8 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
       poById,
       srById,
       prById,
-      entryTypeByCode
+      entryTypeByCode,
+      suspenseTransferById
     };
   }, [
     workspace.journals,
@@ -352,6 +364,7 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
     workspace.fixedAssets,
     workspace.tdsEntries,
     workspace.masterOptions,
+    workspace.suspenseEntries,
     payments,
     expenses,
     salesInvoices,
@@ -561,6 +574,20 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
           sourceRecord: journalEntry ? { payrollId: refId, period: row.referenceNumber, journalEntry } : null,
           journalEntry,
           targetNav: { kind: 'APP_VIEW', target: 'hrms', label: 'Open HRMS & Payroll' }
+        };
+      }
+
+      if (refType === 'SUSPENSE_TRANSFER') {
+        const str = refId ? sourceMaps.suspenseTransferById.get(refId) : undefined;
+        return {
+          categoryKey: 'SUSPENSE_TRANSFER',
+          sourceLabel: 'Suspense Verified Transfer',
+          sourceReference: str?.transferNumber || row.referenceNumber || str?.originalReference || '',
+          badgeClass: 'bg-sky-50 text-sky-800 border-sky-200',
+          isClickable: Boolean(str),
+          sourceRecord: str || null,
+          journalEntry,
+          targetNav: { kind: 'FINANCE_TAB', target: 'ledger', label: 'Open Suspense Register' }
         };
       }
 
@@ -2224,6 +2251,14 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
                       <>
                         <div><span className="text-slate-500">Pay Period:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceReference || '—'}</span></div>
                         <div><span className="text-slate-500">Employee:</span> <span>{inspectedSource.row.partyName || '—'}</span></div>
+                      </>
+                    )}
+                    {inspectedSource.source.categoryKey === 'SUSPENSE_TRANSFER' && (
+                      <>
+                        <div><span className="text-slate-500">Transfer #:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceRecord.transferNumber}</span></div>
+                        <div><span className="text-slate-500">Suspense #:</span> <span className="font-mono font-semibold">{inspectedSource.source.sourceRecord.suspenseNumber || '—'}</span></div>
+                        <div><span className="text-slate-500">Verified Party:</span> <span>{inspectedSource.source.sourceRecord.verifiedPartyName}</span></div>
+                        <div><span className="text-slate-500">Orig Reference:</span> <span className="font-mono">{inspectedSource.source.sourceRecord.originalReference || '—'}</span></div>
                       </>
                     )}
                   </div>

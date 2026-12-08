@@ -8,7 +8,8 @@ import {
   FinanceMasterOption,
   ExpenseRecord,
   Creditor,
-  BankAccount
+  BankAccount,
+  Customer
 } from '../../types/solar';
 import { apiClient } from '../../services/apiClient';
 import {
@@ -20,6 +21,7 @@ import {
   downloadCsv
 } from './accountingUtils';
 import { CreateMasterOptionModal } from './CreateMasterOptionModal';
+import { SuspenseRegisterPanel } from './SuspenseRegisterPanel';
 import { SearchableCreditorSelect } from '../common/SearchableCreditorSelect';
 import { SearchableBankSelect } from '../common/SearchableBankSelect';
 import {
@@ -38,13 +40,14 @@ import {
 interface AccountsLedgerTabProps {
   workspace: AccountingWorkspace;
   projects: SolarProject[];
+  customers?: Customer[];
   expenses?: ExpenseRecord[];
   canManage: boolean;
   onRefresh: () => Promise<void>;
   showToast: (text: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
 }
 
-type SubTab = 'COA' | 'JOURNALS' | 'LEDGER' | 'TRIAL_BALANCE';
+type SubTab = 'COA' | 'JOURNALS' | 'LEDGER' | 'TRIAL_BALANCE' | 'SUSPENSE';
 
 interface DraftLine {
   id: string;
@@ -59,6 +62,7 @@ interface DraftLine {
 export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
   workspace,
   projects,
+  customers = [],
   expenses,
   canManage,
   onRefresh,
@@ -507,7 +511,11 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
               { id: 'COA', label: `Chart of Accounts (${workspace.accounts.length})` },
               { id: 'JOURNALS', label: `Journal Entries (${workspace.journals.length})` },
               { id: 'LEDGER', label: 'General Ledger' },
-              { id: 'TRIAL_BALANCE', label: 'Trial Balance' }
+              { id: 'TRIAL_BALANCE', label: 'Trial Balance' },
+              {
+                id: 'SUSPENSE',
+                label: `Suspense Account (${(workspace.suspenseEntries || []).filter(e => e.status !== 'RESOLVED').length})`
+              }
             ] as { id: SubTab; label: string }[]
           ).map(t => (
             <button
@@ -1471,6 +1479,18 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
             </table>
           </div>
         </div>
+      )}
+
+      {/* 5. SUSPENSE ACCOUNT REGISTER */}
+      {subTab === 'SUSPENSE' && (
+        <SuspenseRegisterPanel
+          workspace={workspace}
+          customers={customers}
+          canManage={canManage}
+          onRefresh={onRefresh}
+          onOpenLedger={openLedgerForAccount}
+          showToast={showToast}
+        />
       )}
 
       {/* Account Modal */}
