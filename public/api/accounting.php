@@ -3894,11 +3894,27 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 $id = !empty($expPayload['id']) ? (string)$expPayload['id'] : ('exp-' . round(microtime(true) * 1000) . '-' . accRandHex(3));
                 $expDate = accToSqlDate($expPayload['expenseDate'] ?? ($expPayload['date'] ?? '')) ?: accTodaySql();
 
-                $exStmt = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1');
+                $exStmt = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1 FOR UPDATE');
                 $exStmt->execute([$id]);
                 $existing = $exStmt->fetch(PDO::FETCH_ASSOC);
-                if ($existing && ($existing['status'] === 'PAID' || !empty($existing['journal_entry_id']))) {
-                    throw new Exception('Disbursed expenses posted to the General Ledger cannot be edited.', 400);
+                $wasPaidOrPosted = ($existing && ($existing['status'] === 'PAID' || !empty($existing['journal_entry_id'])));
+                if ($wasPaidOrPosted) {
+                    $actorRoleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+                    if (!in_array($actorRoleUpper, ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'], true)) {
+                        throw new Exception('Access denied: Admin or Accountant authorization is required to edit a disbursed expense.', 403);
+                    }
+                    $oldExpDate = accToSqlDate($existing['expense_date'] ?? '') ?: accTodaySql();
+                    accAssertNotLockedPhp($pdo, $oldExpDate);
+                    accAssertNotLockedPhp($pdo, $expDate);
+                }
+
+                $tdsChkStmt = $pdo->prepare("SELECT * FROM `solar_acc_tds_entries` WHERE `source_type` = 'EXPENSE' AND `source_id` = ? FOR UPDATE");
+                $tdsChkStmt->execute([$id]);
+                foreach ($tdsChkStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $tdsRow) {
+                    if (strtoupper((string)($tdsRow['status'] ?? '')) === 'DEPOSITED') {
+                        $ch = !empty($tdsRow['challan_no']) ? ' (' . $tdsRow['challan_no'] . ')' : '';
+                        throw new Exception("Cannot modify this expense because its deducted TDS has already been deposited via challan{$ch}.", 400);
+                    }
                 }
 
                 $expNo = !empty($expPayload['expenseNumber']) ? (string)$expPayload['expenseNumber'] : ($existing['expense_number'] ?? ('EXP-' . substr($expDate, 0, 4) . '-' . accRandDigits(4)));
@@ -3963,38 +3979,206 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                     $storedVendorName = 'General Expense';
                 }
 
+                $resolvedCategory = trim((string)($expPayload['category'] ?? '')) ?: (trim((string)($existing['category'] ?? '')) ?: 'General Expense');
+                $resolvedPaymentMode = trim((string)($expPayload['paymentMode'] ?? '')) ?: (trim((string)($existing['payment_mode'] ?? '')) ?: 'Bank Payment');
+
+                $prevJeDate = '';
+                $prevBankId = '';
+                $hadPostedJournal = false;
+                if ($wasPaidOrPosted) {
+                    $oldExpDate = accToSqlDate($existing['expense_date'] ?? '') ?: accTodaySql();
+                    $jeStmt = $pdo->prepare("SELECT * FROM `solar_acc_journal_entries` WHERE (`id` = ? OR (`reference_type` = 'EXPENSE_PAYMENT' AND `reference_id` = ?)) FOR UPDATE");
+                    $jeStmt->execute([$existing['journal_entry_id'] ?? '', $id]);
+                    foreach ($jeStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $je) {
+                        $jeDate = accToSqlDate($je['entry_date'] ?? '') ?: $oldExpDate;
+                        accAssertNotLockedPhp($pdo, $jeDate);
+                        if ($prevJeDate === '') $prevJeDate = $jeDate;
+                        $hadPostedJournal = true;
+                        if (($je['status'] ?? '') === 'POSTED') {
+                            $jlStmt = $pdo->prepare('SELECT * FROM `solar_acc_journal_lines` WHERE `journal_id` = ? FOR UPDATE');
+                            $jlStmt->execute([$je['id']]);
+                            $restoredFromLines = false;
+                            foreach ($jlStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $line) {
+                                $lineBankId = trim((string)($line['bank_account_id'] ?? ''));
+                                if ($lineBankId !== '') {
+                                    if ($prevBankId === '') $prevBankId = $lineBankId;
+                                    $restoreDelta = accRound2(floatval($line['credit'] ?? 0) - floatval($line['debit'] ?? 0));
+                                    if (abs($restoreDelta) > 0.001) {
+                                        $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?')->execute([$restoreDelta, $lineBankId]);
+                                    }
+                                    $restoredFromLines = true;
+                                }
+                            }
+                            if (!$restoredFromLines && !empty($existing['bank_account_id']) && $je['id'] === ($existing['journal_entry_id'] ?? '')) {
+                                $prevNet = isset($existing['net_payable']) && $existing['net_payable'] !== null
+                                    ? accRound2(floatval($existing['net_payable']))
+                                    : accRound2(max(0.0, floatval($existing['amount'] ?? 0) - floatval($existing['tds_amount'] ?? 0)));
+                                if ($prevNet > 0) {
+                                    $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?')->execute([$prevNet, $existing['bank_account_id']]);
+                                }
+                            }
+                        }
+                        $pdo->prepare('DELETE FROM `solar_acc_journal_lines` WHERE `journal_id` = ?')->execute([$je['id']]);
+                        $pdo->prepare('DELETE FROM `solar_acc_journal_entries` WHERE `id` = ?')->execute([$je['id']]);
+                    }
+                    $pdo->prepare("DELETE FROM `solar_acc_tds_entries` WHERE `source_type` = 'EXPENSE' AND `source_id` = ?")->execute([$id]);
+                    if ($hadPostedJournal) {
+                        accRecalcBalancesPhp($pdo);
+                    }
+                }
+
                 $needsApproval = !empty($settings['require_expense_approval']) && $amt >= floatval($settings['approval_threshold'] ?? 0);
-                $status = (!empty($expPayload['status']) && $expPayload['status'] !== 'PAID') ? (string)$expPayload['status'] : '';
+                $status = $wasPaidOrPosted ? 'PAID' : ((!empty($expPayload['status']) && $expPayload['status'] !== 'PAID') ? (string)$expPayload['status'] : '');
                 if (!$status || ($existing && $existing['status'] === 'REJECTED')) {
                     $status = ($customRequireApproval || $needsApproval) ? 'PENDING_APPROVAL' : 'APPROVED';
                 }
-                $expAcc = !empty($expPayload['expenseAccountId']) ? (string)$expPayload['expenseAccountId'] : ($requiresEmployee ? 'acc-5040' : 'acc-5050');
+                $expAcc = !empty($expPayload['expenseAccountId']) ? (string)$expPayload['expenseAccountId'] : (!empty($existing['expense_account_id']) ? (string)$existing['expense_account_id'] : ($requiresEmployee ? 'acc-5040' : 'acc-5050'));
+                $approvedByVal = $wasPaidOrPosted ? ($existing['approved_by'] ?: ($actor['name'] ?? 'Admin')) : ($status === 'APPROVED' ? ($actor['name'] ?? 'Auto-Approved') : '');
+                $initialBankId = $wasPaidOrPosted
+                    ? trim((string)(!empty($expPayload['bankAccountId']) ? $expPayload['bankAccountId'] : ($existing['bank_account_id'] ?? $prevBankId)))
+                    : trim((string)($expPayload['bankAccountId'] ?? ''));
 
-                $stmt = $pdo->prepare("INSERT INTO `solar_expenses` (`id`,`expense_number`,`project_id`,`project_code`,`vendor_id`,`vendor_name`,`creditor_id`,`creditor_name`,`category`,`amount`,`tds_percentage`,`tds_amount`,`net_payable`,`expense_date`,`payment_mode`,`reference_no`,`notes`,`receipt_url`,`approved_by`,`expense_type`,`status`,`employee_id`,`employee_name`,`gst_amount`,`itc_eligible`,`bank_account_id`,`expense_account_id`,`rejection_reason`,`tally_sync_status`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','NOT SYNCED') ON DUPLICATE KEY UPDATE `project_id`=VALUES(`project_id`),`project_code`=VALUES(`project_code`),`vendor_id`=VALUES(`vendor_id`),`vendor_name`=VALUES(`vendor_name`),`creditor_id`=VALUES(`creditor_id`),`creditor_name`=VALUES(`creditor_name`),`category`=VALUES(`category`),`amount`=VALUES(`amount`),`tds_percentage`=VALUES(`tds_percentage`),`tds_amount`=VALUES(`tds_amount`),`net_payable`=VALUES(`net_payable`),`expense_date`=VALUES(`expense_date`),`payment_mode`=VALUES(`payment_mode`),`reference_no`=VALUES(`reference_no`),`notes`=VALUES(`notes`),`receipt_url`=VALUES(`receipt_url`),`approved_by`=VALUES(`approved_by`),`expense_type`=VALUES(`expense_type`),`status`=VALUES(`status`),`employee_id`=VALUES(`employee_id`),`employee_name`=VALUES(`employee_name`),`gst_amount`=VALUES(`gst_amount`),`itc_eligible`=VALUES(`itc_eligible`),`expense_account_id`=VALUES(`expense_account_id`),`rejection_reason`=''");
+                $stmt = $pdo->prepare("INSERT INTO `solar_expenses` (`id`,`expense_number`,`project_id`,`project_code`,`vendor_id`,`vendor_name`,`creditor_id`,`creditor_name`,`category`,`amount`,`tds_percentage`,`tds_amount`,`net_payable`,`expense_date`,`payment_mode`,`reference_no`,`notes`,`receipt_url`,`approved_by`,`expense_type`,`status`,`employee_id`,`employee_name`,`gst_amount`,`itc_eligible`,`bank_account_id`,`expense_account_id`,`journal_entry_id`,`rejection_reason`,`tally_sync_status`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','','NOT SYNCED') ON DUPLICATE KEY UPDATE `project_id`=VALUES(`project_id`),`project_code`=VALUES(`project_code`),`vendor_id`=VALUES(`vendor_id`),`vendor_name`=VALUES(`vendor_name`),`creditor_id`=VALUES(`creditor_id`),`creditor_name`=VALUES(`creditor_name`),`category`=VALUES(`category`),`amount`=VALUES(`amount`),`tds_percentage`=VALUES(`tds_percentage`),`tds_amount`=VALUES(`tds_amount`),`net_payable`=VALUES(`net_payable`),`expense_date`=VALUES(`expense_date`),`payment_mode`=VALUES(`payment_mode`),`reference_no`=VALUES(`reference_no`),`notes`=VALUES(`notes`),`receipt_url`=VALUES(`receipt_url`),`approved_by`=VALUES(`approved_by`),`expense_type`=VALUES(`expense_type`),`status`=VALUES(`status`),`employee_id`=VALUES(`employee_id`),`employee_name`=VALUES(`employee_name`),`gst_amount`=VALUES(`gst_amount`),`itc_eligible`=VALUES(`itc_eligible`),`bank_account_id`=VALUES(`bank_account_id`),`expense_account_id`=VALUES(`expense_account_id`),`journal_entry_id`='',`rejection_reason`=''");
                 $stmt->execute([
                     $id, $expNo, $expPayload['projectId'] ?? '', $expPayload['projectCode'] ?? '',
                     $vendorId, $storedVendorName, $creditorId, $creditorName,
-                    $expPayload['category'] ?? 'Travel & Food', $amt, $tdsPercentage, $tdsAmount, $netPayable,
-                    $expDate, $expPayload['paymentMode'] ?? 'Bank Payment',
+                    $resolvedCategory, $amt, $tdsPercentage, $tdsAmount, $netPayable,
+                    $expDate, $resolvedPaymentMode,
                     $expPayload['referenceNo'] ?? '', $expPayload['notes'] ?? '', $expPayload['receiptUrl'] ?? '',
-                    $status === 'APPROVED' ? ($actor['name'] ?? 'Auto-Approved') : '',
+                    $approvedByVal,
                     $type, $status, $expPayload['employeeId'] ?? '', $employeeName,
-                    $gst, $itc, $expPayload['bankAccountId'] ?? '', $expAcc
+                    $gst, $itc, $initialBankId, $expAcc
                 ]);
+
+                $newJournalEntryId = '';
+                if ($wasPaidOrPosted && ($hadPostedJournal || $initialBankId !== '')) {
+                    $targetBankId = $initialBankId !== '' ? $initialBankId : 'bank-main-current';
+                    $bs = $pdo->prepare('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1');
+                    $bs->execute([$targetBankId]);
+                    $bank = $bs->fetch(PDO::FETCH_ASSOC);
+                    if (!$bank) {
+                        $bank = $pdo->query('SELECT * FROM `solar_acc_bank_accounts` WHERE `is_active` = 1 ORDER BY `is_primary` DESC, `id` ASC LIMIT 1')->fetch(PDO::FETCH_ASSOC);
+                    }
+                    if (!$bank) throw new Exception('Valid payment Cash/Bank account is required to re-post this paid expense.', 400);
+
+                    $oldExpDate = accToSqlDate($existing['expense_date'] ?? '') ?: accTodaySql();
+                    $postDate = ($prevJeDate !== '' && $expDate === $oldExpDate) ? $prevJeDate : $expDate;
+                    $isItc = (!empty($itc) && $gst > 0 && $gst < $amt);
+                    $netExp = $isItc ? accRound2($amt - $gst) : $amt;
+                    $bankCoa = $bank['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $bank['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
+
+                    $partyType = 'VENDOR';
+                    $partyId = $vendorId;
+                    $partyName = $storedVendorName;
+                    if (!empty($expPayload['employeeId']) || ($requiresEmployee && $employeeName !== '')) {
+                        $partyType = 'EMPLOYEE';
+                        $partyId = trim((string)($expPayload['employeeId'] ?? ''));
+                        $partyName = $employeeName ?: ($storedVendorName ?: 'Employee');
+                    } elseif ($creditorId !== '' && $vendorId === '') {
+                        $partyType = 'CREDITOR';
+                        $partyId = $creditorId;
+                        $partyName = $creditorName ?: ($storedVendorName ?: 'Creditor');
+                    } elseif ($creditorId !== '' && $creditorName !== '') {
+                        $partyType = 'CREDITOR';
+                        $partyId = $creditorId;
+                        $partyName = $creditorName;
+                    }
+
+                    $descPrefix = ($resolvedCategory !== '' && $resolvedCategory !== 'General Expense') ? $resolvedCategory : 'Expense';
+                    $lines = [[
+                        'accountId' => $expAcc,
+                        'description' => "{$descPrefix} - {$partyName}",
+                        'projectId' => $expPayload['projectId'] ?? '',
+                        'partyType' => $partyType,
+                        'partyId' => $partyId,
+                        'partyName' => $partyName,
+                        'debit' => $netExp,
+                        'credit' => 0
+                    ]];
+                    if ($isItc) {
+                        $lines[] = [
+                            'accountId' => $settings['default_input_gst_account_id'] ?? 'acc-1150',
+                            'description' => "Input GST Credit - {$expNo}",
+                            'projectId' => $expPayload['projectId'] ?? '',
+                            'debit' => $gst,
+                            'credit' => 0
+                        ];
+                    }
+                    if ($netPayable > 0) {
+                        $lines[] = [
+                            'accountId' => $bankCoa,
+                            'description' => "Disbursed via {$bank['account_name']}",
+                            'projectId' => $expPayload['projectId'] ?? '',
+                            'bankAccountId' => $bank['id'],
+                            'debit' => 0,
+                            'credit' => $netPayable
+                        ];
+                    }
+                    if ($tdsAmount > 0) {
+                        $lines[] = [
+                            'accountId' => $settings['default_tds_account_id'] ?? 'acc-2150',
+                            'description' => 'TDS Deducted' . ($tdsPercentage > 0 ? " ({$tdsPercentage}%)" : '') . " - {$expNo}",
+                            'projectId' => $expPayload['projectId'] ?? '',
+                            'partyType' => $partyType,
+                            'partyId' => $partyId,
+                            'partyName' => $partyName,
+                            'debit' => 0,
+                            'credit' => $tdsAmount
+                        ];
+                    }
+
+                    $tdsNarr = $tdsAmount > 0 ? ' | Net ₹' . number_format($netPayable, 2, '.', '') . ', TDS ₹' . number_format($tdsAmount, 2, '.', '') : '';
+                    $newJournalEntryId = accInsertJournalTxPhp($pdo, [
+                        'entryDate' => $postDate,
+                        'referenceType' => 'EXPENSE_PAYMENT',
+                        'referenceId' => $id,
+                        'referenceNumber' => $expNo,
+                        'narration' => "Expense disbursement {$expNo} ({$descPrefix}){$tdsNarr}",
+                        'status' => 'POSTED',
+                        'lines' => $lines
+                    ], $actor);
+
+                    if ($netPayable > 0) {
+                        $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?')->execute([$netPayable, $bank['id']]);
+                    }
+                    $pdo->prepare('UPDATE `solar_expenses` SET `bank_account_id`=?,`journal_entry_id`=?,`paid_at`=COALESCE(NULLIF(`paid_at`,""),?),`paid_by`=COALESCE(NULLIF(`paid_by`,""),?) WHERE `id`=?')
+                        ->execute([$bank['id'], $newJournalEntryId, gmdate('c'), $actor['name'] ?? 'Admin', $id]);
+
+                    if ($tdsAmount > 0) {
+                        $pan = '';
+                        if ($creditorId !== '') {
+                            $cPanStmt = $pdo->prepare('SELECT `pan_number` FROM `solar_acc_creditors` WHERE `id` = ? LIMIT 1');
+                            $cPanStmt->execute([$creditorId]);
+                            $pan = (string)($cPanStmt->fetchColumn() ?: '');
+                        }
+                        if ($pan === '' && $vendorId !== '') {
+                            $vPanStmt = $pdo->prepare('SELECT `pan_number` FROM `solar_vendors` WHERE `id` = ? LIMIT 1');
+                            $vPanStmt->execute([$vendorId]);
+                            $pan = (string)($vPanStmt->fetchColumn() ?: '');
+                        }
+                        $effectiveRate = $tdsPercentage > 0 ? $tdsPercentage : accRound2(($tdsAmount / max(1.0, $amt)) * 100.0);
+                        $tdsId = 'tds-' . round(microtime(true) * 1000) . '-' . accRandHex(3);
+                        $pdo->prepare("INSERT INTO `solar_acc_tds_entries` (`id`, `section`, `party_type`, `party_id`, `party_name`, `pan_number`, `source_type`, `source_id`, `source_number`, `deduction_date`, `gross_amount`, `tds_rate`, `tds_amount`, `status`) VALUES (?, 'TDS-EXP', ?, ?, ?, ?, 'EXPENSE', ?, ?, ?, ?, ?, ?, 'DEDUCTED')")
+                            ->execute([$tdsId, $partyType, $partyId, $partyName, $pan, $id, $expNo, $postDate, $amt, $effectiveRate, $tdsAmount]);
+                    }
+                }
+
                 $tdsNote = $tdsAmount > 0 ? ' (TDS ₹' . number_format($tdsAmount, 2, '.', '') . ', Net Payable ₹' . number_format($netPayable, 2, '.', '') . ')' : '';
                 accLogAuditPhp($pdo, $actor, 'EXPENSES', $existing ? 'UPDATE_EXPENSE' : 'SAVE_EXPENSE', $id, $expNo, ($existing ? 'Updated ' : 'Submitted ') . "{$type} {$expNo} for ₹" . number_format($amt, 2, '.', '') . "{$tdsNote} ({$status})");
                 $pdo->commit();
                 http_response_code($isAccExpUpdate ? 200 : 201);
+                $respData = [
+                    'id' => $id,
+                    'expenseNumber' => $expNo,
+                    'status' => $status,
+                    'tdsPercentage' => $tdsPercentage,
+                    'tdsAmount' => $tdsAmount,
+                    'netPayable' => $netPayable
+                ];
+                if ($newJournalEntryId !== '') $respData['journalEntryId'] = $newJournalEntryId;
                 echo json_encode([
                     'success' => true,
-                    'data' => [
-                        'id' => $id,
-                        'expenseNumber' => $expNo,
-                        'status' => $status,
-                        'tdsPercentage' => $tdsPercentage,
-                        'tdsAmount' => $tdsAmount,
-                        'netPayable' => $netPayable
-                    ]
+                    'data' => $respData
                 ]);
             } catch (Exception $e) {
                 if ($pdo->inTransaction()) $pdo->rollBack();
@@ -4784,15 +4968,70 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
         // Expense delete / approve / pay
         if (preg_match('#^/accounting/expenses/([^/]+)$#', $cleanPath, $m) && $method === 'DELETE') {
             $id = urldecode($m[1]);
-            $es = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1');
-            $es->execute([$id]);
-            $exp = $es->fetch(PDO::FETCH_ASSOC);
-            if (!$exp) throw new Exception('Expense record not found.');
-            if ($exp['status'] === 'PAID' || !empty($exp['journal_entry_id'])) throw new Exception('Paid expenses posted to the General Ledger cannot be deleted.');
-            accAssertNotLockedPhp($pdo, accToSqlDate($exp['expense_date'] ?? '') ?: accTodaySql());
-            $pdo->prepare('DELETE FROM `solar_expenses` WHERE `id` = ?')->execute([$id]);
-            accLogAuditPhp($pdo, $actor, 'EXPENSES', 'DELETE_EXPENSE', $id, $exp['expense_number'] ?? $id, "Deleted unpaid expense {$exp['expense_number']}");
-            echo json_encode(['success' => true, 'message' => 'Expense deleted.']);
+            $pdo->beginTransaction();
+            try {
+                $es = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1 FOR UPDATE');
+                $es->execute([$id]);
+                $exp = $es->fetch(PDO::FETCH_ASSOC);
+                if (!$exp) throw new Exception('Expense record not found.', 404);
+                $expDate = accToSqlDate($exp['expense_date'] ?? '') ?: accTodaySql();
+                accAssertNotLockedPhp($pdo, $expDate);
+
+                $tdsChk = $pdo->prepare("SELECT * FROM `solar_acc_tds_entries` WHERE `source_type` = 'EXPENSE' AND `source_id` = ? FOR UPDATE");
+                $tdsChk->execute([$id]);
+                foreach ($tdsChk->fetchAll(PDO::FETCH_ASSOC) ?: [] as $t) {
+                    if (strtoupper((string)($t['status'] ?? '')) === 'DEPOSITED') {
+                        $ch = !empty($t['challan_no']) ? ' (' . $t['challan_no'] . ')' : '';
+                        throw new Exception("Cannot delete expense because deducted TDS has already been deposited via challan{$ch}.", 400);
+                    }
+                }
+                $pdo->prepare("DELETE FROM `solar_acc_tds_entries` WHERE `source_type` = 'EXPENSE' AND `source_id` = ?")->execute([$id]);
+
+                $jeStmt = $pdo->prepare("SELECT * FROM `solar_acc_journal_entries` WHERE (`id` = ? OR (`reference_type` = 'EXPENSE_PAYMENT' AND `reference_id` = ?)) FOR UPDATE");
+                $jeStmt->execute([$exp['journal_entry_id'] ?? '', $id]);
+                $removedJournal = false;
+                foreach ($jeStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $je) {
+                    accAssertNotLockedPhp($pdo, accToSqlDate($je['entry_date'] ?? '') ?: $expDate);
+                    if (($je['status'] ?? '') === 'POSTED') {
+                        $jlStmt = $pdo->prepare('SELECT * FROM `solar_acc_journal_lines` WHERE `journal_id` = ? FOR UPDATE');
+                        $jlStmt->execute([$je['id']]);
+                        $restoredFromLines = false;
+                        foreach ($jlStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $line) {
+                            $lineBankId = trim((string)($line['bank_account_id'] ?? ''));
+                            if ($lineBankId !== '') {
+                                $restoreDelta = accRound2(floatval($line['credit'] ?? 0) - floatval($line['debit'] ?? 0));
+                                if (abs($restoreDelta) > 0.001) {
+                                    $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?')->execute([$restoreDelta, $lineBankId]);
+                                }
+                                $restoredFromLines = true;
+                            }
+                        }
+                        if (!$restoredFromLines && !empty($exp['bank_account_id']) && $je['id'] === ($exp['journal_entry_id'] ?? '')) {
+                            $prevNet = isset($exp['net_payable']) && $exp['net_payable'] !== null
+                                ? accRound2(floatval($exp['net_payable']))
+                                : accRound2(max(0.0, floatval($exp['amount'] ?? 0) - floatval($exp['tds_amount'] ?? 0)));
+                            if ($prevNet > 0) {
+                                $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?')->execute([$prevNet, $exp['bank_account_id']]);
+                            }
+                        }
+                    }
+                    $pdo->prepare('DELETE FROM `solar_acc_journal_lines` WHERE `journal_id` = ?')->execute([$je['id']]);
+                    $pdo->prepare('DELETE FROM `solar_acc_journal_entries` WHERE `id` = ?')->execute([$je['id']]);
+                    $removedJournal = true;
+                }
+
+                if ($removedJournal) {
+                    accRecalcBalancesPhp($pdo);
+                }
+
+                $pdo->prepare('DELETE FROM `solar_expenses` WHERE `id` = ?')->execute([$id]);
+                accLogAuditPhp($pdo, $actor, 'EXPENSES', 'DELETE_EXPENSE', $id, $exp['expense_number'] ?? $id, ($removedJournal ? 'Deleted disbursed expense & reversed ledger entries for ' : 'Deleted expense ') . ($exp['expense_number'] ?? $id) . ' (₹' . number_format(floatval($exp['amount'] ?? 0), 2, '.', '') . ')');
+                $pdo->commit();
+                echo json_encode(['success' => true, 'message' => 'Expense deleted.']);
+            } catch (Exception $e) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                throw $e;
+            }
             exit;
         }
 

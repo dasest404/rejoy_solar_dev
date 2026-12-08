@@ -79,7 +79,9 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
   const [search, setSearch] = useState('');
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [viewExpense, setViewExpense] = useState<ExpenseRecord | null>(null);
-  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleteModalExpense, setDeleteModalExpense] = useState<ExpenseRecord | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [editingIsPaid, setEditingIsPaid] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [payError, setPayError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -97,7 +99,6 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     id: '',
     expenseDate: today,
     expenseType: 'DIRECT_EXPENSE' as string,
-    category: 'Site Travel & Logistics',
     vendorId: '',
     vendorName: '',
     creditorId: '',
@@ -109,7 +110,6 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     tdsAmount: 0,
     gstAmount: 0,
     itcEligible: false,
-    paymentMode: 'Bank NEFT/RTGS',
     referenceNo: '',
     expenseAccountId: 'acc-5020',
     notes: ''
@@ -120,6 +120,16 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
   const [createdCreditors, setCreatedCreditors] = useState<Creditor[]>([]);
   const [isCreateCreditorOpen, setIsCreateCreditorOpen] = useState(false);
   const [createCreditorPrefill, setCreateCreditorPrefill] = useState('');
+
+  const accountById = useMemo(() => {
+    const map = new Map<string, { code: string; name: string }>();
+    for (const acc of workspace.accounts || []) {
+      if (acc?.id) {
+        map.set(acc.id, { code: acc.code || '', name: acc.name || acc.id });
+      }
+    }
+    return map;
+  }, [workspace.accounts]);
 
   const hydratedVendors = useMemo(() => {
     if (!form.vendorId || vendors.some(v => v.id === form.vendorId)) return vendors;
@@ -240,16 +250,21 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
         if (filterType === 'DIRECT_EXPENSE') return !isReimb;
         return true;
       })
-      .filter(
-        e =>
-          !q ||
+      .filter(e => {
+        if (!q) return true;
+        const accName = e.expenseAccountId ? (accountById.get(e.expenseAccountId)?.name || '') : '';
+        return (
           e.expenseNumber.toLowerCase().includes(q) ||
           (e.vendorName || '').toLowerCase().includes(q) ||
           (e.creditorName || '').toLowerCase().includes(q) ||
           (e.employeeName || '').toLowerCase().includes(q) ||
-          e.category.toLowerCase().includes(q)
-      );
-  }, [expenses, filterType, search, entryTypeOptions]);
+          accName.toLowerCase().includes(q) ||
+          (e.projectCode || '').toLowerCase().includes(q) ||
+          (e.notes || '').toLowerCase().includes(q) ||
+          (e.category || '').toLowerCase().includes(q)
+        );
+      });
+  }, [expenses, filterType, search, entryTypeOptions, accountById]);
 
   const grossAmount = round2(Number(form.amount || 0));
   const tdsPct = round2(Number(form.tdsPercentage || 0));
@@ -258,12 +273,12 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
 
   const openCreateModal = () => {
     setFormError(null);
+    setEditingIsPaid(false);
     setTdsManuallyOverridden(false);
     setForm({
       id: '',
       expenseDate: today,
       expenseType: 'DIRECT_EXPENSE',
-      category: 'Site Travel & Logistics',
       vendorId: '',
       vendorName: '',
       creditorId: '',
@@ -275,7 +290,6 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
       tdsAmount: 0,
       gstAmount: 0,
       itcEligible: false,
-      paymentMode: 'Bank NEFT/RTGS',
       referenceNo: '',
       expenseAccountId: 'acc-5020',
       notes: ''
@@ -285,6 +299,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
 
   const openEditModal = (exp: ExpenseRecord) => {
     setFormError(null);
+    setEditingIsPaid(Boolean(exp.status === 'PAID' || exp.journalEntryId));
     const amt = round2(Number(exp.amount || 0));
     const pct = round2(Number(exp.tdsPercentage || 0));
     const tds = round2(Number(exp.tdsAmount || 0));
@@ -296,7 +311,6 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
       id: exp.id,
       expenseDate: (exp.expenseDate || exp.date || today).slice(0, 10),
       expenseType: exp.expenseType || 'DIRECT_EXPENSE',
-      category: exp.category || 'Site Travel & Logistics',
       vendorId: exp.vendorId || '',
       vendorName: exp.vendorId ? (exp.vendorName || '') : (hasLegacyVendorText ? exp.vendorName : ''),
       creditorId: exp.creditorId || '',
@@ -308,7 +322,6 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
       tdsAmount: tds,
       gstAmount: round2(Number(exp.gstAmount || 0)),
       itcEligible: Boolean(exp.itcEligible),
-      paymentMode: exp.paymentMode || 'Bank NEFT/RTGS',
       referenceNo: exp.referenceNo || '',
       expenseAccountId: exp.expenseAccountId || 'acc-5020',
       notes: exp.notes || ''
@@ -418,7 +431,6 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
         id: form.id || undefined,
         expenseDate: form.expenseDate,
         expenseType: form.expenseType,
-        category: form.category,
         vendorId: selectedVendor?.id || undefined,
         vendorName: resolvedVendorName || undefined,
         creditorId: selectedCreditor?.id || undefined,
@@ -433,14 +445,18 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
         netPayable: round2(Math.max(0, grossAmount - tdsAmt)),
         gstAmount: round2(Number(form.gstAmount || 0)),
         itcEligible: form.itcEligible,
-        paymentMode: form.paymentMode,
         referenceNo: form.referenceNo,
         expenseAccountId: form.expenseAccountId,
         notes: form.notes
       });
       setIsModalOpen(false);
       await onRefresh();
-      showToast(form.id ? 'Expense updated in finance workflow.' : 'Expense entry submitted to finance workflow.', 'success');
+      showToast(
+        form.id
+          ? (editingIsPaid ? 'Expense updated and accounting ledger balances recalculated.' : 'Expense updated in finance workflow.')
+          : 'Expense entry submitted to finance workflow.',
+        'success'
+      );
     } catch (err: any) {
       const msg = err?.message || 'Failed to save expense';
       setFormError(msg);
@@ -450,16 +466,25 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     }
   };
 
+  const openDeleteModal = (exp: ExpenseRecord) => {
+    setDeleteError(null);
+    setDeleteModalExpense(exp);
+  };
+
   const handleDeleteExpense = async (id: string) => {
     if (busyId) return;
+    setDeleteError(null);
     setBusyId(id);
     try {
       await apiClient.deleteAccountingExpense(id);
-      setConfirmDeleteId(null);
+      setDeleteModalExpense(null);
+      if (viewExpense?.id === id) setViewExpense(null);
       await onRefresh();
-      showToast('Expense entry deleted.', 'success');
+      showToast('Expense deleted and accounting balances updated.', 'success');
     } catch (err: any) {
-      showToast(err?.message || 'Failed to delete expense', 'error');
+      const msg = err?.message || 'Failed to delete expense';
+      setDeleteError(msg);
+      showToast(msg, 'error');
     } finally {
       setBusyId(null);
     }
@@ -558,7 +583,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
               type="text"
               value={search}
               onChange={e => setSearch(e.target.value)}
-              placeholder="Search voucher, payee, category..."
+              placeholder="Search voucher, payee, ledger..."
               className="pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg w-full sm:w-52"
             />
           </div>
@@ -620,7 +645,10 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                     <span>
                       {resolveEntryTypeMeta(exp.expenseType, entryTypeOptions).label} · {formatDateIN(exp.expenseDate || exp.date)}
                     </span>
-                    <span>{exp.category}{exp.projectCode ? ` · ${exp.projectCode}` : ''}</span>
+                    <span>
+                      {(exp.expenseAccountId ? accountById.get(exp.expenseAccountId)?.name : '') || (exp.category && exp.category !== 'General Expense' ? exp.category : 'General Expense')}
+                      {exp.projectCode ? ` · ${exp.projectCode}` : ''}
+                    </span>
                   </div>
                   {exp.itcEligible && Number(exp.gstAmount) > 0 && (
                     <div className="text-[11px] text-emerald-700 font-mono">ITC {formatINR(exp.gstAmount || 0)}</div>
@@ -633,7 +661,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                     >
                       <Eye className="w-3.5 h-3.5" /> View
                     </button>
-                    {canEdit && st !== 'PAID' && (
+                    {canEdit && (
                       <button
                         type="button"
                         onClick={() => openEditModal(exp)}
@@ -681,25 +709,15 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                     >
                       <FileCode className="w-3.5 h-3.5" /> XML
                     </button>
-                    {canApprove && st !== 'PAID' && (
-                      confirmDeleteId === exp.id ? (
-                        <button
-                          type="button"
-                          disabled={busyId === exp.id}
-                          onClick={() => handleDeleteExpense(exp.id)}
-                          className="text-rose-700 font-bold cursor-pointer"
-                        >
-                          {busyId === exp.id ? '...' : 'Confirm Del'}
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(exp.id)}
-                          className="inline-flex items-center gap-1 text-rose-600 hover:text-rose-800 font-semibold cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" /> Delete
-                        </button>
-                      )
+                    {canApprove && (
+                      <button
+                        type="button"
+                        disabled={busyId === exp.id}
+                        onClick={() => openDeleteModal(exp)}
+                        className="inline-flex items-center gap-1 text-rose-600 hover:text-rose-800 font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Delete
+                      </button>
                     )}
                   </div>
                 </div>
@@ -715,7 +733,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                 <th className="py-2.5 px-4">Voucher #</th>
                 <th className="py-2.5 px-4">Type / Date</th>
                 <th className="py-2.5 px-4">Payee / Employee</th>
-                <th className="py-2.5 px-4">Category / Project</th>
+                <th className="py-2.5 px-4">Expense Ledger / Project</th>
                 <th className="py-2.5 px-4 text-right">Amount (₹)</th>
                 <th className="py-2.5 px-4">Workflow Status</th>
                 <th className="py-2.5 px-4 text-right">Actions</th>
@@ -740,6 +758,9 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                     'General Expense';
                   const secondaryCreditor =
                     exp.creditorName && exp.creditorName !== primaryPayee ? exp.creditorName : '';
+                  const ledgerLabel =
+                    (exp.expenseAccountId ? accountById.get(exp.expenseAccountId)?.name : '') ||
+                    (exp.category && exp.category !== 'General Expense' ? exp.category : 'General Expense');
                   return (
                     <tr key={exp.id} className="hover:bg-slate-50">
                       <td className="py-2.5 px-4 font-mono font-bold text-slate-900 whitespace-nowrap">{exp.expenseNumber}</td>
@@ -756,7 +777,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                         )}
                       </td>
                       <td className="py-2.5 px-4 text-slate-600">
-                        <div>{exp.category}</div>
+                        <div>{ledgerLabel}</div>
                         {exp.projectCode && <div className="font-mono text-[11px] text-slate-400">Project {exp.projectCode}</div>}
                       </td>
                       <td className="py-2.5 px-4 text-right font-mono tabular-nums font-bold text-slate-900 whitespace-nowrap">
@@ -792,7 +813,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                         >
                           <Eye className="w-3.5 h-3.5" />
                         </button>
-                        {canEdit && st !== 'PAID' && (
+                        {canEdit && (
                           <button
                             type="button"
                             onClick={() => openEditModal(exp)}
@@ -841,26 +862,16 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                         >
                           <FileCode className="w-3.5 h-3.5" /> XML
                         </button>
-                        {canApprove && st !== 'PAID' && (
-                          confirmDeleteId === exp.id ? (
-                            <button
-                              type="button"
-                              disabled={busyId === exp.id}
-                              onClick={() => handleDeleteExpense(exp.id)}
-                              className="text-rose-700 font-bold cursor-pointer"
-                            >
-                              {busyId === exp.id ? '...' : 'Confirm Del'}
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(exp.id)}
-                              title="Delete Expense"
-                              className="inline-flex items-center text-rose-600 hover:text-rose-800 cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )
+                        {canApprove && (
+                          <button
+                            type="button"
+                            disabled={busyId === exp.id}
+                            onClick={() => openDeleteModal(exp)}
+                            title="Delete Expense"
+                            className="inline-flex items-center text-rose-600 hover:text-rose-800 cursor-pointer disabled:opacity-50"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
                         )}
                       </td>
                     </tr>
@@ -1009,6 +1020,14 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                   <span>{formError}</span>
                 </div>
               )}
+              {form.id && editingIsPaid && (
+                <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-amber-700" />
+                  <span>
+                    This expense is already disbursed. Saving changes will atomically update the Cash &amp; Bank ledger entry, bank balance, and TDS deduction.
+                  </span>
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Entry Type</label>
@@ -1123,32 +1142,6 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                 </div>
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Category *</label>
-                  <input
-                    type="text"
-                    required
-                    value={form.category}
-                    onChange={e => setForm({ ...form, category: e.target.value })}
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Mode</label>
-                  <select
-                    value={form.paymentMode}
-                    onChange={e => setForm({ ...form, paymentMode: e.target.value })}
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
-                  >
-                    <option value="Bank NEFT/RTGS">Bank NEFT/RTGS</option>
-                    <option value="UPI">UPI</option>
-                    <option value="Cash">Cash</option>
-                    <option value="Cheque">Cheque</option>
-                    <option value="Corporate Card">Corporate Card</option>
-                  </select>
-                </div>
-              </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
@@ -1358,8 +1351,12 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                 </div>
               )}
               <div className="flex flex-wrap justify-between gap-1">
-                <span className="text-slate-500">Category:</span>
-                <span className="text-slate-800">{viewExpense.category}</span>
+                <span className="text-slate-500">Expense Ledger:</span>
+                <span className="text-slate-800">
+                  {viewExpense.expenseAccountId && accountById.get(viewExpense.expenseAccountId)
+                    ? `${accountById.get(viewExpense.expenseAccountId)!.code} — ${accountById.get(viewExpense.expenseAccountId)!.name}`
+                    : viewExpense.category || 'General Expense'}
+                </span>
               </div>
               <div className="flex flex-wrap justify-between gap-1">
                 <span className="text-slate-500">Total Amount:</span>
@@ -1420,7 +1417,20 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                 </div>
               )}
               <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-100">
-                {canEdit && (viewExpense.status || 'APPROVED') !== 'PAID' && (
+                {canApprove && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = viewExpense;
+                      setViewExpense(null);
+                      openDeleteModal(target);
+                    }}
+                    className="px-3.5 py-1.5 bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-lg font-semibold cursor-pointer"
+                  >
+                    Delete
+                  </button>
+                )}
+                {canEdit && (
                   <button
                     type="button"
                     onClick={() => {
@@ -1439,6 +1449,102 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                   className="px-3.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg font-semibold cursor-pointer"
                 >
                   Close
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Expense Confirmation Modal */}
+      {deleteModalExpense && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/50">
+          <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xl">
+            <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-rose-50 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
+                <h3 className="text-sm font-bold text-slate-900 truncate">
+                  Delete Expense {deleteModalExpense.expenseNumber}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={busyId === deleteModalExpense.id}
+                onClick={() => setDeleteModalExpense(null)}
+                className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer disabled:opacity-50"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 sm:p-5 space-y-3 text-xs overflow-y-auto">
+              {deleteError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{deleteError}</span>
+                </div>
+              )}
+
+              <p className="text-slate-700 leading-relaxed">
+                {deleteModalExpense.status === 'PAID' || deleteModalExpense.journalEntryId
+                  ? 'This expense has already been disbursed and posted to the General Ledger. Deleting it will permanently reverse the Cash & Bank ledger entry, restore the bank balance, and remove any un-deposited TDS deduction.'
+                  : 'Are you sure you want to permanently delete this expense record? This action cannot be undone.'}
+              </p>
+
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-1.5">
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Payee:</span>
+                  <strong className="text-slate-900 text-right">
+                    {[deleteModalExpense.employeeName, deleteModalExpense.vendorName, deleteModalExpense.creditorName]
+                      .filter((v, idx, arr) => v && v !== 'General Expense' && arr.indexOf(v) === idx)
+                      .join(' · ') || 'General Expense'}
+                  </strong>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Date &amp; Status:</span>
+                  <span className="font-semibold text-slate-800">
+                    {formatDateIN(deleteModalExpense.expenseDate || deleteModalExpense.date)} · {deleteModalExpense.status || 'APPROVED'}
+                  </span>
+                </div>
+                <div className="flex justify-between gap-2">
+                  <span className="text-slate-500">Gross Amount:</span>
+                  <strong className="font-mono text-slate-900">{formatINR(deleteModalExpense.amount)}</strong>
+                </div>
+                {Number(deleteModalExpense.tdsAmount || 0) > 0 && (
+                  <>
+                    <div className="flex justify-between gap-2 text-amber-800">
+                      <span>TDS ({round2(Number(deleteModalExpense.tdsPercentage || 0))}%):</span>
+                      <span className="font-mono">{formatINR(deleteModalExpense.tdsAmount || 0)}</span>
+                    </div>
+                    <div className="flex justify-between gap-2 pt-1 border-t border-slate-200 text-emerald-800 font-semibold">
+                      <span>Net Payout:</span>
+                      <strong className="font-mono">
+                        {formatINR(
+                          deleteModalExpense.netPayable !== undefined
+                            ? deleteModalExpense.netPayable
+                            : Math.max(0, Number(deleteModalExpense.amount || 0) - Number(deleteModalExpense.tdsAmount || 0))
+                        )}
+                      </strong>
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-slate-100">
+                <button
+                  type="button"
+                  disabled={busyId === deleteModalExpense.id}
+                  onClick={() => setDeleteModalExpense(null)}
+                  className="px-3.5 py-2 text-xs font-semibold text-slate-600 hover:text-slate-800 cursor-pointer disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={busyId === deleteModalExpense.id}
+                  onClick={() => handleDeleteExpense(deleteModalExpense.id)}
+                  className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-50"
+                >
+                  {busyId === deleteModalExpense.id ? 'Deleting...' : 'Delete Expense'}
                 </button>
               </div>
             </div>
