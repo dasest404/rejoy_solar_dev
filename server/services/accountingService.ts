@@ -5116,6 +5116,75 @@ class AccountingService {
     }));
   }
 
+  public async searchBankAccounts(
+    pool: mysql.Pool,
+    options?: { q?: string; page?: number; limit?: number }
+  ): Promise<{
+    data: any[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    await this.ensureAccountingSchema(pool);
+    const q = String(options?.q || '').trim();
+    const page = Math.max(1, Math.floor(Number(options?.page) || 1));
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(options?.limit) || 20)));
+    const offset = (page - 1) * limit;
+
+    const whereParts: string[] = ['`is_active` = 1'];
+    const params: any[] = [];
+
+    if (q) {
+      const like = `%${q.replace(/[\\%_]/g, m => `\\${m}`)}%`;
+      whereParts.push(`(
+        LOWER(\`account_name\`) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`bank_name\`, '')) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`account_number\`, '')) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`ifsc_code\`, '')) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`branch\`, '')) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`account_type\`, '')) LIKE LOWER(?)
+        OR LOWER(COALESCE(\`id\`, '')) LIKE LOWER(?)
+      )`);
+      params.push(like, like, like, like, like, like, like);
+    }
+
+    const whereSql = `WHERE ${whereParts.join(' AND ')}`;
+    const [countRows]: any = await pool.query(
+      `SELECT COUNT(*) AS total FROM \`solar_acc_bank_accounts\` ${whereSql}`,
+      params
+    );
+    const total = Number(countRows?.[0]?.total || 0);
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+
+    const [rows]: any = await pool.query(
+      `SELECT * FROM \`solar_acc_bank_accounts\` ${whereSql} ORDER BY \`is_primary\` DESC, \`account_name\` ASC LIMIT ? OFFSET ?`,
+      [...params, limit, offset]
+    );
+    const data = (rows || []).map((b: any) => ({
+      id: b.id,
+      accountName: b.account_name,
+      accountType: b.account_type || 'BANK',
+      bankName: b.bank_name || '',
+      accountNumber: b.account_number || '',
+      ifscCode: b.ifsc_code || '',
+      branch: b.branch || '',
+      coaAccountId: b.coa_account_id || '',
+      openingBalance: Number(b.opening_balance) || 0,
+      currentBalance: Number(b.current_balance) || 0,
+      isPrimary: Boolean(b.is_primary),
+      isActive: b.is_active !== 0
+    }));
+
+    return {
+      data,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages,
+        hasMore: offset + data.length < total
+      }
+    };
+  }
+
   private async resolveDefaultActiveBankAccountIdTx(
     conn: mysql.PoolConnection | mysql.Pool,
     preferredId?: string,

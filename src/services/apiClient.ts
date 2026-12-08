@@ -3,7 +3,7 @@
  * Provides unified async communication with /api/* endpoints
  */
 
-import type { CustomerInvoiceBomLookupResult, Creditor } from '../types/solar';
+import type { CustomerInvoiceBomLookupResult, Creditor, BankAccount } from '../types/solar';
 import type { BankRegisterResult } from '../components/finance/accountingUtils';
 
 export type ApiErrorCategory = 'AUTH' | 'DB' | 'NETWORK' | 'TIMEOUT' | 'SERVER';
@@ -2329,6 +2329,29 @@ class ApiClient {
     });
     const data = await this.parseJsonResponse(res, 'Failed to load active Cash & Bank accounts');
     return Array.isArray(data?.data) ? data.data : [];
+  }
+
+  async searchAccountingBankAccounts(params?: {
+    q?: string;
+    page?: number;
+    limit?: number;
+  }): Promise<{
+    data: BankAccount[];
+    pagination: { page: number; limit: number; total: number; totalPages: number; hasMore: boolean };
+  }> {
+    const sp = new URLSearchParams();
+    if (params?.q) sp.set('q', params.q);
+    if (params?.page) sp.set('page', String(params.page));
+    if (params?.limit) sp.set('limit', String(params.limit));
+    const qs = sp.toString();
+    const res = await this.request(`${this.baseUrl}/accounting/bank-accounts/search${qs ? `?${qs}` : ''}`, {
+      headers: this.getAuthHeaders()
+    });
+    const json = await this.parseJsonResponse(res, 'Failed to search Cash & Bank accounts');
+    return {
+      data: Array.isArray(json?.data) ? json.data : [],
+      pagination: json?.pagination || { page: 1, limit: 20, total: 0, totalPages: 1, hasMore: false }
+    };
   }
 
   async getAccountingWorkspace(): Promise<any> {

@@ -288,6 +288,7 @@ export const FinanceView: React.FC = () => {
             <AccountsLedgerTab
               workspace={workspace}
               projects={projects}
+              expenses={expenses}
               canManage={isPrivilegedFinance || hasPermission('finance.ledger')}
               onRefresh={refreshAll}
               showToast={showToast}

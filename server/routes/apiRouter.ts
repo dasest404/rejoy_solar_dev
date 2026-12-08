@@ -4429,6 +4429,31 @@ const getRequiredPool = () => {
   return pool;
 };
 
+apiRouter.get('/accounting/bank-accounts/search', async (req: Request, res: Response) => {
+  try {
+    const actor = (req as any).user;
+    if (!actor) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(actor)) {
+      return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot access internal cash/bank accounts.' });
+    }
+    const pool = getRequiredPool();
+    const q = typeof req.query.q === 'string' ? req.query.q : '';
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 20);
+    const result = await accountingService.searchBankAccounts(pool, { q, page, limit });
+    res.json({
+      success: true,
+      count: result.data.length,
+      data: result.data,
+      pagination: result.pagination
+    });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to search cash/bank accounts');
+  }
+});
+
 apiRouter.get('/accounting/bank-accounts', async (req: Request, res: Response) => {
   try {
     const actor = (req as any).user;

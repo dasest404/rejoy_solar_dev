@@ -16,7 +16,8 @@ import {
   SolarProject,
   SalesReturn,
   PurchaseReturn,
-  FinanceMasterOption
+  FinanceMasterOption,
+  TdsEntry
 } from '../../types/solar';
 
 export const round2 = (n: number): number => Math.round((Number(n || 0) + Number.EPSILON) * 100) / 100;
@@ -133,20 +134,200 @@ export interface AccountLedgerResult {
   closingOrientation: 'Dr' | 'Cr';
 }
 
+export interface AccountLedgerFilters {
+  creditorId?: string;
+  bankAccountId?: string;
+  bankAccounts?: BankAccount[];
+  bankTransfers?: BankTransfer[];
+  expenses?: ExpenseRecord[];
+  tdsEntries?: TdsEntry[];
+}
+
 export function buildAccountLedger(
   account: ChartAccount,
   journals: JournalEntry[],
   startDate?: string,
   endDate?: string,
-  masterOptions?: FinanceMasterOption[]
+  masterOptions?: FinanceMasterOption[],
+  filters?: AccountLedgerFilters
 ): AccountLedgerResult {
   const debitNormal = isDebitNormalAccount(account.accountType, masterOptions);
   const posted = getPostedJournals(journals)
     .slice()
     .sort((a, b) => a.entryDate.localeCompare(b.entryDate) || a.entryNumber.localeCompare(b.entryNumber));
 
-  // Track signed balance in normal orientation (+ means normal balance for the account)
-  let signedOpening = round2(Number(account.openingBalance || 0));
+  const creditorFilter = String(filters?.creditorId || '').trim();
+  const bankFilter = String(filters?.bankAccountId || '').trim();
+  const hasCreditorFilter = Boolean(creditorFilter);
+  const hasBankFilter = Boolean(bankFilter);
+
+  const allBanks = filters?.bankAccounts || [];
+  const bankById = new Map<string, BankAccount>(allBanks.map(b => [b.id, b]));
+  const selectedBank = hasBankFilter ? bankById.get(bankFilter) || null : null;
+
+  // Unique COA -> Bank mapping (when a COA is owned by exactly one bank register)
+  const coaCounts = new Map<string, number>();
+  const coaFirstBank = new Map<string, string>();
+  for (const b of allBanks) {
+    if (b.coaAccountId) {
+      coaCounts.set(b.coaAccountId, (coaCounts.get(b.coaAccountId) || 0) + 1);
+      if (!coaFirstBank.has(b.coaAccountId)) {
+        coaFirstBank.set(b.coaAccountId, b.id);
+      }
+    }
+  }
+  const coaToUniqueBankId = new Map<string, string>();
+  for (const [coaId, cnt] of coaCounts.entries()) {
+    if (cnt === 1 && coaFirstBank.has(coaId)) {
+      coaToUniqueBankId.set(coaId, coaFirstBank.get(coaId)!);
+    }
+  }
+
+  const transferById = new Map<string, BankTransfer>((filters?.bankTransfers || []).map(t => [t.id, t]));
+  const expenseById = new Map<string, ExpenseRecord>((filters?.expenses || []).map(e => [e.id, e]));
+  const journalById = new Map<string, JournalEntry>((journals || []).map(j => [j.id, j]));
+  const tdsBySourceKey = new Map<string, TdsEntry[]>();
+  const tdsById = new Map<string, TdsEntry>();
+  for (const tds of filters?.tdsEntries || []) {
+    tdsById.set(tds.id, tds);
+    if (tds.sourceId) {
+      const sType = String(tds.sourceType || '').trim().toUpperCase();
+      const sKey = `${sType}:${String(tds.sourceId).trim()}`;
+      const list = tdsBySourceKey.get(sKey) || [];
+      list.push(tds);
+      tdsBySourceKey.set(sKey, list);
+      if (sType === 'EXPENSE') {
+        const expKey = `EXPENSE_PAYMENT:${String(tds.sourceId).trim()}`;
+        const expList = tdsBySourceKey.get(expKey) || [];
+        expList.push(tds);
+        tdsBySourceKey.set(expKey, expList);
+      }
+    }
+  }
+
+  const resolveLineBankId = (j: JournalEntry, line: JournalEntry['lines'][number]): string => {
+    const explicit = String(line.bankAccountId || '').trim();
+    if (explicit) return explicit;
+
+    const refType = String(j.referenceType || '').trim().toUpperCase();
+    const refId = String(j.referenceId || '').trim();
+    if (refType === 'CONTRA_TRANSFER' && refId) {
+      const tr = transferById.get(refId);
+      if (tr) {
+        return Number(line.debit || 0) > 0 ? tr.toAccountId : tr.fromAccountId;
+      }
+    } else if (refType === 'EXPENSE_PAYMENT' && refId) {
+      const exp = expenseById.get(refId);
+      if (exp?.bankAccountId && (coaToUniqueBankId.has(line.accountId) || line.accountId === 'acc-1010' || line.accountId === 'acc-1020' || bankById.get(exp.bankAccountId)?.coaAccountId === line.accountId)) {
+        return String(exp.bankAccountId).trim();
+      }
+    } else if (refType === 'REVERSAL' && refId) {
+      const orig = journalById.get(refId);
+      if (orig) {
+        const matchOrigLine = (orig.lines || []).find(
+          ol =>
+            ol.accountId === line.accountId &&
+            Math.abs(round2(ol.debit) - round2(line.credit)) < 0.01 &&
+            Math.abs(round2(ol.credit) - round2(line.debit)) < 0.01
+        );
+        if (matchOrigLine) {
+          const origBank = resolveLineBankId(orig, matchOrigLine);
+          if (origBank) return origBank;
+        }
+      }
+    }
+
+    if (coaToUniqueBankId.has(line.accountId)) {
+      return coaToUniqueBankId.get(line.accountId)!;
+    }
+    return '';
+  };
+
+  const getJournalBankIds = (j: JournalEntry, visited = new Set<string>()): Set<string> => {
+    const ids = new Set<string>();
+    if (visited.has(j.id)) return ids;
+    visited.add(j.id);
+
+    for (const l of j.lines || []) {
+      const bid = resolveLineBankId(j, l);
+      if (bid) ids.add(bid);
+    }
+
+    const refType = String(j.referenceType || '').trim().toUpperCase();
+    const refId = String(j.referenceId || '').trim();
+    if (refType === 'EXPENSE_PAYMENT' && refId) {
+      const exp = expenseById.get(refId);
+      if (exp?.bankAccountId) ids.add(String(exp.bankAccountId).trim());
+    } else if (refType === 'CONTRA_TRANSFER' && refId) {
+      const tr = transferById.get(refId);
+      if (tr) {
+        if (tr.fromAccountId) ids.add(tr.fromAccountId);
+        if (tr.toAccountId) ids.add(tr.toAccountId);
+      }
+    } else if (refType === 'REVERSAL' && refId) {
+      const orig = journalById.get(refId);
+      if (orig) {
+        for (const bid of getJournalBankIds(orig, visited)) {
+          ids.add(bid);
+        }
+      }
+    }
+    return ids;
+  };
+
+  const getJournalCreditorIds = (j: JournalEntry, visited = new Set<string>()): Set<string> => {
+    const ids = new Set<string>();
+    if (visited.has(j.id)) return ids;
+    visited.add(j.id);
+
+    for (const l of j.lines || []) {
+      const pId = String(l.partyId || '').trim();
+      const pType = String(l.partyType || '').trim().toUpperCase();
+      if (pId && (!pType || pType === 'CREDITOR')) {
+        ids.add(pId);
+      }
+    }
+
+    const refType = String(j.referenceType || '').trim().toUpperCase();
+    const refId = String(j.referenceId || '').trim();
+    if (refType === 'EXPENSE_PAYMENT' && refId) {
+      const exp = expenseById.get(refId);
+      if (exp?.creditorId) ids.add(String(exp.creditorId).trim());
+    } else if (refType === 'TDS_CHALLAN' && refId) {
+      const tds = tdsById.get(refId);
+      if (tds && String(tds.partyType || '').toUpperCase() === 'CREDITOR' && tds.partyId) {
+        ids.add(String(tds.partyId).trim());
+      }
+    } else if (refType === 'REVERSAL' && refId) {
+      const orig = journalById.get(refId);
+      if (orig) {
+        for (const cid of getJournalCreditorIds(orig, visited)) {
+          ids.add(cid);
+        }
+      }
+    }
+
+    if (refId) {
+      for (const tds of tdsBySourceKey.get(`${refType}:${refId}`) || []) {
+        if (String(tds.partyType || '').toUpperCase() === 'CREDITOR' && tds.partyId) {
+          ids.add(String(tds.partyId).trim());
+        }
+      }
+    }
+    return ids;
+  };
+
+  // Track signed balance in normal orientation (+ means normal balance for the account).
+  // When unfiltered, start from COA openingBalance.
+  // When filtered by a specific Bank (without Creditor), start from that bank's openingBalance if it maps to this COA.
+  // When filtered by a specific Creditor, COA/bank opening balances have no creditor split, so base starts at 0 and rolls forward matching pre-period movements.
+  let signedOpening = 0;
+  if (!hasCreditorFilter && !hasBankFilter) {
+    signedOpening = round2(Number(account.openingBalance || 0));
+  } else if (hasBankFilter && !hasCreditorFilter && selectedBank && selectedBank.coaAccountId === account.id) {
+    signedOpening = round2(Number(selectedBank.openingBalance || 0));
+  }
+
   let runningSigned = signedOpening;
   let runningInitialized = false;
   const rows: LedgerRow[] = [];
@@ -155,8 +336,41 @@ export function buildAccountLedger(
 
   // Compute movement prior to startDate to roll forward opening balance
   for (const j of posted) {
+    const jBankIds = hasBankFilter ? getJournalBankIds(j) : null;
+    const jCreditorIds = hasCreditorFilter ? getJournalCreditorIds(j) : null;
+    const refTypeUpper = String(j.referenceType || '').trim().toUpperCase();
+    const linkedExpenseCreditorId =
+      refTypeUpper === 'EXPENSE_PAYMENT' && j.referenceId
+        ? String(expenseById.get(j.referenceId)?.creditorId || '').trim()
+        : '';
+
     for (const line of j.lines || []) {
       if (line.accountId !== account.id) continue;
+
+      const resolvedLineBankId = resolveLineBankId(j, line);
+      const resolvedBankObj = resolvedLineBankId ? bankById.get(resolvedLineBankId) : undefined;
+
+      if (hasBankFilter) {
+        const matchesBank = resolvedLineBankId
+          ? resolvedLineBankId === bankFilter
+          : Boolean(jBankIds?.has(bankFilter));
+        if (!matchesBank) continue;
+      }
+
+      if (hasCreditorFilter) {
+        const linePartyType = String(line.partyType || '').trim().toUpperCase();
+        const linePartyId = String(line.partyId || '').trim();
+        let matchesCreditor = false;
+        if (linePartyId && (!linePartyType || linePartyType === 'CREDITOR')) {
+          matchesCreditor = linePartyId === creditorFilter;
+        } else if (linePartyId && linePartyType && linePartyType !== 'CREDITOR') {
+          matchesCreditor = Boolean(linkedExpenseCreditorId && linkedExpenseCreditorId === creditorFilter);
+        } else {
+          matchesCreditor = Boolean(jCreditorIds?.has(creditorFilter));
+        }
+        if (!matchesCreditor) continue;
+      }
+
       const dr = round2(Number(line.debit || 0));
       const cr = round2(Number(line.credit || 0));
       const delta = debitNormal ? dr - cr : cr - dr;
@@ -194,6 +408,8 @@ export function buildAccountLedger(
         narration: line.description || j.narration || '',
         partyName: line.partyName || '',
         projectTitle: line.projectTitle || '',
+        bankAccountId: resolvedLineBankId || undefined,
+        bankAccountName: resolvedBankObj?.accountName || undefined,
         debit: dr,
         credit: cr,
         runningBalance: Math.abs(nextSigned),

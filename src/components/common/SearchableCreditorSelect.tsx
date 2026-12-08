@@ -29,6 +29,8 @@ interface SearchableCreditorSelectProps {
   error?: string;
   id?: string;
   showClear?: boolean;
+  showAllOption?: boolean;
+  allOptionLabel?: string;
 }
 
 const PAGE_LIMIT = 20;
@@ -44,7 +46,9 @@ export const SearchableCreditorSelect: React.FC<SearchableCreditorSelectProps> =
   label,
   error,
   id,
-  showClear = true
+  showClear = true,
+  showAllOption = false,
+  allOptionLabel = 'All Creditors'
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const [query, setQuery] = useState('');
@@ -171,11 +175,19 @@ export const SearchableCreditorSelect: React.FC<SearchableCreditorSelectProps> =
     return Array.from(byId.values());
   }, [creditors, remoteRows, query]);
 
+  const includeAllOption = useMemo(() => {
+    if (!showAllOption) return false;
+    const q = query.trim().toLowerCase();
+    return !q || allOptionLabel.toLowerCase().includes(q) || q === 'all';
+  }, [showAllOption, query, allOptionLabel]);
+
+  const totalNavigableCount = (includeAllOption ? 1 : 0) + filteredCreditors.length;
+
   useEffect(() => {
-    if (highlightedIndex >= filteredCreditors.length) {
-      setHighlightedIndex(Math.max(0, filteredCreditors.length - 1));
+    if (highlightedIndex >= totalNavigableCount) {
+      setHighlightedIndex(Math.max(0, totalNavigableCount - 1));
     }
-  }, [filteredCreditors.length, highlightedIndex]);
+  }, [totalNavigableCount, highlightedIndex]);
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -205,7 +217,7 @@ export const SearchableCreditorSelect: React.FC<SearchableCreditorSelectProps> =
     window.setTimeout(() => inputRef.current?.focus(), 10);
   };
 
-  const handleSelect = (creditor: Creditor) => {
+  const handleSelect = (creditor: Creditor | null) => {
     onChange(creditor);
     setIsOpen(false);
     setQuery('');
@@ -231,15 +243,15 @@ export const SearchableCreditorSelect: React.FC<SearchableCreditorSelectProps> =
       case 'ArrowDown':
         e.preventDefault();
         setHighlightedIndex(prev =>
-          filteredCreditors.length === 0 ? 0 : (prev + 1) % filteredCreditors.length
+          totalNavigableCount === 0 ? 0 : (prev + 1) % totalNavigableCount
         );
         break;
       case 'ArrowUp':
         e.preventDefault();
         setHighlightedIndex(prev =>
-          filteredCreditors.length === 0
+          totalNavigableCount === 0
             ? 0
-            : (prev - 1 + filteredCreditors.length) % filteredCreditors.length
+            : (prev - 1 + totalNavigableCount) % totalNavigableCount
         );
         break;
       case 'Home':
@@ -248,17 +260,22 @@ export const SearchableCreditorSelect: React.FC<SearchableCreditorSelectProps> =
         break;
       case 'End':
         e.preventDefault();
-        setHighlightedIndex(Math.max(0, filteredCreditors.length - 1));
+        setHighlightedIndex(Math.max(0, totalNavigableCount - 1));
         break;
       case 'Enter':
         e.preventDefault();
-        if (filteredCreditors[highlightedIndex]) {
-          handleSelect(filteredCreditors[highlightedIndex]);
-        } else if (onOpenAddModal) {
-          const prefill = query.trim();
-          setIsOpen(false);
-          setQuery('');
-          onOpenAddModal(prefill);
+        if (includeAllOption && highlightedIndex === 0) {
+          handleSelect(null);
+        } else {
+          const creditorIdx = includeAllOption ? highlightedIndex - 1 : highlightedIndex;
+          if (filteredCreditors[creditorIdx]) {
+            handleSelect(filteredCreditors[creditorIdx]);
+          } else if (onOpenAddModal) {
+            const prefill = query.trim();
+            setIsOpen(false);
+            setQuery('');
+            onOpenAddModal(prefill);
+          }
         }
         break;
       case 'Escape':
@@ -319,6 +336,8 @@ export const SearchableCreditorSelect: React.FC<SearchableCreditorSelectProps> =
                   </span>
                 )}
               </div>
+            ) : showAllOption ? (
+              <span className="font-medium text-slate-700 truncate">{allOptionLabel}</span>
             ) : (
               <span className="text-slate-400 truncate">{placeholder}</span>
             )}
@@ -348,9 +367,12 @@ export const SearchableCreditorSelect: React.FC<SearchableCreditorSelectProps> =
             aria-expanded={isOpen}
             aria-controls={listboxId}
             aria-activedescendant={
-              filteredCreditors[highlightedIndex]
-                ? `${listboxId}-opt-${filteredCreditors[highlightedIndex].id}`
-                : undefined
+              includeAllOption && highlightedIndex === 0
+                ? `${listboxId}-opt-all`
+                : (() => {
+                    const c = filteredCreditors[includeAllOption ? highlightedIndex - 1 : highlightedIndex];
+                    return c ? `${listboxId}-opt-${c.id}` : undefined;
+                  })()
             }
             value={query}
             onChange={e => {
@@ -430,7 +452,34 @@ export const SearchableCreditorSelect: React.FC<SearchableCreditorSelectProps> =
           )}
 
           <div ref={listRef} className="max-h-60 overflow-y-auto divide-y divide-slate-100">
-            {filteredCreditors.length === 0 ? (
+            {includeAllOption && (
+              <div
+                id={`${listboxId}-opt-all`}
+                data-option-idx={0}
+                role="option"
+                aria-selected={!value}
+                onMouseEnter={() => setHighlightedIndex(0)}
+                onMouseDown={e => {
+                  e.preventDefault();
+                  handleSelect(null);
+                }}
+                className={`px-3.5 py-2.5 cursor-pointer flex items-center justify-between gap-2 transition-colors ${
+                  highlightedIndex === 0
+                    ? 'bg-amber-50'
+                    : !value
+                    ? 'bg-slate-50'
+                    : 'bg-white hover:bg-slate-50'
+                }`}
+              >
+                <div className="min-w-0 flex items-center gap-2">
+                  <span className="text-xs font-bold text-slate-900">{allOptionLabel}</span>
+                  <span className="text-[10px] text-slate-500">Show transactions for all creditors</span>
+                </div>
+                {!value && <Check className="w-4 h-4 text-amber-600 shrink-0" />}
+              </div>
+            )}
+
+            {filteredCreditors.length === 0 && !includeAllOption ? (
               <div className="px-4 py-5 text-center">
                 {isLoading ? (
                   <div className="flex items-center justify-center gap-2 text-xs text-slate-500">
@@ -465,19 +514,28 @@ export const SearchableCreditorSelect: React.FC<SearchableCreditorSelectProps> =
                   </div>
                 )}
               </div>
+            ) : filteredCreditors.length === 0 ? (
+              <div className="px-4 py-3 text-center text-[11px] text-slate-500">
+                {isLoading
+                  ? 'Searching creditors in MySQL...'
+                  : query.trim()
+                  ? `No specific creditor matching "${query.trim()}"`
+                  : 'No creditors available.'}
+              </div>
             ) : (
               <>
                 {filteredCreditors.map((c, idx) => {
+                  const navIdx = (includeAllOption ? 1 : 0) + idx;
                   const isSelected = c.id === value;
-                  const isActive = idx === highlightedIndex;
+                  const isActive = navIdx === highlightedIndex;
                   return (
                     <div
                       key={c.id}
                       id={`${listboxId}-opt-${c.id}`}
-                      data-option-idx={idx}
+                      data-option-idx={navIdx}
                       role="option"
                       aria-selected={isSelected}
-                      onMouseEnter={() => setHighlightedIndex(idx)}
+                      onMouseEnter={() => setHighlightedIndex(navIdx)}
                       onMouseDown={e => {
                         e.preventDefault();
                         handleSelect(c);

@@ -1928,6 +1928,69 @@ function accGetBankAccountsPhp($pdo) {
     }, $rows);
 }
 
+function accSearchBankAccountsPhp($pdo, $params = []) {
+    ensureAccountingTablesPhp($pdo);
+    $q = trim((string)($params['q'] ?? ''));
+    $page = max(1, intval($params['page'] ?? 1));
+    $limit = min(100, max(1, intval($params['limit'] ?? 20)));
+    $offset = ($page - 1) * $limit;
+
+    $whereParts = ['`is_active` = 1'];
+    $sqlParams = [];
+
+    if ($q !== '') {
+        $escapedQ = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $q);
+        $like = '%' . $escapedQ . '%';
+        $whereParts[] = "(
+            LOWER(`account_name`) LIKE LOWER(?)
+            OR LOWER(COALESCE(`bank_name`, '')) LIKE LOWER(?)
+            OR LOWER(COALESCE(`account_number`, '')) LIKE LOWER(?)
+            OR LOWER(COALESCE(`ifsc_code`, '')) LIKE LOWER(?)
+            OR LOWER(COALESCE(`branch`, '')) LIKE LOWER(?)
+            OR LOWER(COALESCE(`account_type`, '')) LIKE LOWER(?)
+            OR LOWER(COALESCE(`id`, '')) LIKE LOWER(?)
+        )";
+        $sqlParams = [$like, $like, $like, $like, $like, $like, $like];
+    }
+
+    $whereSql = 'WHERE ' . implode(' AND ', $whereParts);
+    $cntStmt = $pdo->prepare("SELECT COUNT(*) AS total FROM `solar_acc_bank_accounts` {$whereSql}");
+    $cntStmt->execute($sqlParams);
+    $total = intval($cntStmt->fetchColumn() ?: 0);
+    $totalPages = max(1, (int)ceil($total / $limit));
+
+    $stmt = $pdo->prepare("SELECT * FROM `solar_acc_bank_accounts` {$whereSql} ORDER BY `is_primary` DESC, `account_name` ASC LIMIT {$limit} OFFSET {$offset}");
+    $stmt->execute($sqlParams);
+    $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $data = array_map(function ($b) {
+        return [
+            'id' => $b['id'],
+            'accountName' => $b['account_name'],
+            'accountType' => $b['account_type'] ?: 'BANK',
+            'bankName' => $b['bank_name'] ?? '',
+            'accountNumber' => $b['account_number'] ?? '',
+            'ifscCode' => $b['ifsc_code'] ?? '',
+            'branch' => $b['branch'] ?? '',
+            'coaAccountId' => $b['coa_account_id'] ?? '',
+            'openingBalance' => floatval($b['opening_balance'] ?? 0),
+            'currentBalance' => floatval($b['current_balance'] ?? 0),
+            'isPrimary' => !empty($b['is_primary']),
+            'isActive' => intval($b['is_active'] ?? 1) !== 0
+        ];
+    }, $rows);
+
+    return [
+        'data' => $data,
+        'pagination' => [
+            'page' => $page,
+            'limit' => $limit,
+            'total' => $total,
+            'totalPages' => $totalPages,
+            'hasMore' => ($offset + count($data)) < $total
+        ]
+    ];
+}
+
 function accResolveBankAccountIdOrPrimaryPhp($pdo, $preferredId = '', $paymentMode = '') {
     ensureAccountingTablesPhp($pdo);
     $clean = trim((string)($preferredId ?? ''));
@@ -3717,6 +3780,28 @@ function accDeletePurchaseReturnPhp($pdo, $id, $actor) {
 
 function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
     ensureAccountingTablesPhp($pdo);
+
+    if ($cleanPath === '/accounting/bank-accounts/search' && $method === 'GET') {
+        $role = trim((string)($actor['role'] ?? ''));
+        $acctType = strtoupper(trim((string)($actor['accountType'] ?? '')));
+        if ($acctType === 'CUSTOMER' || strtoupper($role) === 'CUSTOMER') {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'message' => 'Access denied.']);
+            exit;
+        }
+        $res = accSearchBankAccountsPhp($pdo, [
+            'q' => isset($_GET['q']) ? (string)$_GET['q'] : '',
+            'page' => isset($_GET['page']) ? intval($_GET['page']) : 1,
+            'limit' => isset($_GET['limit']) ? intval($_GET['limit']) : 20
+        ]);
+        echo json_encode([
+            'success' => true,
+            'count' => count($res['data']),
+            'data' => $res['data'],
+            'pagination' => $res['pagination']
+        ]);
+        exit;
+    }
 
     if ($cleanPath === '/accounting/bank-accounts' && $method === 'GET') {
         $role = trim((string)($actor['role'] ?? ''));

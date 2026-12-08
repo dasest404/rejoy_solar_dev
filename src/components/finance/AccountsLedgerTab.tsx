@@ -5,7 +5,10 @@ import {
   AccountType,
   JournalEntry,
   SolarProject,
-  FinanceMasterOption
+  FinanceMasterOption,
+  ExpenseRecord,
+  Creditor,
+  BankAccount
 } from '../../types/solar';
 import { apiClient } from '../../services/apiClient';
 import {
@@ -17,6 +20,8 @@ import {
   downloadCsv
 } from './accountingUtils';
 import { CreateMasterOptionModal } from './CreateMasterOptionModal';
+import { SearchableCreditorSelect } from '../common/SearchableCreditorSelect';
+import { SearchableBankSelect } from '../common/SearchableBankSelect';
 import {
   Plus,
   Search,
@@ -26,12 +31,14 @@ import {
   Edit3,
   Download,
   X,
-  AlertCircle
+  AlertCircle,
+  Loader2
 } from 'lucide-react';
 
 interface AccountsLedgerTabProps {
   workspace: AccountingWorkspace;
   projects: SolarProject[];
+  expenses?: ExpenseRecord[];
   canManage: boolean;
   onRefresh: () => Promise<void>;
   showToast: (text: string, type?: 'success' | 'error' | 'info' | 'warning') => void;
@@ -52,6 +59,7 @@ interface DraftLine {
 export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
   workspace,
   projects,
+  expenses,
   canManage,
   onRefresh,
   showToast
@@ -102,6 +110,11 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
   );
   const [ledgerStartDate, setLedgerStartDate] = useState('');
   const [ledgerEndDate, setLedgerEndDate] = useState('');
+  const [ledgerCreditorId, setLedgerCreditorId] = useState('');
+  const [ledgerBankAccountId, setLedgerBankAccountId] = useState('');
+  const [selectedCreditorCache, setSelectedCreditorCache] = useState<Creditor | null>(null);
+  const [selectedBankCache, setSelectedBankCache] = useState<BankAccount | null>(null);
+  const [isLedgerSearching, setIsLedgerSearching] = useState(false);
 
   // Trial Balance Filter
   const [tbAsOfDate, setTbAsOfDate] = useState(new Date().toISOString().slice(0, 10));
@@ -177,6 +190,47 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
     return Array.from(merged.values());
   }, [allMasterOptions]);
 
+  const ledgerCreditors = useMemo(() => {
+    const base = workspace.creditors || [];
+    if (!selectedCreditorCache || base.some(c => c.id === selectedCreditorCache.id)) {
+      return base;
+    }
+    return [selectedCreditorCache, ...base];
+  }, [workspace.creditors, selectedCreditorCache]);
+
+  const ledgerBankAccounts = useMemo(() => {
+    const base = workspace.bankAccounts || [];
+    if (!selectedBankCache || base.some(b => b.id === selectedBankCache.id)) {
+      return base;
+    }
+    return [selectedBankCache, ...base];
+  }, [workspace.bankAccounts, selectedBankCache]);
+
+  const hasLedgerFilters = Boolean(
+    ledgerStartDate || ledgerEndDate || ledgerCreditorId || ledgerBankAccountId
+  );
+
+  const handleClearLedgerFilters = () => {
+    setLedgerStartDate('');
+    setLedgerEndDate('');
+    setLedgerCreditorId('');
+    setLedgerBankAccountId('');
+    setSelectedCreditorCache(null);
+    setSelectedBankCache(null);
+  };
+
+  const handleLedgerSearch = async () => {
+    if (isLedgerSearching) return;
+    setIsLedgerSearching(true);
+    try {
+      await onRefresh();
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to refresh General Ledger', 'error');
+    } finally {
+      setIsLedgerSearching(false);
+    }
+  };
+
   const selectedLedgerAccount = useMemo(
     () => workspace.accounts.find(a => a.id === selectedLedgerAccountId) || workspace.accounts[0] || null,
     [workspace.accounts, selectedLedgerAccountId]
@@ -189,9 +243,29 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
       workspace.journals,
       ledgerStartDate || undefined,
       ledgerEndDate || undefined,
-      allMasterOptions
+      allMasterOptions,
+      {
+        creditorId: ledgerCreditorId || undefined,
+        bankAccountId: ledgerBankAccountId || undefined,
+        bankAccounts: ledgerBankAccounts,
+        bankTransfers: workspace.bankTransfers,
+        expenses,
+        tdsEntries: workspace.tdsEntries
+      }
     );
-  }, [selectedLedgerAccount, workspace.journals, ledgerStartDate, ledgerEndDate, allMasterOptions]);
+  }, [
+    selectedLedgerAccount,
+    workspace.journals,
+    ledgerBankAccounts,
+    workspace.bankTransfers,
+    workspace.tdsEntries,
+    expenses,
+    ledgerStartDate,
+    ledgerEndDate,
+    ledgerCreditorId,
+    ledgerBankAccountId,
+    allMasterOptions
+  ]);
 
   const trialBalance = useMemo(
     () => buildTrialBalance(workspace.accounts, workspace.journals, tbAsOfDate || undefined, allMasterOptions),
@@ -1016,10 +1090,13 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
       {/* 3. GENERAL LEDGER */}
       {subTab === 'LEDGER' && (
         <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 items-end">
-            <div className="sm:col-span-2">
-              <label className="block text-xs font-semibold text-slate-700 mb-1">Select Account</label>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
+            <div className="sm:col-span-2 lg:col-span-6">
+              <label htmlFor="gl-account-select" className="block text-xs font-semibold text-slate-700 mb-1">
+                Select Account
+              </label>
               <select
+                id="gl-account-select"
                 value={selectedLedgerAccount?.id || ''}
                 onChange={e => setSelectedLedgerAccountId(e.target.value)}
                 className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
@@ -1034,23 +1111,85 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
                   ))}
               </select>
             </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">From Date</label>
+            <div className="lg:col-span-3">
+              <label htmlFor="gl-from-date" className="block text-xs font-semibold text-slate-700 mb-1">
+                From Date
+              </label>
               <input
+                id="gl-from-date"
                 type="date"
                 value={ledgerStartDate}
                 onChange={e => setLedgerStartDate(e.target.value)}
                 className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
               />
             </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">To Date</label>
+            <div className="lg:col-span-3">
+              <label htmlFor="gl-to-date" className="block text-xs font-semibold text-slate-700 mb-1">
+                To Date
+              </label>
               <input
+                id="gl-to-date"
                 type="date"
                 value={ledgerEndDate}
                 onChange={e => setLedgerEndDate(e.target.value)}
                 className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
               />
+            </div>
+            <div className="lg:col-span-5">
+              <SearchableCreditorSelect
+                id="gl-creditor-filter"
+                label="Creditor"
+                value={ledgerCreditorId}
+                creditors={ledgerCreditors}
+                showAllOption
+                allOptionLabel="All Creditors"
+                placeholder="Search creditor by name, code, phone, or PAN..."
+                onChange={creditor => {
+                  setLedgerCreditorId(creditor ? creditor.id : '');
+                  setSelectedCreditorCache(creditor);
+                }}
+              />
+            </div>
+            <div className="lg:col-span-5">
+              <SearchableBankSelect
+                id="gl-bank-filter"
+                label="Bank"
+                value={ledgerBankAccountId}
+                bankAccounts={ledgerBankAccounts}
+                showAllOption
+                allOptionLabel="All Banks"
+                placeholder="Search bank by name, account no., IFSC, or branch..."
+                onChange={bank => {
+                  setLedgerBankAccountId(bank ? bank.id : '');
+                  setSelectedBankCache(bank);
+                }}
+              />
+            </div>
+            <div className="sm:col-span-2 lg:col-span-2 flex items-center gap-2">
+              <button
+                type="button"
+                disabled={isLedgerSearching}
+                onClick={handleLedgerSearch}
+                className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 bg-amber-500 hover:bg-amber-600 disabled:opacity-60 text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+              >
+                {isLedgerSearching ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Search className="w-3.5 h-3.5" />
+                )}
+                Search
+              </button>
+              {hasLedgerFilters && (
+                <button
+                  type="button"
+                  onClick={handleClearLedgerFilters}
+                  title="Clear filters"
+                  className="inline-flex items-center justify-center gap-1 px-2.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded-lg transition-colors cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span className="lg:hidden xl:inline">Clear</span>
+                </button>
+              )}
             </div>
           </div>
 
@@ -1082,8 +1221,21 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
               {/* Mobile Stacked Cards (< md) */}
               <div className="md:hidden divide-y divide-slate-100 border border-slate-200 rounded-lg">
                 {ledgerResult.rows.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-500">
-                    No posted transactions in this account for the selected period.
+                  <div className="p-6 text-center text-xs text-slate-500 space-y-2">
+                    <p>
+                      {hasLedgerFilters
+                        ? 'No posted transactions in this account match the selected filters.'
+                        : 'No posted transactions in this account for the selected period.'}
+                    </p>
+                    {hasLedgerFilters && (
+                      <button
+                        type="button"
+                        onClick={handleClearLedgerFilters}
+                        className="text-amber-700 hover:text-amber-800 font-semibold cursor-pointer"
+                      >
+                        Clear all filters
+                      </button>
+                    )}
                   </div>
                 ) : (
                   ledgerResult.rows.map(r => (
@@ -1093,9 +1245,9 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
                         <span className="font-mono text-slate-500">{formatDateIN(r.entryDate)}</span>
                       </div>
                       <div className="text-slate-700">{r.narration}</div>
-                      {(r.partyName || r.projectTitle) && (
+                      {(r.partyName || r.projectTitle || r.bankAccountName) && (
                         <div className="text-[11px] text-slate-500">
-                          {[r.partyName, r.projectTitle].filter(Boolean).join(' · ')}
+                          {[r.partyName, r.projectTitle, r.bankAccountName].filter(Boolean).join(' · ')}
                         </div>
                       )}
                       <div className="flex items-center justify-between pt-1 font-mono tabular-nums text-[11px]">
@@ -1119,7 +1271,7 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
                       <th className="py-2 px-3">Date</th>
                       <th className="py-2 px-3">Voucher #</th>
                       <th className="py-2 px-3">Particulars / Narration</th>
-                      <th className="py-2 px-3">Party / Project</th>
+                      <th className="py-2 px-3">Party / Project / Bank</th>
                       <th className="py-2 px-3 text-right">Debit (₹)</th>
                       <th className="py-2 px-3 text-right">Credit (₹)</th>
                       <th className="py-2 px-3 text-right">Running Balance</th>
@@ -1129,7 +1281,22 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
                     {ledgerResult.rows.length === 0 ? (
                       <tr>
                         <td colSpan={7} className="py-8 text-center text-slate-500">
-                          No posted transactions in this account for the selected period.
+                          <div className="space-y-1.5">
+                            <p>
+                              {hasLedgerFilters
+                                ? 'No posted transactions in this account match the selected filters.'
+                                : 'No posted transactions in this account for the selected period.'}
+                            </p>
+                            {hasLedgerFilters && (
+                              <button
+                                type="button"
+                                onClick={handleClearLedgerFilters}
+                                className="text-amber-700 hover:text-amber-800 font-semibold cursor-pointer"
+                              >
+                                Clear all filters
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ) : (
@@ -1139,7 +1306,7 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
                           <td className="py-2 px-3 font-mono font-semibold text-slate-800 whitespace-nowrap">{r.entryNumber}</td>
                           <td className="py-2 px-3 text-slate-700">{r.narration}</td>
                           <td className="py-2 px-3 text-slate-500">
-                            {[r.partyName, r.projectTitle].filter(Boolean).join(' · ') || '—'}
+                            {[r.partyName, r.projectTitle, r.bankAccountName].filter(Boolean).join(' · ') || '—'}
                           </td>
                           <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-900 whitespace-nowrap">
                             {r.debit > 0 ? formatINR(r.debit) : '—'}
