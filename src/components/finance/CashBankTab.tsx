@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   AccountingWorkspace,
   BankAccount,
@@ -14,7 +14,15 @@ import {
 } from '../../types/solar';
 import type { AppView, FinanceTab } from '../../context/AppContext';
 import { apiClient } from '../../services/apiClient';
-import { buildAccountLedger, formatINR, formatDateIN, round2, LedgerRow } from './accountingUtils';
+import {
+  buildBankRegisterLedger,
+  BankRegisterResult,
+  BankRegisterSourceMaps,
+  formatINR,
+  formatDateIN,
+  round2,
+  LedgerRow
+} from './accountingUtils';
 import { CreateMasterOptionModal } from './CreateMasterOptionModal';
 import {
   Plus,
@@ -166,8 +174,10 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
 
   // Cash Book / Register selection + Search / Filter / Sort / Pagination
   const [selectedBankId, setSelectedBankId] = useState<string>(
-    () => workspace.bankAccounts[0]?.id || ''
+    () => workspace.bankAccounts[0]?.id || 'ALL'
   );
+  const [backendBankRegister, setBackendBankRegister] = useState<BankRegisterResult | null>(null);
+  const registerReqIdRef = useRef(0);
   const [cashBookSearch, setCashBookSearch] = useState('');
   const [cashBookSourceFilter, setCashBookSourceFilter] = useState<string>('ALL');
   const [cashBookSort, setCashBookSort] = useState<'DATE_ASC' | 'DATE_DESC' | 'SOURCE_ASC' | 'AMOUNT_DESC'>('DATE_ASC');
@@ -213,17 +223,84 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
     [workspace.bankAccounts, registerTypeOptions]
   );
 
+  // Keep selectedBankId valid if the selected bank account was deleted, while preserving 'ALL'
+  useEffect(() => {
+    if (selectedBankId === 'ALL') return;
+    if (workspace.bankAccounts.length === 0) {
+      setSelectedBankId('ALL');
+    } else if (!selectedBankId || !workspace.bankAccounts.some(b => b.id === selectedBankId)) {
+      setSelectedBankId(workspace.bankAccounts[0]?.id || 'ALL');
+    }
+  }, [workspace.bankAccounts, selectedBankId]);
+
+  const isAllBanksSelected = selectedBankId === 'ALL';
   const selectedBank = useMemo(
-    () => workspace.bankAccounts.find(b => b.id === selectedBankId) || workspace.bankAccounts[0] || null,
-    [workspace.bankAccounts, selectedBankId]
+    () => (!isAllBanksSelected ? workspace.bankAccounts.find(b => b.id === selectedBankId) || null : null),
+    [workspace.bankAccounts, selectedBankId, isAllBanksSelected]
   );
 
-  const cashBookLedger = useMemo(() => {
-    if (!selectedBank) return null;
-    const coa = workspace.accounts.find(a => a.id === selectedBank.coaAccountId);
-    if (!coa) return null;
-    return buildAccountLedger(coa, workspace.journals, undefined, undefined, workspace.masterOptions);
-  }, [selectedBank, workspace.accounts, workspace.journals, workspace.masterOptions]);
+  const bankRegisterSourceMaps = useMemo<BankRegisterSourceMaps>(() => {
+    const vsiPaymentBankById = new Map<string, string>();
+    for (const vsi of vendorSalesInvoices || []) {
+      for (const p of vsi.payments || []) {
+        if (p.id && p.bankAccountId) vsiPaymentBankById.set(p.id, p.bankAccountId);
+      }
+    }
+    return {
+      paymentBankById: new Map((payments || []).filter(p => p.id && p.bankAccountId).map(p => [p.id, p.bankAccountId!])),
+      vendorPaymentBankById: new Map((workspace.vendorPayments || []).filter(vp => vp.id && vp.bankAccountId).map(vp => [vp.id, vp.bankAccountId!])),
+      expenseBankById: new Map((expenses || []).filter(ex => ex.id && ex.bankAccountId).map(ex => [ex.id, ex.bankAccountId!])),
+      vsiPaymentBankById,
+      assetPurchaseBankById: new Map(
+        (workspace.fixedAssets || [])
+          .filter(a => a.id && (a as any).paymentBankAccountId)
+          .map(a => [a.id, String((a as any).paymentBankAccountId)])
+      ),
+      salesReturnBankById: new Map((salesReturns || []).filter(sr => sr.id && sr.bankAccountId).map(sr => [sr.id, sr.bankAccountId!])),
+      purchaseReturnBankById: new Map((purchaseReturns || []).filter(pr => pr.id && pr.bankAccountId).map(pr => [pr.id, pr.bankAccountId!]))
+    };
+  }, [payments, workspace.vendorPayments, expenses, vendorSalesInvoices, workspace.fixedAssets, salesReturns, purchaseReturns]);
+
+  const localCashBookLedger = useMemo(
+    () =>
+      buildBankRegisterLedger(
+        selectedBankId,
+        workspace.bankAccounts,
+        workspace.journals,
+        workspace.bankTransfers,
+        bankRegisterSourceMaps
+      ),
+    [selectedBankId, workspace.bankAccounts, workspace.journals, workspace.bankTransfers, bankRegisterSourceMaps]
+  );
+
+  useEffect(() => {
+    if (subTab !== 'CASH_BOOK' || !selectedBankId) return;
+    const reqId = ++registerReqIdRef.current;
+    let active = true;
+    apiClient
+      .getAccountingBankRegister({ bankAccountId: selectedBankId })
+      .then(data => {
+        if (!active || registerReqIdRef.current !== reqId) return;
+        if (data && data.bankAccountId === selectedBankId) {
+          setBackendBankRegister(data);
+        }
+      })
+      .catch(() => {
+        if (!active || registerReqIdRef.current !== reqId) return;
+        setBackendBankRegister(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [subTab, selectedBankId, workspace.bankAccounts, workspace.journals, workspace.bankTransfers]);
+
+  const cashBookLedger = useMemo(
+    () =>
+      backendBankRegister && backendBankRegister.bankAccountId === selectedBankId
+        ? backendBankRegister
+        : localCashBookLedger,
+    [backendBankRegister, selectedBankId, localCashBookLedger]
+  );
 
   // Verified database lookup maps (never infer or fabricate links from descriptions)
   const sourceMaps = useMemo(() => {
@@ -556,6 +633,7 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
         row.narration.toLowerCase().includes(q) ||
         (row.partyName || '').toLowerCase().includes(q) ||
         (row.projectTitle || '').toLowerCase().includes(q) ||
+        (row.bankAccountName || '').toLowerCase().includes(q) ||
         source.sourceLabel.toLowerCase().includes(q) ||
         (source.sourceReference || '').toLowerCase().includes(q)
       );
@@ -601,10 +679,16 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
 
   const reconLedger = useMemo(() => {
     if (!reconBank) return null;
-    const coa = workspace.accounts.find(a => a.id === reconBank.coaAccountId);
-    if (!coa) return null;
-    return buildAccountLedger(coa, workspace.journals, undefined, statementDate, workspace.masterOptions);
-  }, [reconBank, workspace.accounts, workspace.journals, statementDate, workspace.masterOptions]);
+    return buildBankRegisterLedger(
+      reconBank.id,
+      workspace.bankAccounts,
+      workspace.journals,
+      workspace.bankTransfers,
+      bankRegisterSourceMaps,
+      undefined,
+      statementDate
+    );
+  }, [reconBank, workspace.bankAccounts, workspace.journals, workspace.bankTransfers, bankRegisterSourceMaps, statementDate]);
 
   const clearedLedgerBalance = useMemo(() => {
     if (!reconBank || !reconLedger) return 0;
@@ -959,16 +1043,50 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
               <p className="text-xs text-slate-500">Chronological inflows and outflows with verified payment source & running balance</p>
             </div>
             <select
-              value={selectedBank?.id || ''}
+              value={selectedBankId}
               onChange={e => setSelectedBankId(e.target.value)}
+              aria-label="Filter Cash & Bank Ledger Register by bank account"
               className="w-full sm:w-auto max-w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
             >
+              <option value="ALL">
+                All Banks & Cash Accounts — {formatINR(round2(totalCash + totalBank))}
+              </option>
               {workspace.bankAccounts.map(b => (
                 <option key={b.id} value={b.id}>
                   {b.accountName} ({resolveRegisterMeta(b.accountType, registerTypeOptions).label}) — {formatINR(b.currentBalance)}
                 </option>
               ))}
             </select>
+          </div>
+
+          {/* Register Totals & Balances Summary */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 py-3 border-y border-slate-200 text-xs">
+            <div>
+              <span className="text-slate-500 block">
+                {isAllBanksSelected ? 'Combined Opening' : `${selectedBank?.accountName || 'Account'} Opening`}
+              </span>
+              <span className="font-mono font-bold text-slate-900">
+                {formatINR(cashBookLedger?.openingBalance || 0)} {cashBookLedger?.openingOrientation || 'Dr'}
+              </span>
+            </div>
+            <div>
+              <span className="text-slate-500 block">Total Receipts (Dr)</span>
+              <span className="font-mono font-bold text-emerald-700">
+                {formatINR(cashBookLedger?.totalDebit || 0)}
+              </span>
+            </div>
+            <div>
+              <span className="text-slate-500 block">Total Payments (Cr)</span>
+              <span className="font-mono font-bold text-rose-700">
+                {formatINR(cashBookLedger?.totalCredit || 0)}
+              </span>
+            </div>
+            <div>
+              <span className="text-slate-500 block">Closing Balance</span>
+              <span className="font-mono font-bold text-slate-900">
+                {formatINR(cashBookLedger?.closingBalance || 0)} {cashBookLedger?.closingOrientation || 'Dr'}
+              </span>
+            </div>
           </div>
 
           {/* Search, Source Filter, Sort & Page Size Bar */}
@@ -1067,7 +1185,12 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
                       </span>
                     )}
                   </div>
-                  <div className="text-slate-700">{r.narration}</div>
+                  <div className="text-slate-700">
+                    {r.narration}
+                    {isAllBanksSelected && r.bankAccountName && (
+                      <span className="block text-[11px] text-slate-500 mt-0.5">{r.bankAccountName}</span>
+                    )}
+                  </div>
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                     <span className="text-slate-500">{r.partyName || '—'}</span>
                     <div className="flex items-center gap-3 font-mono tabular-nums">
@@ -1131,7 +1254,12 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
                           </span>
                         )}
                       </td>
-                      <td className="py-2 px-3 text-slate-700">{r.narration}</td>
+                      <td className="py-2 px-3 text-slate-700">
+                        {r.narration}
+                        {isAllBanksSelected && r.bankAccountName && (
+                          <span className="block text-[11px] text-slate-500 mt-0.5">{r.bankAccountName}</span>
+                        )}
+                      </td>
                       <td className="py-2 px-3 text-slate-500">{r.partyName || '—'}</td>
                       <td className="py-2 px-3 text-right font-mono tabular-nums text-emerald-700 whitespace-nowrap">
                         {r.debit > 0 ? formatINR(r.debit) : '—'}

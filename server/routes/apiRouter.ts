@@ -4440,6 +4440,27 @@ apiRouter.get('/accounting/workspace', requireFinanceViewer, async (_req: Reques
   }
 });
 
+apiRouter.get('/accounting/bank-register', requireFinanceViewer, async (req: Request, res: Response) => {
+  try {
+    const pool = getRequiredPool();
+    const bankAccountId = typeof req.query.bankAccountId === 'string' ? req.query.bankAccountId : 'ALL';
+    const startDate = typeof req.query.startDate === 'string' ? req.query.startDate : undefined;
+    const endDate = typeof req.query.endDate === 'string' ? req.query.endDate : undefined;
+    const search = typeof req.query.search === 'string' ? req.query.search : undefined;
+    const source = typeof req.query.source === 'string' ? req.query.source : undefined;
+    const data = await accountingService.getBankRegister(pool, {
+      bankAccountId,
+      startDate,
+      endDate,
+      search,
+      source
+    });
+    res.json({ success: true, data });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to fetch cash & bank register');
+  }
+});
+
 // Master Options (Account Types, Register Types, Expense Entry Types, Asset Categories)
 apiRouter.get('/accounting/master-options', requireFinanceViewer, async (req: Request, res: Response) => {
   try {

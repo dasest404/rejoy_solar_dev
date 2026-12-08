@@ -59,6 +59,7 @@ export interface JournalLine {
   partyType?: 'CUSTOMER' | 'VENDOR' | 'EMPLOYEE' | 'NONE' | string;
   partyId?: string;
   partyName?: string;
+  bankAccountId?: string;
   debit: number;
   credit: number;
 }

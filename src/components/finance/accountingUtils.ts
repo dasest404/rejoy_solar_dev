@@ -3,6 +3,7 @@ import {
   ChartAccount,
   JournalEntry,
   BankAccount,
+  BankTransfer,
   VendorBill,
   BudgetRecord,
   FixedAsset,
@@ -113,6 +114,8 @@ export interface LedgerRow {
   narration: string;
   partyName: string;
   projectTitle: string;
+  bankAccountId?: string;
+  bankAccountName?: string;
   debit: number;
   credit: number;
   runningBalance: number;
@@ -218,6 +221,327 @@ export function buildAccountLedger(
     totalCredit,
     closingBalance: Math.abs(closingSigned),
     closingOrientation
+  };
+}
+
+export interface BankRegisterSourceMaps {
+  paymentBankById?: Map<string, string>;
+  vendorPaymentBankById?: Map<string, string>;
+  expenseBankById?: Map<string, string>;
+  vsiPaymentBankById?: Map<string, string>;
+  assetPurchaseBankById?: Map<string, string>;
+  salesReturnBankById?: Map<string, string>;
+  purchaseReturnBankById?: Map<string, string>;
+}
+
+export interface BankRegisterResult {
+  bankAccountId: string;
+  bankAccount: BankAccount | null;
+  accountCount: number;
+  openingBalance: number;
+  openingOrientation: 'Dr' | 'Cr';
+  rows: LedgerRow[];
+  totalDebit: number;
+  totalCredit: number;
+  closingBalance: number;
+  closingOrientation: 'Dr' | 'Cr';
+}
+
+export function buildBankRegisterLedger(
+  selectedBankId: string,
+  bankAccounts: BankAccount[],
+  journals: JournalEntry[],
+  bankTransfers: BankTransfer[] = [],
+  sourceBankMaps?: BankRegisterSourceMaps,
+  startDate?: string,
+  endDate?: string
+): BankRegisterResult {
+  const cleanSelectedId = String(selectedBankId || '').trim();
+  const isAll = cleanSelectedId === 'ALL';
+  const allBanks = bankAccounts || [];
+  const bankById = new Map<string, BankAccount>(allBanks.map(b => [b.id, b]));
+  const targetBank = !isAll && cleanSelectedId ? bankById.get(cleanSelectedId) || null : null;
+
+  if (!isAll && !targetBank) {
+    return {
+      bankAccountId: cleanSelectedId,
+      bankAccount: null,
+      accountCount: 0,
+      openingBalance: 0,
+      openingOrientation: 'Dr',
+      rows: [],
+      totalDebit: 0,
+      totalCredit: 0,
+      closingBalance: 0,
+      closingOrientation: 'Dr'
+    };
+  }
+
+  // Only map a COA account to a bank automatically when that COA is uniquely owned by 1 bank register
+  const coaCounts = new Map<string, number>();
+  const coaFirstBank = new Map<string, string>();
+  const bankCoaSet = new Set<string>(['acc-1010', 'acc-1020']);
+  for (const b of allBanks) {
+    if (b.coaAccountId) {
+      bankCoaSet.add(b.coaAccountId);
+      coaCounts.set(b.coaAccountId, (coaCounts.get(b.coaAccountId) || 0) + 1);
+      if (!coaFirstBank.has(b.coaAccountId)) {
+        coaFirstBank.set(b.coaAccountId, b.id);
+      }
+    }
+  }
+  const coaToUniqueBankId = new Map<string, string>();
+  for (const [coaId, cnt] of coaCounts.entries()) {
+    if (cnt === 1 && coaFirstBank.has(coaId)) {
+      coaToUniqueBankId.set(coaId, coaFirstBank.get(coaId)!);
+    }
+  }
+
+  const transferById = new Map<string, BankTransfer>((bankTransfers || []).map(t => [t.id, t]));
+  const journalById = new Map<string, JournalEntry>((journals || []).map(j => [j.id, j]));
+
+  const resolveLineBankId = (j: JournalEntry, line: JournalEntry['lines'][number]): string => {
+    const explicit = String(line.bankAccountId || '').trim();
+    if (explicit) return explicit;
+
+    const refType = String(j.referenceType || '').trim().toUpperCase();
+    const refId = String(j.referenceId || '').trim();
+    if (refType === 'CUSTOMER_RECEIPT' && refId) {
+      const bid = sourceBankMaps?.paymentBankById?.get(refId);
+      if (bid) return bid;
+    } else if (refType === 'VENDOR_PAYMENT' && refId) {
+      const bid = sourceBankMaps?.vendorPaymentBankById?.get(refId);
+      if (bid) return bid;
+    } else if (refType === 'VENDOR_SALES_RECEIPT' && refId) {
+      const bid = sourceBankMaps?.vsiPaymentBankById?.get(refId);
+      if (bid) return bid;
+    } else if (refType === 'EXPENSE_PAYMENT' && refId) {
+      const bid = sourceBankMaps?.expenseBankById?.get(refId);
+      if (bid) return bid;
+    } else if (refType === 'ASSET_PURCHASE' && refId) {
+      const bid = sourceBankMaps?.assetPurchaseBankById?.get(refId);
+      if (bid) return bid;
+    } else if (refType === 'SALES_RETURN_REFUND' && refId) {
+      const bid = sourceBankMaps?.salesReturnBankById?.get(refId);
+      if (bid) return bid;
+    } else if (refType === 'PURCHASE_RETURN_REFUND' && refId) {
+      const bid = sourceBankMaps?.purchaseReturnBankById?.get(refId);
+      if (bid) return bid;
+    } else if (refType === 'CONTRA_TRANSFER' && refId) {
+      const tr = transferById.get(refId);
+      if (tr) {
+        return Number(line.debit || 0) > 0 ? tr.toAccountId : tr.fromAccountId;
+      }
+    } else if (refType === 'REVERSAL' && refId) {
+      const orig = journalById.get(refId);
+      if (orig) {
+        const matchOrigLine = (orig.lines || []).find(
+          ol =>
+            ol.accountId === line.accountId &&
+            Math.abs(round2(ol.debit) - round2(line.credit)) < 0.01 &&
+            Math.abs(round2(ol.credit) - round2(line.debit)) < 0.01
+        );
+        if (matchOrigLine) {
+          const origBank = resolveLineBankId(orig, matchOrigLine);
+          if (origBank) return origBank;
+        }
+      }
+    }
+
+    if (coaToUniqueBankId.has(line.accountId)) {
+      return coaToUniqueBankId.get(line.accountId)!;
+    }
+    return '';
+  };
+
+  interface RawMovement {
+    lineId: string;
+    journalId: string;
+    entryNumber: string;
+    entryDate: string;
+    referenceType: string;
+    referenceId: string;
+    referenceNumber: string;
+    reversedEntryId?: string | null;
+    narration: string;
+    partyName: string;
+    projectTitle: string;
+    bankAccountId: string;
+    bankAccountName: string;
+    debit: number;
+    credit: number;
+  }
+
+  const movements: RawMovement[] = [];
+  const postedContraIds = new Set<string>();
+  const posted = (journals || []).filter(j => j.status === 'POSTED' || j.status === 'REVERSED');
+
+  for (const j of posted) {
+    if (String(j.referenceType || '').trim().toUpperCase() === 'CONTRA_TRANSFER' && j.referenceId) {
+      postedContraIds.add(j.referenceId);
+    }
+    for (const line of j.lines || []) {
+      const resolvedBankId = resolveLineBankId(j, line);
+      const lineBank = resolvedBankId ? bankById.get(resolvedBankId) : undefined;
+      const isCashBankCoa =
+        bankCoaSet.has(line.accountId) ||
+        Boolean(lineBank && lineBank.coaAccountId === line.accountId);
+      if (!isCashBankCoa) continue;
+
+      if (isAll) {
+        const belongsToRegisteredBank = Boolean(resolvedBankId && bankById.has(resolvedBankId));
+        if (!belongsToRegisteredBank && !bankCoaSet.has(line.accountId)) continue;
+      } else {
+        if (!resolvedBankId || resolvedBankId !== targetBank!.id) continue;
+      }
+
+      movements.push({
+        lineId: line.id,
+        journalId: j.id,
+        entryNumber: j.entryNumber,
+        entryDate: j.entryDate,
+        referenceType: j.referenceType || '',
+        referenceId: j.referenceId || '',
+        referenceNumber: j.referenceNumber || '',
+        reversedEntryId: j.reversedEntryId || null,
+        narration: line.description || j.narration || '',
+        partyName: line.partyName || '',
+        projectTitle: line.projectTitle || '',
+        bankAccountId: resolvedBankId,
+        bankAccountName: lineBank?.accountName || '',
+        debit: round2(Number(line.debit || 0)),
+        credit: round2(Number(line.credit || 0))
+      });
+    }
+  }
+
+  // Synthesize historical same-COA contra transfers stored in solar_acc_bank_transfers without a posted journal
+  for (const tr of bankTransfers || []) {
+    if (!tr || postedContraIds.has(tr.id)) continue;
+    if (tr.journalEntryId) {
+      const linkedJe = journalById.get(tr.journalEntryId);
+      if (linkedJe && (linkedJe.status === 'POSTED' || linkedJe.status === 'REVERSED')) {
+        continue;
+      }
+    }
+    const amt = round2(Number(tr.amount || 0));
+    if (amt <= 0) continue;
+
+    const fromBank = bankById.get(tr.fromAccountId);
+    const toBank = bankById.get(tr.toAccountId);
+    const fromName = fromBank?.accountName || tr.fromAccountName || tr.fromAccountId;
+    const toName = toBank?.accountName || tr.toAccountName || tr.toAccountId;
+
+    if ((isAll && Boolean(fromBank)) || (!isAll && tr.fromAccountId === targetBank!.id)) {
+      movements.push({
+        lineId: `xfer-out-${tr.id}`,
+        journalId: tr.journalEntryId || '',
+        entryNumber: tr.transferNumber,
+        entryDate: tr.transferDate,
+        referenceType: 'CONTRA_TRANSFER',
+        referenceId: tr.id,
+        referenceNumber: tr.transferNumber,
+        reversedEntryId: null,
+        narration: `Contra Transfer Out → ${toName}${tr.notes ? ` (${tr.notes})` : ''}`,
+        partyName: toName,
+        projectTitle: '',
+        bankAccountId: tr.fromAccountId,
+        bankAccountName: fromName,
+        debit: 0,
+        credit: amt
+      });
+    }
+
+    if ((isAll && Boolean(toBank)) || (!isAll && tr.toAccountId === targetBank!.id)) {
+      movements.push({
+        lineId: `xfer-in-${tr.id}`,
+        journalId: tr.journalEntryId || '',
+        entryNumber: tr.transferNumber,
+        entryDate: tr.transferDate,
+        referenceType: 'CONTRA_TRANSFER',
+        referenceId: tr.id,
+        referenceNumber: tr.transferNumber,
+        reversedEntryId: null,
+        narration: `Contra Transfer In ← ${fromName}${tr.notes ? ` (${tr.notes})` : ''}`,
+        partyName: fromName,
+        projectTitle: '',
+        bankAccountId: tr.toAccountId,
+        bankAccountName: toName,
+        debit: amt,
+        credit: 0
+      });
+    }
+  }
+
+  movements.sort(
+    (a, b) =>
+      a.entryDate.localeCompare(b.entryDate) ||
+      a.entryNumber.localeCompare(b.entryNumber) ||
+      a.lineId.localeCompare(b.lineId)
+  );
+
+  let signedOpening = isAll
+    ? round2(allBanks.reduce((s, b) => s + Number(b.openingBalance || 0), 0))
+    : round2(Number(targetBank!.openingBalance || 0));
+  let runningSigned = signedOpening;
+  let runningInitialized = false;
+  const rows: LedgerRow[] = [];
+  let totalDebit = 0;
+  let totalCredit = 0;
+
+  for (const m of movements) {
+    const delta = round2(m.debit - m.credit);
+    if (startDate && m.entryDate < startDate) {
+      signedOpening = round2(signedOpening + delta);
+      runningSigned = signedOpening;
+      continue;
+    }
+    if (endDate && m.entryDate > endDate) {
+      continue;
+    }
+    if (!runningInitialized) {
+      runningSigned = signedOpening;
+      runningInitialized = true;
+    }
+    totalDebit = round2(totalDebit + m.debit);
+    totalCredit = round2(totalCredit + m.credit);
+    const nextSigned = round2(runningSigned + delta);
+    runningSigned = nextSigned;
+
+    rows.push({
+      lineId: m.lineId,
+      journalId: m.journalId,
+      entryNumber: m.entryNumber,
+      entryDate: m.entryDate,
+      referenceType: m.referenceType,
+      referenceId: m.referenceId,
+      referenceNumber: m.referenceNumber,
+      reversedEntryId: m.reversedEntryId,
+      narration: m.narration,
+      partyName: m.partyName,
+      projectTitle: m.projectTitle,
+      bankAccountId: m.bankAccountId,
+      bankAccountName: m.bankAccountName,
+      debit: m.debit,
+      credit: m.credit,
+      runningBalance: Math.abs(nextSigned),
+      balanceOrientation: nextSigned >= 0 ? 'Dr' : 'Cr'
+    });
+  }
+
+  const closingSigned = rows.length > 0 ? runningSigned : signedOpening;
+
+  return {
+    bankAccountId: isAll ? 'ALL' : targetBank!.id,
+    bankAccount: targetBank,
+    accountCount: isAll ? allBanks.length : 1,
+    openingBalance: Math.abs(signedOpening),
+    openingOrientation: signedOpening >= 0 ? 'Dr' : 'Cr',
+    rows,
+    totalDebit,
+    totalCredit,
+    closingBalance: Math.abs(closingSigned),
+    closingOrientation: closingSigned >= 0 ? 'Dr' : 'Cr'
   };
 }
 

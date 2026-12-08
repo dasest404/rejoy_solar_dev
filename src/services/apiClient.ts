@@ -4,6 +4,7 @@
  */
 
 import type { CustomerInvoiceBomLookupResult } from '../types/solar';
+import type { BankRegisterResult } from '../components/finance/accountingUtils';
 
 export type ApiErrorCategory = 'AUTH' | 'DB' | 'NETWORK' | 'TIMEOUT' | 'SERVER';
 
@@ -2333,6 +2334,24 @@ class ApiClient {
   async getAccountingWorkspace(): Promise<any> {
     const res = await this.request(`${this.baseUrl}/accounting/workspace`);
     const data = await this.parseJsonResponse(res, 'Failed to load Accounting & Finance workspace');
+    return data.data;
+  }
+
+  async getAccountingBankRegister(params: {
+    bankAccountId: string;
+    startDate?: string;
+    endDate?: string;
+    search?: string;
+    source?: string;
+  }): Promise<BankRegisterResult> {
+    const sp = new URLSearchParams();
+    sp.set('bankAccountId', params.bankAccountId || 'ALL');
+    if (params.startDate) sp.set('startDate', params.startDate);
+    if (params.endDate) sp.set('endDate', params.endDate);
+    if (params.search) sp.set('search', params.search);
+    if (params.source) sp.set('source', params.source);
+    const res = await this.request(`${this.baseUrl}/accounting/bank-register?${sp.toString()}`);
+    const data = await this.parseJsonResponse(res, 'Failed to load Cash & Bank ledger register');
     return data.data;
   }
 

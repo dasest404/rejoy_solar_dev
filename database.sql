@@ -1114,11 +1114,13 @@ CREATE TABLE IF NOT EXISTS `solar_acc_journal_lines` (
   `party_type` VARCHAR(32) DEFAULT 'NONE',
   `party_id` VARCHAR(64) DEFAULT '',
   `party_name` VARCHAR(255) DEFAULT '',
+  `bank_account_id` VARCHAR(64) DEFAULT '',
   `debit` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   `credit` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
   INDEX `idx_jl_journal` (`journal_id`),
   INDEX `idx_jl_account` (`account_id`),
   INDEX `idx_jl_project` (`project_id`),
+  INDEX `idx_jl_bank` (`bank_account_id`),
   CONSTRAINT `fk_jl_journal` FOREIGN KEY (`journal_id`) REFERENCES `solar_acc_journal_entries` (`id`) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 

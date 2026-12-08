@@ -222,11 +222,13 @@ class AccountingService {
         \`party_type\` VARCHAR(32) DEFAULT 'NONE',
         \`party_id\` VARCHAR(64) DEFAULT '',
         \`party_name\` VARCHAR(255) DEFAULT '',
+        \`bank_account_id\` VARCHAR(64) DEFAULT '',
         \`debit\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         \`credit\` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         INDEX \`idx_jl_journal\` (\`journal_id\`),
         INDEX \`idx_jl_account\` (\`account_id\`),
         INDEX \`idx_jl_project\` (\`project_id\`),
+        INDEX \`idx_jl_bank\` (\`bank_account_id\`),
         CONSTRAINT \`fk_jl_journal\` FOREIGN KEY (\`journal_id\`) REFERENCES \`solar_acc_journal_entries\` (\`id\`) ON DELETE CASCADE
       ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
     `);
@@ -781,6 +783,10 @@ class AccountingService {
     await this.ensureColumnType(pool, 'solar_acc_accounts', 'account_type', 'varchar(64)', 'VARCHAR(64) NOT NULL');
     await this.ensureColumnType(pool, 'solar_acc_bank_accounts', 'account_type', 'varchar(64)', "VARCHAR(64) NOT NULL DEFAULT 'BANK'");
     await this.ensureColumnType(pool, 'solar_expenses', 'expense_type', 'varchar(64)', "VARCHAR(64) DEFAULT 'DIRECT_EXPENSE'");
+    await this.ensureTableColumns(pool, 'solar_acc_journal_lines', [
+      ['bank_account_id', "VARCHAR(64) DEFAULT ''"]
+    ]);
+    await pool.query('ALTER TABLE `solar_acc_journal_lines` ADD INDEX `idx_jl_bank` (`bank_account_id`)').catch(() => {});
 
     for (const def of DEFAULT_MASTER_OPTIONS) {
       await pool.query(
@@ -1101,6 +1107,7 @@ class AccountingService {
         partyType?: string;
         partyId?: string;
         partyName?: string;
+        bankAccountId?: string;
         debit: number;
         credit: number;
       }>;
@@ -1178,8 +1185,8 @@ class AccountingService {
       }
       await conn.query(
         `INSERT INTO \`solar_acc_journal_lines\`
-         (\`id\`, \`journal_id\`, \`line_order\`, \`account_id\`, \`account_code\`, \`account_name\`, \`description\`, \`project_id\`, \`project_title\`, \`party_type\`, \`party_id\`, \`party_name\`, \`debit\`, \`credit\`)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (\`id\`, \`journal_id\`, \`line_order\`, \`account_id\`, \`account_code\`, \`account_name\`, \`description\`, \`project_id\`, \`project_title\`, \`party_type\`, \`party_id\`, \`party_name\`, \`bank_account_id\`, \`debit\`, \`credit\`)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           `jl-${Date.now()}-${order}-${Math.floor(Math.random() * 1000)}`,
           id,
@@ -1193,6 +1200,7 @@ class AccountingService {
           l.partyType || 'NONE',
           l.partyId || '',
           l.partyName || '',
+          String(l.bankAccountId || '').trim(),
           round2(l.debit),
           round2(l.credit)
         ]
@@ -1243,8 +1251,88 @@ class AccountingService {
       pool.query('SELECT * FROM `solar_acc_master_options` WHERE `is_active` = 1 ORDER BY `option_group` ASC, `is_system` DESC, `label` ASC')
     ]);
 
+    const sourceBankMaps = await this.resolveBankRegisterMaps(pool);
+    const entryMetaMap = new Map<string, { refType: string; refId: string }>();
+    for (const e of entries || []) {
+      entryMetaMap.set(e.id, {
+        refType: String(e.reference_type || '').trim().toUpperCase(),
+        refId: String(e.reference_id || '').trim()
+      });
+    }
+    const transferMap = new Map<string, any>((bankTransfers || []).map((t: any) => [t.id, t]));
+    const coaCounts = new Map<string, number>();
+    const coaFirstBank = new Map<string, string>();
+    for (const b of bankAccounts || []) {
+      if (b.coa_account_id) {
+        coaCounts.set(b.coa_account_id, (coaCounts.get(b.coa_account_id) || 0) + 1);
+        if (!coaFirstBank.has(b.coa_account_id)) coaFirstBank.set(b.coa_account_id, b.id);
+      }
+    }
+    const coaToUniqueBankId = new Map<string, string>();
+    for (const [coaId, cnt] of coaCounts.entries()) {
+      if (cnt === 1 && coaFirstBank.has(coaId)) coaToUniqueBankId.set(coaId, coaFirstBank.get(coaId)!);
+    }
+
+    const resolveLineBankAccountId = (l: any): string => {
+      const explicit = String(l.bank_account_id || '').trim();
+      if (explicit) return explicit;
+      const meta = entryMetaMap.get(l.journal_id);
+      if (meta?.refId) {
+        if (meta.refType === 'CUSTOMER_RECEIPT') {
+          const bid = sourceBankMaps.paymentBankById.get(meta.refId);
+          if (bid) return bid;
+        } else if (meta.refType === 'VENDOR_PAYMENT') {
+          const bid = sourceBankMaps.vendorPaymentBankById.get(meta.refId);
+          if (bid) return bid;
+        } else if (meta.refType === 'VENDOR_SALES_RECEIPT') {
+          const bid = sourceBankMaps.vsiPaymentBankById.get(meta.refId);
+          if (bid) return bid;
+        } else if (meta.refType === 'EXPENSE_PAYMENT') {
+          const bid = sourceBankMaps.expenseBankById.get(meta.refId);
+          if (bid) return bid;
+        } else if (meta.refType === 'ASSET_PURCHASE') {
+          const bid = sourceBankMaps.assetPurchaseBankById.get(meta.refId);
+          if (bid) return bid;
+        } else if (meta.refType === 'SALES_RETURN_REFUND') {
+          const bid = sourceBankMaps.salesReturnBankById.get(meta.refId);
+          if (bid) return bid;
+        } else if (meta.refType === 'PURCHASE_RETURN_REFUND') {
+          const bid = sourceBankMaps.purchaseReturnBankById.get(meta.refId);
+          if (bid) return bid;
+        } else if (meta.refType === 'CONTRA_TRANSFER') {
+          const tr = transferMap.get(meta.refId);
+          if (tr) return Number(l.debit || 0) > 0 ? String(tr.to_account_id || '') : String(tr.from_account_id || '');
+        }
+      }
+      if (coaToUniqueBankId.has(l.account_id)) {
+        return coaToUniqueBankId.get(l.account_id)!;
+      }
+      return '';
+    };
+
+    const rawLinesByJournal = new Map<string, any[]>();
+    for (const l of lines || []) {
+      const arr = rawLinesByJournal.get(l.journal_id) || [];
+      arr.push(l);
+      rawLinesByJournal.set(l.journal_id, arr);
+    }
+
     const linesByJournal = new Map<string, any[]>();
     for (const l of lines || []) {
+      let resolvedBankId = resolveLineBankAccountId(l);
+      if (!resolvedBankId) {
+        const meta = entryMetaMap.get(l.journal_id);
+        if (meta?.refType === 'REVERSAL' && meta.refId) {
+          const origLines = rawLinesByJournal.get(meta.refId) || [];
+          const matchOrig = origLines.find(
+            (ol: any) =>
+              ol.account_id === l.account_id &&
+              Math.abs(round2(Number(ol.debit || 0)) - round2(Number(l.credit || 0))) < 0.01 &&
+              Math.abs(round2(Number(ol.credit || 0)) - round2(Number(l.debit || 0))) < 0.01
+          );
+          if (matchOrig) resolvedBankId = resolveLineBankAccountId(matchOrig);
+        }
+      }
       const arr = linesByJournal.get(l.journal_id) || [];
       arr.push({
         id: l.id,
@@ -1259,6 +1347,7 @@ class AccountingService {
         partyType: l.party_type || 'NONE',
         partyId: l.party_id || '',
         partyName: l.party_name || '',
+        bankAccountId: resolvedBankId || undefined,
         debit: Number(l.debit) || 0,
         credit: Number(l.credit) || 0
       });
@@ -1558,6 +1647,402 @@ class AccountingService {
     };
   }
 
+  private async resolveBankRegisterMaps(poolOrConn: mysql.Pool | mysql.PoolConnection): Promise<{
+    paymentBankById: Map<string, string>;
+    vendorPaymentBankById: Map<string, string>;
+    vsiPaymentBankById: Map<string, string>;
+    expenseBankById: Map<string, string>;
+    assetPurchaseBankById: Map<string, string>;
+    salesReturnBankById: Map<string, string>;
+    purchaseReturnBankById: Map<string, string>;
+  }> {
+    const safeQuery = async (sql: string): Promise<any[]> => {
+      try {
+        const [rows]: any = await poolOrConn.query(sql);
+        return Array.isArray(rows) ? rows : [];
+      } catch {
+        return [];
+      }
+    };
+
+    const [
+      payRows,
+      vPayRows,
+      vsiPayRows,
+      expRows,
+      assetRows,
+      srRows,
+      prRows
+    ] = await Promise.all([
+      safeQuery("SELECT `id`, `bank_account_id` FROM `solar_payments` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''"),
+      safeQuery("SELECT `id`, `bank_account_id` FROM `solar_acc_vendor_payments` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''"),
+      safeQuery("SELECT `id`, `bank_account_id` FROM `solar_vendor_sales_payments` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''"),
+      safeQuery("SELECT `id`, `bank_account_id` FROM `solar_expenses` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''"),
+      safeQuery("SELECT `id`, `payment_bank_account_id` FROM `solar_acc_fixed_assets` WHERE `payment_bank_account_id` IS NOT NULL AND `payment_bank_account_id` != ''"),
+      safeQuery("SELECT `id`, `bank_account_id` FROM `solar_sales_returns` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''"),
+      safeQuery("SELECT `id`, `bank_account_id` FROM `solar_purchase_returns` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''")
+    ]);
+
+    const toMap = (rows: any[], col: string) => {
+      const m = new Map<string, string>();
+      for (const r of rows) {
+        const bid = String(r?.[col] || '').trim();
+        if (r?.id && bid) m.set(String(r.id), bid);
+      }
+      return m;
+    };
+
+    return {
+      paymentBankById: toMap(payRows, 'bank_account_id'),
+      vendorPaymentBankById: toMap(vPayRows, 'bank_account_id'),
+      vsiPaymentBankById: toMap(vsiPayRows, 'bank_account_id'),
+      expenseBankById: toMap(expRows, 'bank_account_id'),
+      assetPurchaseBankById: toMap(assetRows, 'payment_bank_account_id'),
+      salesReturnBankById: toMap(srRows, 'bank_account_id'),
+      purchaseReturnBankById: toMap(prRows, 'bank_account_id')
+    };
+  }
+
+  public async getBankRegister(
+    pool: mysql.Pool,
+    params: { bankAccountId?: string; startDate?: string; endDate?: string; search?: string; source?: string }
+  ): Promise<any> {
+    await this.ensureAccountingSchema(pool);
+
+    const requestedBankId = String(params?.bankAccountId || 'ALL').trim() || 'ALL';
+    const isAll = requestedBankId === 'ALL';
+    const startDate = params?.startDate ? (toSqlDate(params.startDate) || undefined) : undefined;
+    const endDate = params?.endDate ? (toSqlDate(params.endDate) || undefined) : undefined;
+    const searchQ = String(params?.search || '').trim().toLowerCase();
+    const sourceFilter = String(params?.source || '').trim().toUpperCase();
+
+    const [
+      [bankRows],
+      [journalRows],
+      [lineRows],
+      [transferRows],
+      sourceBankMaps
+    ]: any = await Promise.all([
+      pool.query('SELECT * FROM `solar_acc_bank_accounts` ORDER BY `is_primary` DESC, `account_type` ASC, `account_name` ASC'),
+      pool.query("SELECT * FROM `solar_acc_journal_entries` WHERE `status` IN ('POSTED', 'REVERSED') ORDER BY `entry_date` ASC, `created_at` ASC"),
+      pool.query(
+        "SELECT l.* FROM `solar_acc_journal_lines` l INNER JOIN `solar_acc_journal_entries` j ON j.`id` = l.`journal_id` WHERE j.`status` IN ('POSTED', 'REVERSED') ORDER BY l.`line_order` ASC"
+      ),
+      pool.query('SELECT * FROM `solar_acc_bank_transfers` ORDER BY `transfer_date` ASC, `created_at` ASC'),
+      this.resolveBankRegisterMaps(pool)
+    ]);
+
+    const mappedBanks = (bankRows || []).map((b: any) => ({
+      id: b.id,
+      accountName: b.account_name,
+      accountType: b.account_type,
+      bankName: b.bank_name || '',
+      accountNumber: b.account_number || '',
+      ifscCode: b.ifsc_code || '',
+      branch: b.branch || '',
+      coaAccountId: b.coa_account_id || '',
+      openingBalance: Number(b.opening_balance) || 0,
+      currentBalance: Number(b.current_balance) || 0,
+      isPrimary: Boolean(b.is_primary),
+      isActive: b.is_active !== 0,
+      createdAt: b.created_at,
+      updatedAt: b.updated_at
+    }));
+
+    const bankById = new Map<string, any>(mappedBanks.map((b: any) => [b.id, b]));
+    const targetBank = !isAll ? bankById.get(requestedBankId) || null : null;
+
+    if (!isAll && !targetBank) {
+      return {
+        bankAccountId: requestedBankId,
+        bankAccount: null,
+        accountCount: 0,
+        openingBalance: 0,
+        openingOrientation: 'Dr',
+        rows: [],
+        totalDebit: 0,
+        totalCredit: 0,
+        closingBalance: 0,
+        closingOrientation: 'Dr'
+      };
+    }
+
+    const coaCounts = new Map<string, number>();
+    const coaFirstBank = new Map<string, string>();
+    const bankCoaSet = new Set<string>(['acc-1010', 'acc-1020']);
+    for (const b of mappedBanks) {
+      if (b.coaAccountId) {
+        bankCoaSet.add(b.coaAccountId);
+        coaCounts.set(b.coaAccountId, (coaCounts.get(b.coaAccountId) || 0) + 1);
+        if (!coaFirstBank.has(b.coaAccountId)) coaFirstBank.set(b.coaAccountId, b.id);
+      }
+    }
+    const coaToUniqueBankId = new Map<string, string>();
+    for (const [coaId, cnt] of coaCounts.entries()) {
+      if (cnt === 1 && coaFirstBank.has(coaId)) {
+        coaToUniqueBankId.set(coaId, coaFirstBank.get(coaId)!);
+      }
+    }
+
+    const transferById = new Map<string, any>((transferRows || []).map((t: any) => [t.id, t]));
+    const journalById = new Map<string, any>();
+    for (const e of journalRows || []) {
+      journalById.set(e.id, e);
+    }
+    const linesByJournal = new Map<string, any[]>();
+    for (const l of lineRows || []) {
+      const arr = linesByJournal.get(l.journal_id) || [];
+      arr.push(l);
+      linesByJournal.set(l.journal_id, arr);
+    }
+
+    const resolveLineBankId = (je: any, line: any): string => {
+      const explicit = String(line.bank_account_id || '').trim();
+      if (explicit) return explicit;
+      const refType = String(je.reference_type || '').trim().toUpperCase();
+      const refId = String(je.reference_id || '').trim();
+
+      if (refType === 'CUSTOMER_RECEIPT' && refId) {
+        const bid = sourceBankMaps.paymentBankById.get(refId);
+        if (bid) return bid;
+      } else if (refType === 'VENDOR_PAYMENT' && refId) {
+        const bid = sourceBankMaps.vendorPaymentBankById.get(refId);
+        if (bid) return bid;
+      } else if (refType === 'VENDOR_SALES_RECEIPT' && refId) {
+        const bid = sourceBankMaps.vsiPaymentBankById.get(refId);
+        if (bid) return bid;
+      } else if (refType === 'EXPENSE_PAYMENT' && refId) {
+        const bid = sourceBankMaps.expenseBankById.get(refId);
+        if (bid) return bid;
+      } else if (refType === 'ASSET_PURCHASE' && refId) {
+        const bid = sourceBankMaps.assetPurchaseBankById.get(refId);
+        if (bid) return bid;
+      } else if (refType === 'SALES_RETURN_REFUND' && refId) {
+        const bid = sourceBankMaps.salesReturnBankById.get(refId);
+        if (bid) return bid;
+      } else if (refType === 'PURCHASE_RETURN_REFUND' && refId) {
+        const bid = sourceBankMaps.purchaseReturnBankById.get(refId);
+        if (bid) return bid;
+      } else if (refType === 'CONTRA_TRANSFER' && refId) {
+        const tr = transferById.get(refId);
+        if (tr) return Number(line.debit || 0) > 0 ? String(tr.to_account_id || '') : String(tr.from_account_id || '');
+      } else if (refType === 'REVERSAL' && refId) {
+        const orig = journalById.get(refId);
+        if (orig) {
+          const origLines = linesByJournal.get(orig.id) || [];
+          const matchOrig = origLines.find(
+            (ol: any) =>
+              ol.account_id === line.account_id &&
+              Math.abs(round2(Number(ol.debit || 0)) - round2(Number(line.credit || 0))) < 0.01 &&
+              Math.abs(round2(Number(ol.credit || 0)) - round2(Number(line.debit || 0))) < 0.01
+          );
+          if (matchOrig) {
+            const origBank = resolveLineBankId(orig, matchOrig);
+            if (origBank) return origBank;
+          }
+        }
+      }
+
+      if (coaToUniqueBankId.has(line.account_id)) {
+        return coaToUniqueBankId.get(line.account_id)!;
+      }
+      return '';
+    };
+
+    const movements: Array<{
+      lineId: string;
+      journalId: string;
+      entryNumber: string;
+      entryDate: string;
+      referenceType: string;
+      referenceId: string;
+      referenceNumber: string;
+      reversedEntryId: string | null;
+      narration: string;
+      partyName: string;
+      projectTitle: string;
+      bankAccountId: string;
+      bankAccountName: string;
+      debit: number;
+      credit: number;
+    }> = [];
+
+    const postedContraIds = new Set<string>();
+    for (const je of journalRows || []) {
+      const refType = String(je.reference_type || '').trim().toUpperCase();
+      if (refType === 'CONTRA_TRANSFER' && je.reference_id) {
+        postedContraIds.add(je.reference_id);
+      }
+      const entryDate = toSqlDate(je.entry_date) || '';
+      for (const line of linesByJournal.get(je.id) || []) {
+        const resolvedBankId = resolveLineBankId(je, line);
+        const lineBank = resolvedBankId ? bankById.get(resolvedBankId) : undefined;
+        const isCashBankCoa = bankCoaSet.has(line.account_id) || Boolean(lineBank && lineBank.coaAccountId === line.account_id);
+        if (!isCashBankCoa) continue;
+
+        if (isAll) {
+          const belongsToRegisteredBank = Boolean(resolvedBankId && bankById.has(resolvedBankId));
+          if (!belongsToRegisteredBank && !bankCoaSet.has(line.account_id)) continue;
+        } else {
+          if (!resolvedBankId || resolvedBankId !== targetBank.id) continue;
+        }
+
+        movements.push({
+          lineId: line.id,
+          journalId: je.id,
+          entryNumber: je.entry_number,
+          entryDate,
+          referenceType: je.reference_type || '',
+          referenceId: je.reference_id || '',
+          referenceNumber: je.reference_number || '',
+          reversedEntryId: je.reversed_entry_id || null,
+          narration: line.description || je.narration || '',
+          partyName: line.party_name || '',
+          projectTitle: line.project_title || '',
+          bankAccountId: resolvedBankId,
+          bankAccountName: lineBank?.accountName || '',
+          debit: round2(Number(line.debit || 0)),
+          credit: round2(Number(line.credit || 0))
+        });
+      }
+    }
+
+    for (const tr of transferRows || []) {
+      if (!tr || postedContraIds.has(tr.id)) continue;
+      if (tr.journal_entry_id && journalById.has(tr.journal_entry_id)) continue;
+      const amt = round2(Number(tr.amount || 0));
+      if (amt <= 0) continue;
+
+      const fromBank = bankById.get(tr.from_account_id);
+      const toBank = bankById.get(tr.to_account_id);
+      const fromName = fromBank?.accountName || tr.from_account_id;
+      const toName = toBank?.accountName || tr.to_account_id;
+      const trDate = toSqlDate(tr.transfer_date) || '';
+
+      if ((isAll && Boolean(fromBank)) || (!isAll && tr.from_account_id === targetBank.id)) {
+        movements.push({
+          lineId: `xfer-out-${tr.id}`,
+          journalId: tr.journal_entry_id || '',
+          entryNumber: tr.transfer_number,
+          entryDate: trDate,
+          referenceType: 'CONTRA_TRANSFER',
+          referenceId: tr.id,
+          referenceNumber: tr.transfer_number,
+          reversedEntryId: null,
+          narration: `Contra Transfer Out → ${toName}${tr.notes ? ` (${tr.notes})` : ''}`,
+          partyName: toName,
+          projectTitle: '',
+          bankAccountId: tr.from_account_id,
+          bankAccountName: fromName,
+          debit: 0,
+          credit: amt
+        });
+      }
+
+      if ((isAll && Boolean(toBank)) || (!isAll && tr.to_account_id === targetBank.id)) {
+        movements.push({
+          lineId: `xfer-in-${tr.id}`,
+          journalId: tr.journal_entry_id || '',
+          entryNumber: tr.transfer_number,
+          entryDate: trDate,
+          referenceType: 'CONTRA_TRANSFER',
+          referenceId: tr.id,
+          referenceNumber: tr.transfer_number,
+          reversedEntryId: null,
+          narration: `Contra Transfer In ← ${fromName}${tr.notes ? ` (${tr.notes})` : ''}`,
+          partyName: fromName,
+          projectTitle: '',
+          bankAccountId: tr.to_account_id,
+          bankAccountName: toName,
+          debit: amt,
+          credit: 0
+        });
+      }
+    }
+
+    movements.sort(
+      (a, b) =>
+        a.entryDate.localeCompare(b.entryDate) ||
+        a.entryNumber.localeCompare(b.entryNumber) ||
+        a.lineId.localeCompare(b.lineId)
+    );
+
+    let signedOpening = isAll
+      ? round2(mappedBanks.reduce((s: number, b: any) => s + Number(b.openingBalance || 0), 0))
+      : round2(Number(targetBank.openingBalance || 0));
+    let runningSigned = signedOpening;
+    let runningInitialized = false;
+    const allRows: any[] = [];
+    let totalDebit = 0;
+    let totalCredit = 0;
+
+    for (const m of movements) {
+      const delta = round2(m.debit - m.credit);
+      if (startDate && m.entryDate < startDate) {
+        signedOpening = round2(signedOpening + delta);
+        runningSigned = signedOpening;
+        continue;
+      }
+      if (endDate && m.entryDate > endDate) {
+        continue;
+      }
+      if (!runningInitialized) {
+        runningSigned = signedOpening;
+        runningInitialized = true;
+      }
+      totalDebit = round2(totalDebit + m.debit);
+      totalCredit = round2(totalCredit + m.credit);
+      const nextSigned = round2(runningSigned + delta);
+      runningSigned = nextSigned;
+
+      allRows.push({
+        lineId: m.lineId,
+        journalId: m.journalId,
+        entryNumber: m.entryNumber,
+        entryDate: m.entryDate,
+        referenceType: m.referenceType,
+        referenceId: m.referenceId,
+        referenceNumber: m.referenceNumber,
+        reversedEntryId: m.reversedEntryId,
+        narration: m.narration,
+        partyName: m.partyName,
+        projectTitle: m.projectTitle,
+        bankAccountId: m.bankAccountId,
+        bankAccountName: m.bankAccountName,
+        debit: m.debit,
+        credit: m.credit,
+        runningBalance: Math.abs(nextSigned),
+        balanceOrientation: nextSigned >= 0 ? 'Dr' : 'Cr'
+      });
+    }
+
+    const closingSigned = allRows.length > 0 ? runningSigned : signedOpening;
+
+    const filteredRows = allRows.filter((r: any) => {
+      if (sourceFilter && sourceFilter !== 'ALL' && String(r.referenceType || '').toUpperCase() !== sourceFilter) {
+        return false;
+      }
+      if (searchQ) {
+        const hay = `${r.entryNumber} ${r.narration} ${r.partyName} ${r.projectTitle} ${r.referenceNumber} ${r.bankAccountName}`.toLowerCase();
+        if (!hay.includes(searchQ)) return false;
+      }
+      return true;
+    });
+
+    return {
+      bankAccountId: isAll ? 'ALL' : targetBank.id,
+      bankAccount: targetBank,
+      accountCount: isAll ? mappedBanks.length : 1,
+      openingBalance: Math.abs(signedOpening),
+      openingOrientation: signedOpening >= 0 ? 'Dr' : 'Cr',
+      rows: filteredRows,
+      totalDebit,
+      totalCredit,
+      closingBalance: Math.abs(closingSigned),
+      closingOrientation: closingSigned >= 0 ? 'Dr' : 'Cr'
+    };
+  }
+
   public async saveAccount(pool: mysql.Pool, data: any, actor: any): Promise<any> {
     await this.ensureAccountingSchema(pool);
     const code = String(data.code || '').trim();
@@ -1798,6 +2283,7 @@ class AccountingService {
         partyType: l.party_type || 'NONE',
         partyId: l.party_id || '',
         partyName: l.party_name || '',
+        bankAccountId: l.bank_account_id || '',
         debit: Number(l.credit) || 0,
         credit: Number(l.debit) || 0
       }));
@@ -1990,6 +2476,7 @@ class AccountingService {
                 partyType: 'CUSTOMER',
                 partyId: customerId,
                 partyName: customerName,
+                bankAccountId: resolvedBankId,
                 debit: amount,
                 credit: 0
               },
@@ -2383,6 +2870,7 @@ class AccountingService {
           partyType: 'VENDOR',
           partyId: bill.vendor_id,
           partyName: bill.vendor_name,
+          bankAccountId: bank.id,
           debit: 0,
           credit: netPaid
         }
@@ -2703,25 +3191,22 @@ class AccountingService {
       const fromCoa = fromAcc.coa_account_id || (fromIsCash ? 'acc-1010' : 'acc-1020');
       const toCoa = toAcc.coa_account_id || (toIsCash ? 'acc-1010' : 'acc-1020');
 
-      let journalEntryId = '';
-      if (fromCoa !== toCoa) {
-        journalEntryId = await this.insertAndPostJournalTx(
-          conn,
-          {
-            entryDate: transferDate,
-            referenceType: 'CONTRA_TRANSFER',
-            referenceId: id,
-            referenceNumber: transferNumber,
-            narration: `Contra Transfer ${transferNumber}: ${fromAcc.account_name} -> ${toAcc.account_name}`,
-            status: 'POSTED',
-            lines: [
-              { accountId: toCoa, description: `Transfer in from ${fromAcc.account_name}`, debit: amount, credit: 0 },
-              { accountId: fromCoa, description: `Transfer out to ${toAcc.account_name}`, debit: 0, credit: amount }
-            ]
-          },
-          actor
-        );
-      }
+      const journalEntryId = await this.insertAndPostJournalTx(
+        conn,
+        {
+          entryDate: transferDate,
+          referenceType: 'CONTRA_TRANSFER',
+          referenceId: id,
+          referenceNumber: transferNumber,
+          narration: `Contra Transfer ${transferNumber}: ${fromAcc.account_name} -> ${toAcc.account_name}`,
+          status: 'POSTED',
+          lines: [
+            { accountId: toCoa, description: `Transfer in from ${fromAcc.account_name}`, bankAccountId: toAcc.id, debit: amount, credit: 0 },
+            { accountId: fromCoa, description: `Transfer out to ${toAcc.account_name}`, bankAccountId: fromAcc.id, debit: 0, credit: amount }
+          ]
+        },
+        actor
+      );
 
       await conn.query(
         'UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?',
@@ -3018,6 +3503,7 @@ class AccountingService {
         accountId: bankCoaId,
         description: `Disbursed via ${bank.account_name}`,
         projectId: exp.project_id || '',
+        bankAccountId: bank.id,
         debit: 0,
         credit: amount
       });
@@ -3089,7 +3575,7 @@ class AccountingService {
           status: 'POSTED',
           lines: [
             { accountId: settings.default_tds_account_id || 'acc-2150', description: `TDS Sec ${tds.section} remittance`, debit: amount, credit: 0 },
-            { accountId: bankCoaId, description: `Challan ${payload.challanNo || ''} via ${bank.account_name}`, debit: 0, credit: amount }
+            { accountId: bankCoaId, description: `Challan ${payload.challanNo || ''} via ${bank.account_name}`, bankAccountId: bank.id, debit: 0, credit: amount }
           ]
         },
         actor
@@ -3210,7 +3696,7 @@ class AccountingService {
             status: 'POSTED',
             lines: [
               { accountId: assetAccountId, description: `Asset Acquisition: ${data.name}`, debit: purchaseCost, credit: 0 },
-              { accountId: bankCoa, description: `Paid via ${bank.account_name}`, debit: 0, credit: purchaseCost }
+              { accountId: bankCoa, description: `Paid via ${bank.account_name}`, bankAccountId: bank.id, debit: 0, credit: purchaseCost }
             ]
           },
           actor
@@ -3405,7 +3891,7 @@ class AccountingService {
         const bank = bankRows?.[0];
         if (!bank) throw new Error('Valid bank account required to receive disposal proceeds.');
         const bankCoa = bank.coa_account_id || settings.default_bank_account_id || 'acc-1020';
-        lines.push({ accountId: bankCoa, description: `Disposal proceeds for ${asset.asset_code}`, debit: proceeds, credit: 0 });
+        lines.push({ accountId: bankCoa, description: `Disposal proceeds for ${asset.asset_code}`, bankAccountId: bank.id, debit: proceeds, credit: 0 });
         await conn.query('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?', [proceeds, bank.id]);
       }
 
@@ -3664,7 +4150,7 @@ class AccountingService {
               narration: `Receipt ${p.receipt_number} from ${p.customer_name}`,
               status: 'POSTED',
               lines: [
-                { accountId: bankCoa, description: p.payment_mode || 'Receipt', projectId: p.project_id || '', partyType: 'CUSTOMER', partyId: p.customer_id || '', partyName: p.customer_name, debit: amt, credit: 0 },
+                { accountId: bankCoa, description: p.payment_mode || 'Receipt', projectId: p.project_id || '', partyType: 'CUSTOMER', partyId: p.customer_id || '', partyName: p.customer_name, bankAccountId: p.bank_account_id || '', debit: amt, credit: 0 },
                 { accountId: settings.default_ar_account_id || 'acc-1100', description: p.milestone || 'Customer Receipt', projectId: p.project_id || '', partyType: 'CUSTOMER', partyId: p.customer_id || '', partyName: p.customer_name, debit: 0, credit: amt }
               ]
             },
@@ -3709,7 +4195,7 @@ class AccountingService {
               narration: `Vendor Sales Receipt from ${vp.vendor_name || vp.vendor_id || 'Vendor'} against ${vp.invoice_number || vp.invoice_id}`,
               status: 'POSTED',
               lines: [
-                { accountId: bankCoa, description: vp.payment_mode || 'Vendor Sales Receipt', partyType: 'VENDOR', partyId: vp.vendor_id || '', partyName: vp.vendor_name || '', debit: amt, credit: 0 },
+                { accountId: bankCoa, description: vp.payment_mode || 'Vendor Sales Receipt', partyType: 'VENDOR', partyId: vp.vendor_id || '', partyName: vp.vendor_name || '', bankAccountId: vp.bank_account_id || '', debit: amt, credit: 0 },
                 { accountId: settings.default_ar_account_id || 'acc-1100', description: `Receivable settlement - ${vp.invoice_number || vp.invoice_id || ''}`, partyType: 'VENDOR', partyId: vp.vendor_id || '', partyName: vp.vendor_name || '', debit: 0, credit: amt }
               ]
             },
@@ -3754,7 +4240,7 @@ class AccountingService {
               status: 'POSTED',
               lines: [
                 { accountId: ex.expense_account_id || settings.default_cogs_account_id || 'acc-5040', description: ex.category, projectId: ex.project_id || '', partyType: 'VENDOR', partyName: ex.vendor_name, debit: amt, credit: 0 },
-                { accountId: bankCoa, description: ex.payment_mode || 'Bank Payment', projectId: ex.project_id || '', debit: 0, credit: amt }
+                { accountId: bankCoa, description: ex.payment_mode || 'Bank Payment', projectId: ex.project_id || '', bankAccountId: ex.bank_account_id || '', debit: 0, credit: amt }
               ]
             },
             actor
@@ -4377,6 +4863,7 @@ class AccountingService {
               partyType: 'CUSTOMER',
               partyId: inv.customer_id || '',
               partyName: inv.customer_name || '',
+              bankAccountId: bank.id,
               debit: amount,
               credit: 0
             },
@@ -4535,6 +5022,7 @@ class AccountingService {
               partyType: 'VENDOR',
               partyId: inv.vendor_id || '',
               partyName: inv.vendor_name || '',
+              bankAccountId: bank.id,
               debit: amount,
               credit: 0
             },
@@ -4684,6 +5172,7 @@ class AccountingService {
           partyType: 'VENDOR',
           partyId: po.vendor_id || '',
           partyName: po.vendor_name || '',
+          bankAccountId: bank.id,
           debit: 0,
           credit: netPaid
         }
@@ -5353,6 +5842,7 @@ class AccountingService {
                 partyType: targetType === 'VENDOR_INVOICE' ? 'VENDOR' : 'CUSTOMER',
                 partyId,
                 partyName,
+                bankAccountId: bank.id,
                 debit: 0,
                 credit: refundAmount
               }
@@ -5995,6 +6485,7 @@ class AccountingService {
                 partyType: 'VENDOR',
                 partyId: po.vendor_id || '',
                 partyName: po.vendor_name || '',
+                bankAccountId: bank.id,
                 debit: refundAmount,
                 credit: 0
               },

@@ -344,11 +344,13 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
         `party_type` VARCHAR(32) DEFAULT 'NONE',
         `party_id` VARCHAR(64) DEFAULT '',
         `party_name` VARCHAR(255) DEFAULT '',
+        `bank_account_id` VARCHAR(64) DEFAULT '',
         `debit` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         `credit` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
         INDEX `idx_jl_journal` (`journal_id`),
         INDEX `idx_jl_account` (`account_id`),
         INDEX `idx_jl_project` (`project_id`),
+        INDEX `idx_jl_bank` (`bank_account_id`),
         CONSTRAINT `fk_jl_journal` FOREIGN KEY (`journal_id`) REFERENCES `solar_acc_journal_entries` (`id`) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
 
@@ -595,6 +597,11 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
         INDEX `idx_acc_audit_module` (`module`),
         INDEX `idx_acc_audit_created` (`created_at`)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+
+    accEnsureTableColumnsPhp($pdo, 'solar_acc_journal_lines', [
+        'bank_account_id' => "VARCHAR(64) DEFAULT ''"
+    ]);
+    try { $pdo->exec('ALTER TABLE `solar_acc_journal_lines` ADD INDEX `idx_jl_bank` (`bank_account_id`)'); } catch (Exception $e) {}
 
     accEnsureTableColumnsPhp($pdo, 'solar_acc_fixed_assets', [
         'payment_bank_account_id' => "VARCHAR(64) DEFAULT ''"
@@ -1033,7 +1040,7 @@ function accInsertJournalTxPhp($pdo, $params, $actor) {
         $actor['name'] ?? 'Admin'
     ]);
 
-    $lStmt = $pdo->prepare("INSERT INTO `solar_acc_journal_lines` (`id`,`journal_id`,`line_order`,`account_id`,`account_code`,`account_name`,`description`,`project_id`,`project_title`,`party_type`,`party_id`,`party_name`,`debit`,`credit`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+    $lStmt = $pdo->prepare("INSERT INTO `solar_acc_journal_lines` (`id`,`journal_id`,`line_order`,`account_id`,`account_code`,`account_name`,`description`,`project_id`,`project_title`,`party_type`,`party_id`,`party_name`,`bank_account_id`,`debit`,`credit`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
     $ord = 1;
     foreach ($lines as $l) {
         if (!isset($accMap[$l['accountId']])) throw new Exception('Invalid account ID: ' . $l['accountId']);
@@ -1043,11 +1050,38 @@ function accInsertJournalTxPhp($pdo, $params, $actor) {
             $id, $ord++, $l['accountId'], $meta['code'], $meta['name'],
             $l['description'] ?? '', $l['projectId'] ?? '', $l['projectTitle'] ?? '',
             $l['partyType'] ?? 'NONE', $l['partyId'] ?? '', $l['partyName'] ?? '',
+            trim((string)($l['bankAccountId'] ?? '')),
             accRound2($l['debit'] ?? 0), accRound2($l['credit'] ?? 0)
         ]);
     }
     if ($status === 'POSTED') accRecalcBalancesPhp($pdo);
     return $id;
+}
+
+function accResolveBankRegisterMapsPhp($pdo) {
+    $safeMap = function ($sql, $col) use ($pdo) {
+        $m = [];
+        try {
+            $rows = $pdo->query($sql)->fetchAll(PDO::FETCH_ASSOC) ?: [];
+            foreach ($rows as $r) {
+                $bid = trim((string)($r[$col] ?? ''));
+                if (!empty($r['id']) && $bid !== '') {
+                    $m[(string)$r['id']] = $bid;
+                }
+            }
+        } catch (Exception $e) {}
+        return $m;
+    };
+
+    return [
+        'paymentBankById' => $safeMap("SELECT `id`, `bank_account_id` FROM `solar_payments` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''", 'bank_account_id'),
+        'vendorPaymentBankById' => $safeMap("SELECT `id`, `bank_account_id` FROM `solar_acc_vendor_payments` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''", 'bank_account_id'),
+        'vsiPaymentBankById' => $safeMap("SELECT `id`, `bank_account_id` FROM `solar_vendor_sales_payments` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''", 'bank_account_id'),
+        'expenseBankById' => $safeMap("SELECT `id`, `bank_account_id` FROM `solar_expenses` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''", 'bank_account_id'),
+        'assetPurchaseBankById' => $safeMap("SELECT `id`, `payment_bank_account_id` FROM `solar_acc_fixed_assets` WHERE `payment_bank_account_id` IS NOT NULL AND `payment_bank_account_id` != ''", 'payment_bank_account_id'),
+        'salesReturnBankById' => $safeMap("SELECT `id`, `bank_account_id` FROM `solar_sales_returns` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''", 'bank_account_id'),
+        'purchaseReturnBankById' => $safeMap("SELECT `id`, `bank_account_id` FROM `solar_purchase_returns` WHERE `bank_account_id` IS NOT NULL AND `bank_account_id` != ''", 'bank_account_id'),
+    ];
 }
 
 function accGetWorkspacePhp($pdo) {
@@ -1068,15 +1102,89 @@ function accGetWorkspacePhp($pdo) {
     $audits = $pdo->query('SELECT * FROM `solar_acc_audit_logs` ORDER BY `created_at` DESC LIMIT 200')->fetchAll(PDO::FETCH_ASSOC) ?: [];
     $masterOptionsRows = $pdo->query('SELECT * FROM `solar_acc_master_options` WHERE `is_active` = 1 ORDER BY `option_group` ASC, `is_system` DESC, `label` ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
+    $sourceBankMaps = accResolveBankRegisterMapsPhp($pdo);
+    $entryMetaMap = [];
+    foreach ($entries as $e) {
+        $entryMetaMap[$e['id']] = [
+            'refType' => strtoupper(trim((string)($e['reference_type'] ?? ''))),
+            'refId' => trim((string)($e['reference_id'] ?? ''))
+        ];
+    }
+    $transferMap = [];
+    foreach ($transfers as $t) $transferMap[$t['id']] = $t;
+    $coaCounts = [];
+    $coaFirstBank = [];
+    foreach ($banks as $b) {
+        $coaId = trim((string)($b['coa_account_id'] ?? ''));
+        if ($coaId !== '') {
+            $coaCounts[$coaId] = ($coaCounts[$coaId] ?? 0) + 1;
+            if (!isset($coaFirstBank[$coaId])) $coaFirstBank[$coaId] = $b['id'];
+        }
+    }
+    $coaToUniqueBankId = [];
+    foreach ($coaCounts as $coaId => $cnt) {
+        if ($cnt === 1 && isset($coaFirstBank[$coaId])) $coaToUniqueBankId[$coaId] = $coaFirstBank[$coaId];
+    }
+
+    $resolveLineBank = function ($l) use ($entryMetaMap, $sourceBankMaps, $transferMap, $coaToUniqueBankId) {
+        $explicit = trim((string)($l['bank_account_id'] ?? ''));
+        if ($explicit !== '') return $explicit;
+        $meta = $entryMetaMap[$l['journal_id']] ?? null;
+        if ($meta && $meta['refId'] !== '') {
+            $rt = $meta['refType'];
+            $ri = $meta['refId'];
+            if ($rt === 'CUSTOMER_RECEIPT' && isset($sourceBankMaps['paymentBankById'][$ri])) return $sourceBankMaps['paymentBankById'][$ri];
+            if ($rt === 'VENDOR_PAYMENT' && isset($sourceBankMaps['vendorPaymentBankById'][$ri])) return $sourceBankMaps['vendorPaymentBankById'][$ri];
+            if ($rt === 'VENDOR_SALES_RECEIPT' && isset($sourceBankMaps['vsiPaymentBankById'][$ri])) return $sourceBankMaps['vsiPaymentBankById'][$ri];
+            if ($rt === 'EXPENSE_PAYMENT' && isset($sourceBankMaps['expenseBankById'][$ri])) return $sourceBankMaps['expenseBankById'][$ri];
+            if ($rt === 'ASSET_PURCHASE' && isset($sourceBankMaps['assetPurchaseBankById'][$ri])) return $sourceBankMaps['assetPurchaseBankById'][$ri];
+            if ($rt === 'SALES_RETURN_REFUND' && isset($sourceBankMaps['salesReturnBankById'][$ri])) return $sourceBankMaps['salesReturnBankById'][$ri];
+            if ($rt === 'PURCHASE_RETURN_REFUND' && isset($sourceBankMaps['purchaseReturnBankById'][$ri])) return $sourceBankMaps['purchaseReturnBankById'][$ri];
+            if ($rt === 'CONTRA_TRANSFER' && isset($transferMap[$ri])) {
+                $tr = $transferMap[$ri];
+                return floatval($l['debit'] ?? 0) > 0 ? (string)($tr['to_account_id'] ?? '') : (string)($tr['from_account_id'] ?? '');
+            }
+        }
+        $accId = (string)($l['account_id'] ?? '');
+        if (isset($coaToUniqueBankId[$accId])) return $coaToUniqueBankId[$accId];
+        return '';
+    };
+
+    $rawLinesByJ = [];
+    foreach ($lines as $l) {
+        $rawLinesByJ[$l['journal_id']][] = $l;
+    }
+
     $linesByJ = [];
     foreach ($lines as $l) {
-        $linesByJ[$l['journal_id']][] = [
+        $resolvedBankId = $resolveLineBank($l);
+        if ($resolvedBankId === '') {
+            $meta = $entryMetaMap[$l['journal_id']] ?? null;
+            if ($meta && $meta['refType'] === 'REVERSAL' && $meta['refId'] !== '') {
+                $origLines = $rawLinesByJ[$meta['refId']] ?? [];
+                foreach ($origLines as $ol) {
+                    if (
+                        $ol['account_id'] === $l['account_id'] &&
+                        abs(accRound2($ol['debit'] ?? 0) - accRound2($l['credit'] ?? 0)) < 0.01 &&
+                        abs(accRound2($ol['credit'] ?? 0) - accRound2($l['debit'] ?? 0)) < 0.01
+                    ) {
+                        $resolvedBankId = $resolveLineBank($ol);
+                        if ($resolvedBankId !== '') break;
+                    }
+                }
+            }
+        }
+        $lineItem = [
             'id' => $l['id'], 'journalId' => $l['journal_id'], 'lineOrder' => intval($l['line_order']),
             'accountId' => $l['account_id'], 'accountCode' => $l['account_code'] ?? '', 'accountName' => $l['account_name'] ?? '',
             'description' => $l['description'] ?? '', 'projectId' => $l['project_id'] ?? '', 'projectTitle' => $l['project_title'] ?? '',
             'partyType' => $l['party_type'] ?? 'NONE', 'partyId' => $l['party_id'] ?? '', 'partyName' => $l['party_name'] ?? '',
             'debit' => floatval($l['debit']), 'credit' => floatval($l['credit'])
         ];
+        if ($resolvedBankId !== '') {
+            $lineItem['bankAccountId'] = $resolvedBankId;
+        }
+        $linesByJ[$l['journal_id']][] = $lineItem;
     }
     $bankNames = [];
     foreach ($banks as $b) $bankNames[$b['id']] = $b['account_name'];
@@ -1247,6 +1355,304 @@ function accGetWorkspacePhp($pdo) {
             ];
         }, $audits),
         'masterOptions' => array_map('accMapMasterOptionRowPhp', $masterOptionsRows)
+    ];
+}
+
+function accGetBankRegisterPhp($pdo, $params) {
+    ensureAccountingTablesPhp($pdo);
+    $requestedBankId = trim((string)($params['bankAccountId'] ?? 'ALL')) ?: 'ALL';
+    $isAll = ($requestedBankId === 'ALL');
+    $startDate = !empty($params['startDate']) ? (accToSqlDate($params['startDate']) ?: null) : null;
+    $endDate = !empty($params['endDate']) ? (accToSqlDate($params['endDate']) ?: null) : null;
+    $searchQ = strtolower(trim((string)($params['search'] ?? '')));
+    $sourceFilter = strtoupper(trim((string)($params['source'] ?? '')));
+
+    $bankRows = $pdo->query('SELECT * FROM `solar_acc_bank_accounts` ORDER BY `is_primary` DESC, `account_type` ASC, `account_name` ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $journalRows = $pdo->query("SELECT * FROM `solar_acc_journal_entries` WHERE `status` IN ('POSTED', 'REVERSED') ORDER BY `entry_date` ASC, `created_at` ASC")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $lineRows = $pdo->query("SELECT l.* FROM `solar_acc_journal_lines` l INNER JOIN `solar_acc_journal_entries` j ON j.`id` = l.`journal_id` WHERE j.`status` IN ('POSTED', 'REVERSED') ORDER BY l.`line_order` ASC")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $transferRows = $pdo->query('SELECT * FROM `solar_acc_bank_transfers` ORDER BY `transfer_date` ASC, `created_at` ASC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $sourceBankMaps = accResolveBankRegisterMapsPhp($pdo);
+
+    $mappedBanks = array_map(function ($b) {
+        return [
+            'id' => $b['id'],
+            'accountName' => $b['account_name'],
+            'accountType' => $b['account_type'],
+            'bankName' => $b['bank_name'] ?? '',
+            'accountNumber' => $b['account_number'] ?? '',
+            'ifscCode' => $b['ifsc_code'] ?? '',
+            'branch' => $b['branch'] ?? '',
+            'coaAccountId' => $b['coa_account_id'] ?? '',
+            'openingBalance' => floatval($b['opening_balance'] ?? 0),
+            'currentBalance' => floatval($b['current_balance'] ?? 0),
+            'isPrimary' => !empty($b['is_primary']),
+            'isActive' => intval($b['is_active'] ?? 1) !== 0,
+            'createdAt' => $b['created_at'] ?? null,
+            'updatedAt' => $b['updated_at'] ?? null
+        ];
+    }, $bankRows);
+
+    $bankById = [];
+    foreach ($mappedBanks as $b) $bankById[$b['id']] = $b;
+    $targetBank = !$isAll ? ($bankById[$requestedBankId] ?? null) : null;
+
+    if (!$isAll && !$targetBank) {
+        return [
+            'bankAccountId' => $requestedBankId,
+            'bankAccount' => null,
+            'accountCount' => 0,
+            'openingBalance' => 0,
+            'openingOrientation' => 'Dr',
+            'rows' => [],
+            'totalDebit' => 0,
+            'totalCredit' => 0,
+            'closingBalance' => 0,
+            'closingOrientation' => 'Dr'
+        ];
+    }
+
+    $coaCounts = [];
+    $coaFirstBank = [];
+    $bankCoaSet = ['acc-1010' => true, 'acc-1020' => true];
+    foreach ($mappedBanks as $b) {
+        $coaId = trim((string)($b['coaAccountId'] ?? ''));
+        if ($coaId !== '') {
+            $bankCoaSet[$coaId] = true;
+            $coaCounts[$coaId] = ($coaCounts[$coaId] ?? 0) + 1;
+            if (!isset($coaFirstBank[$coaId])) $coaFirstBank[$coaId] = $b['id'];
+        }
+    }
+    $coaToUniqueBankId = [];
+    foreach ($coaCounts as $coaId => $cnt) {
+        if ($cnt === 1 && isset($coaFirstBank[$coaId])) $coaToUniqueBankId[$coaId] = $coaFirstBank[$coaId];
+    }
+
+    $transferById = [];
+    foreach ($transferRows as $t) $transferById[$t['id']] = $t;
+    $journalById = [];
+    foreach ($journalRows as $je) $journalById[$je['id']] = $je;
+    $linesByJournal = [];
+    foreach ($lineRows as $l) $linesByJournal[$l['journal_id']][] = $l;
+
+    $resolveLineBankId = function ($je, $line) use (&$resolveLineBankId, $sourceBankMaps, $transferById, $journalById, $linesByJournal, $coaToUniqueBankId) {
+        $explicit = trim((string)($line['bank_account_id'] ?? ''));
+        if ($explicit !== '') return $explicit;
+
+        $refType = strtoupper(trim((string)($je['reference_type'] ?? '')));
+        $refId = trim((string)($je['reference_id'] ?? ''));
+
+        if ($refType === 'CUSTOMER_RECEIPT' && $refId !== '' && isset($sourceBankMaps['paymentBankById'][$refId])) {
+            return $sourceBankMaps['paymentBankById'][$refId];
+        } elseif ($refType === 'VENDOR_PAYMENT' && $refId !== '' && isset($sourceBankMaps['vendorPaymentBankById'][$refId])) {
+            return $sourceBankMaps['vendorPaymentBankById'][$refId];
+        } elseif ($refType === 'VENDOR_SALES_RECEIPT' && $refId !== '' && isset($sourceBankMaps['vsiPaymentBankById'][$refId])) {
+            return $sourceBankMaps['vsiPaymentBankById'][$refId];
+        } elseif ($refType === 'EXPENSE_PAYMENT' && $refId !== '' && isset($sourceBankMaps['expenseBankById'][$refId])) {
+            return $sourceBankMaps['expenseBankById'][$refId];
+        } elseif ($refType === 'ASSET_PURCHASE' && $refId !== '' && isset($sourceBankMaps['assetPurchaseBankById'][$refId])) {
+            return $sourceBankMaps['assetPurchaseBankById'][$refId];
+        } elseif ($refType === 'SALES_RETURN_REFUND' && $refId !== '' && isset($sourceBankMaps['salesReturnBankById'][$refId])) {
+            return $sourceBankMaps['salesReturnBankById'][$refId];
+        } elseif ($refType === 'PURCHASE_RETURN_REFUND' && $refId !== '' && isset($sourceBankMaps['purchaseReturnBankById'][$refId])) {
+            return $sourceBankMaps['purchaseReturnBankById'][$refId];
+        } elseif ($refType === 'CONTRA_TRANSFER' && $refId !== '' && isset($transferById[$refId])) {
+            $tr = $transferById[$refId];
+            return floatval($line['debit'] ?? 0) > 0 ? (string)($tr['to_account_id'] ?? '') : (string)($tr['from_account_id'] ?? '');
+        } elseif ($refType === 'REVERSAL' && $refId !== '' && isset($journalById[$refId])) {
+            $orig = $journalById[$refId];
+            $origLines = $linesByJournal[$orig['id']] ?? [];
+            foreach ($origLines as $ol) {
+                if (
+                    $ol['account_id'] === $line['account_id'] &&
+                    abs(accRound2($ol['debit'] ?? 0) - accRound2($line['credit'] ?? 0)) < 0.01 &&
+                    abs(accRound2($ol['credit'] ?? 0) - accRound2($line['debit'] ?? 0)) < 0.01
+                ) {
+                    $origBank = $resolveLineBankId($orig, $ol);
+                    if ($origBank !== '') return $origBank;
+                }
+            }
+        }
+
+        $accId = (string)($line['account_id'] ?? '');
+        if (isset($coaToUniqueBankId[$accId])) return $coaToUniqueBankId[$accId];
+        return '';
+    };
+
+    $movements = [];
+    $postedContraIds = [];
+    foreach ($journalRows as $je) {
+        $refType = strtoupper(trim((string)($je['reference_type'] ?? '')));
+        if ($refType === 'CONTRA_TRANSFER' && !empty($je['reference_id'])) {
+            $postedContraIds[$je['reference_id']] = true;
+        }
+        $entryDate = accToSqlDate($je['entry_date']) ?: '';
+        foreach ($linesByJournal[$je['id']] ?? [] as $line) {
+            $resolvedBankId = $resolveLineBankId($je, $line);
+            $lineBank = ($resolvedBankId !== '' && isset($bankById[$resolvedBankId])) ? $bankById[$resolvedBankId] : null;
+            $isCashBankCoa = isset($bankCoaSet[$line['account_id']]) || ($lineBank && $lineBank['coaAccountId'] === $line['account_id']);
+            if (!$isCashBankCoa) continue;
+
+            if ($isAll) {
+                $belongsToRegisteredBank = ($resolvedBankId !== '' && isset($bankById[$resolvedBankId]));
+                if (!$belongsToRegisteredBank && !isset($bankCoaSet[$line['account_id']])) continue;
+            } else {
+                if ($resolvedBankId === '' || $resolvedBankId !== $targetBank['id']) continue;
+            }
+
+            $movements[] = [
+                'lineId' => $line['id'],
+                'journalId' => $je['id'],
+                'entryNumber' => $je['entry_number'],
+                'entryDate' => $entryDate,
+                'referenceType' => $je['reference_type'] ?? '',
+                'referenceId' => $je['reference_id'] ?? '',
+                'referenceNumber' => $je['reference_number'] ?? '',
+                'reversedEntryId' => $je['reversed_entry_id'] ?? null,
+                'narration' => !empty($line['description']) ? $line['description'] : ($je['narration'] ?? ''),
+                'partyName' => $line['party_name'] ?? '',
+                'projectTitle' => $line['project_title'] ?? '',
+                'bankAccountId' => $resolvedBankId,
+                'bankAccountName' => $lineBank ? $lineBank['accountName'] : '',
+                'debit' => accRound2($line['debit'] ?? 0),
+                'credit' => accRound2($line['credit'] ?? 0)
+            ];
+        }
+    }
+
+    foreach ($transferRows as $tr) {
+        if (!$tr || isset($postedContraIds[$tr['id']])) continue;
+        if (!empty($tr['journal_entry_id']) && isset($journalById[$tr['journal_entry_id']])) continue;
+        $amt = accRound2($tr['amount'] ?? 0);
+        if ($amt <= 0) continue;
+
+        $fromBank = $bankById[$tr['from_account_id']] ?? null;
+        $toBank = $bankById[$tr['to_account_id']] ?? null;
+        $fromName = $fromBank ? $fromBank['accountName'] : $tr['from_account_id'];
+        $toName = $toBank ? $toBank['accountName'] : $tr['to_account_id'];
+        $trDate = accToSqlDate($tr['transfer_date']) ?: '';
+        $notesSuffix = !empty($tr['notes']) ? " ({$tr['notes']})" : '';
+
+        if (($isAll && $fromBank) || (!$isAll && $tr['from_account_id'] === $targetBank['id'])) {
+            $movements[] = [
+                'lineId' => 'xfer-out-' . $tr['id'],
+                'journalId' => $tr['journal_entry_id'] ?? '',
+                'entryNumber' => $tr['transfer_number'],
+                'entryDate' => $trDate,
+                'referenceType' => 'CONTRA_TRANSFER',
+                'referenceId' => $tr['id'],
+                'referenceNumber' => $tr['transfer_number'],
+                'reversedEntryId' => null,
+                'narration' => "Contra Transfer Out → {$toName}{$notesSuffix}",
+                'partyName' => $toName,
+                'projectTitle' => '',
+                'bankAccountId' => $tr['from_account_id'],
+                'bankAccountName' => $fromName,
+                'debit' => 0,
+                'credit' => $amt
+            ];
+        }
+
+        if (($isAll && $toBank) || (!$isAll && $tr['to_account_id'] === $targetBank['id'])) {
+            $movements[] = [
+                'lineId' => 'xfer-in-' . $tr['id'],
+                'journalId' => $tr['journal_entry_id'] ?? '',
+                'entryNumber' => $tr['transfer_number'],
+                'entryDate' => $trDate,
+                'referenceType' => 'CONTRA_TRANSFER',
+                'referenceId' => $tr['id'],
+                'referenceNumber' => $tr['transfer_number'],
+                'reversedEntryId' => null,
+                'narration' => "Contra Transfer In ← {$fromName}{$notesSuffix}",
+                'partyName' => $fromName,
+                'projectTitle' => '',
+                'bankAccountId' => $tr['to_account_id'],
+                'bankAccountName' => $toName,
+                'debit' => $amt,
+                'credit' => 0
+            ];
+        }
+    }
+
+    usort($movements, function ($a, $b) {
+        return strcmp($a['entryDate'], $b['entryDate'])
+            ?: strcmp($a['entryNumber'], $b['entryNumber'])
+            ?: strcmp($a['lineId'], $b['lineId']);
+    });
+
+    $signedOpening = 0;
+    if ($isAll) {
+        foreach ($mappedBanks as $b) $signedOpening = accRound2($signedOpening + floatval($b['openingBalance'] ?? 0));
+    } else {
+        $signedOpening = accRound2(floatval($targetBank['openingBalance'] ?? 0));
+    }
+    $runningSigned = $signedOpening;
+    $runningInitialized = false;
+    $allRows = [];
+    $totalDebit = 0;
+    $totalCredit = 0;
+
+    foreach ($movements as $m) {
+        $delta = accRound2($m['debit'] - $m['credit']);
+        if ($startDate && $m['entryDate'] < $startDate) {
+            $signedOpening = accRound2($signedOpening + $delta);
+            $runningSigned = $signedOpening;
+            continue;
+        }
+        if ($endDate && $m['entryDate'] > $endDate) continue;
+        if (!$runningInitialized) {
+            $runningSigned = $signedOpening;
+            $runningInitialized = true;
+        }
+        $totalDebit = accRound2($totalDebit + $m['debit']);
+        $totalCredit = accRound2($totalCredit + $m['credit']);
+        $nextSigned = accRound2($runningSigned + $delta);
+        $runningSigned = $nextSigned;
+
+        $allRows[] = [
+            'lineId' => $m['lineId'],
+            'journalId' => $m['journalId'],
+            'entryNumber' => $m['entryNumber'],
+            'entryDate' => $m['entryDate'],
+            'referenceType' => $m['referenceType'],
+            'referenceId' => $m['referenceId'],
+            'referenceNumber' => $m['referenceNumber'],
+            'reversedEntryId' => $m['reversedEntryId'],
+            'narration' => $m['narration'],
+            'partyName' => $m['partyName'],
+            'projectTitle' => $m['projectTitle'],
+            'bankAccountId' => $m['bankAccountId'],
+            'bankAccountName' => $m['bankAccountName'],
+            'debit' => $m['debit'],
+            'credit' => $m['credit'],
+            'runningBalance' => abs($nextSigned),
+            'balanceOrientation' => $nextSigned >= 0 ? 'Dr' : 'Cr'
+        ];
+    }
+
+    $closingSigned = !empty($allRows) ? $runningSigned : $signedOpening;
+
+    $filteredRows = array_values(array_filter($allRows, function ($r) use ($sourceFilter, $searchQ) {
+        if ($sourceFilter !== '' && $sourceFilter !== 'ALL' && strtoupper((string)($r['referenceType'] ?? '')) !== $sourceFilter) {
+            return false;
+        }
+        if ($searchQ !== '') {
+            $hay = strtolower(($r['entryNumber'] ?? '') . ' ' . ($r['narration'] ?? '') . ' ' . ($r['partyName'] ?? '') . ' ' . ($r['projectTitle'] ?? '') . ' ' . ($r['referenceNumber'] ?? '') . ' ' . ($r['bankAccountName'] ?? ''));
+            if (strpos($hay, $searchQ) === false) return false;
+        }
+        return true;
+    }));
+
+    return [
+        'bankAccountId' => $isAll ? 'ALL' : $targetBank['id'],
+        'bankAccount' => $targetBank,
+        'accountCount' => $isAll ? count($mappedBanks) : 1,
+        'openingBalance' => abs($signedOpening),
+        'openingOrientation' => $signedOpening >= 0 ? 'Dr' : 'Cr',
+        'rows' => $filteredRows,
+        'totalDebit' => $totalDebit,
+        'totalCredit' => $totalCredit,
+        'closingBalance' => abs($closingSigned),
+        'closingOrientation' => $closingSigned >= 0 ? 'Dr' : 'Cr'
     ];
 }
 
@@ -1706,6 +2112,7 @@ function accRecordSalesInvoicePaymentPhp($pdo, $invoiceId, $payload, $actor) {
                     'partyType' => 'CUSTOMER',
                     'partyId' => $inv['customer_id'] ?? '',
                     'partyName' => $inv['customer_name'] ?? '',
+                    'bankAccountId' => $bank['id'],
                     'debit' => $amt,
                     'credit' => 0
                 ],
@@ -1825,6 +2232,7 @@ function accRecordVendorSalesInvoicePaymentPhp($pdo, $invoiceId, $payload, $acto
                     'partyType' => 'VENDOR',
                     'partyId' => $inv['vendor_id'] ?? '',
                     'partyName' => $inv['vendor_name'] ?? '',
+                    'bankAccountId' => $bank['id'],
                     'debit' => $amt,
                     'credit' => 0
                 ],
@@ -1946,6 +2354,7 @@ function accRecordPurchaseOrderPaymentPhp($pdo, $poId, $payload, $actor) {
                 'partyType' => 'VENDOR',
                 'partyId' => $po['vendor_id'] ?? '',
                 'partyName' => $po['vendor_name'] ?? '',
+                'bankAccountId' => $bank['id'],
                 'debit' => 0,
                 'credit' => $netPaid
             ]
@@ -2439,7 +2848,7 @@ function accCreateSalesReturnPhp($pdo, $payload, $actor) {
                 'status' => 'POSTED',
                 'lines' => [
                     ['accountId' => $settings['default_ar_account_id'] ?? 'acc-1100', 'description' => "Customer Refund {$returnNumber} - {$partyName}", 'projectId' => $projectId, 'projectTitle' => $projectTitle, 'partyType' => $pType, 'partyId' => $partyId, 'partyName' => $partyName, 'debit' => $refundAmount, 'credit' => 0],
-                    ['accountId' => $bankCoaId, 'description' => "Refund paid via {$bank['account_name']}", 'projectId' => $projectId, 'projectTitle' => $projectTitle, 'partyType' => $pType, 'partyId' => $partyId, 'partyName' => $partyName, 'debit' => 0, 'credit' => $refundAmount]
+                    ['accountId' => $bankCoaId, 'description' => "Refund paid via {$bank['account_name']}", 'projectId' => $projectId, 'projectTitle' => $projectTitle, 'partyType' => $pType, 'partyId' => $partyId, 'partyName' => $partyName, 'bankAccountId' => $bank['id'], 'debit' => 0, 'credit' => $refundAmount]
                 ]
             ], $actor);
         }
@@ -2910,7 +3319,7 @@ function accCreatePurchaseReturnPhp($pdo, $payload, $actor) {
                 'narration' => "Vendor Refund {$returnNumber} from {$po['vendor_name']} into {$bank['account_name']}",
                 'status' => 'POSTED',
                 'lines' => [
-                    ['accountId' => $bankCoaId, 'description' => "Vendor refund received in {$bank['account_name']}", 'projectId' => $po['project_id'] ?? '', 'projectTitle' => $po['project_title'] ?? '', 'partyType' => 'VENDOR', 'partyId' => $po['vendor_id'] ?? '', 'partyName' => $po['vendor_name'] ?? '', 'debit' => $refundAmount, 'credit' => 0],
+                    ['accountId' => $bankCoaId, 'description' => "Vendor refund received in {$bank['account_name']}", 'projectId' => $po['project_id'] ?? '', 'projectTitle' => $po['project_title'] ?? '', 'partyType' => 'VENDOR', 'partyId' => $po['vendor_id'] ?? '', 'partyName' => $po['vendor_name'] ?? '', 'bankAccountId' => $bank['id'], 'debit' => $refundAmount, 'credit' => 0],
                     ['accountId' => $settings['default_ap_account_id'] ?? 'acc-2010', 'description' => "Vendor refund adjustment {$returnNumber} - {$po['vendor_name']}", 'projectId' => $po['project_id'] ?? '', 'projectTitle' => $po['project_title'] ?? '', 'partyType' => 'VENDOR', 'partyId' => $po['vendor_id'] ?? '', 'partyName' => $po['vendor_name'] ?? '', 'debit' => 0, 'credit' => $refundAmount]
                 ]
             ], $actor);
@@ -3075,6 +3484,18 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
     try {
         if ($cleanPath === '/accounting/workspace' && $method === 'GET') {
             echo json_encode(['success' => true, 'data' => accGetWorkspacePhp($pdo)]);
+            exit;
+        }
+
+        if ($cleanPath === '/accounting/bank-register' && $method === 'GET') {
+            $data = accGetBankRegisterPhp($pdo, [
+                'bankAccountId' => isset($_GET['bankAccountId']) ? (string)$_GET['bankAccountId'] : 'ALL',
+                'startDate' => isset($_GET['startDate']) ? (string)$_GET['startDate'] : '',
+                'endDate' => isset($_GET['endDate']) ? (string)$_GET['endDate'] : '',
+                'search' => isset($_GET['search']) ? (string)$_GET['search'] : '',
+                'source' => isset($_GET['source']) ? (string)$_GET['source'] : ''
+            ]);
+            echo json_encode(['success' => true, 'data' => $data]);
             exit;
         }
 
@@ -3301,6 +3722,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                         'partyType' => $l['party_type'] ?? 'NONE',
                         'partyId' => $l['party_id'] ?? '',
                         'partyName' => $l['party_name'] ?? '',
+                        'bankAccountId' => $l['bank_account_id'] ?? '',
                         'debit' => floatval($l['credit']),
                         'credit' => floatval($l['debit'])
                     ];
@@ -3453,7 +3875,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                         'entryDate' => $paidDate, 'referenceType' => 'CUSTOMER_RECEIPT', 'referenceId' => $id, 'referenceNumber' => $rcptNo,
                         'narration' => "Customer receipt {$rcptNo} from {$custName}", 'status' => 'POSTED',
                         'lines' => [
-                            ['accountId' => $bankCoa, 'description' => $body['paymentMode'] ?? 'Receipt', 'projectId' => $projId, 'partyType' => 'CUSTOMER', 'partyId' => $custId, 'partyName' => $custName, 'debit' => $amt, 'credit' => 0],
+                            ['accountId' => $bankCoa, 'description' => $body['paymentMode'] ?? 'Receipt', 'projectId' => $projId, 'partyType' => 'CUSTOMER', 'partyId' => $custId, 'partyName' => $custName, 'bankAccountId' => $selectedBankId, 'debit' => $amt, 'credit' => 0],
                             ['accountId' => $settings['default_ar_account_id'] ?? 'acc-1100', 'description' => "Receivable settlement - {$custName}", 'projectId' => $projId, 'partyType' => 'CUSTOMER', 'partyId' => $custId, 'partyName' => $custName, 'debit' => 0, 'credit' => $amt]
                         ]
                     ], $actor);
@@ -3682,7 +4104,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
 
                 $lines = [
                     ['accountId' => $settings['default_ap_account_id'] ?? 'acc-2010', 'description' => "Settlement {$bill['bill_number']}", 'projectId' => $bill['project_id'] ?? '', 'partyType' => 'VENDOR', 'partyId' => $bill['vendor_id'], 'partyName' => $bill['vendor_name'], 'debit' => $amt, 'credit' => 0],
-                    ['accountId' => $bankCoa, 'description' => "Paid via {$bank['account_name']}", 'projectId' => $bill['project_id'] ?? '', 'partyType' => 'VENDOR', 'partyId' => $bill['vendor_id'], 'partyName' => $bill['vendor_name'], 'debit' => 0, 'credit' => $net]
+                    ['accountId' => $bankCoa, 'description' => "Paid via {$bank['account_name']}", 'projectId' => $bill['project_id'] ?? '', 'partyType' => 'VENDOR', 'partyId' => $bill['vendor_id'], 'partyName' => $bill['vendor_name'], 'bankAccountId' => $bank['id'], 'debit' => 0, 'credit' => $net]
                 ];
                 if ($tds > 0) {
                     $lines[] = ['accountId' => $settings['default_tds_account_id'] ?? 'acc-2150', 'description' => "TDS deducted - {$bill['vendor_name']}", 'projectId' => $bill['project_id'] ?? '', 'partyType' => 'VENDOR', 'partyId' => $bill['vendor_id'], 'partyName' => $bill['vendor_name'], 'debit' => 0, 'credit' => $tds];
@@ -3872,10 +4294,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 $tNo = 'TRF-' . substr($tDate, 0, 4) . '-' . accRandDigits(4);
                 $fCoa = $fromAcc['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $fromAcc['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
                 $tCoa = $toAcc['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $toAcc['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
-                $jeId = '';
-                if ($fCoa !== $tCoa) {
-                    $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $tDate, 'referenceType' => 'CONTRA_TRANSFER', 'referenceId' => $id, 'referenceNumber' => $tNo, 'narration' => "Contra transfer {$fromAcc['account_name']} -> {$toAcc['account_name']}", 'status' => 'POSTED', 'lines' => [['accountId' => $tCoa, 'debit' => $amt, 'credit' => 0], ['accountId' => $fCoa, 'debit' => 0, 'credit' => $amt]]], $actor);
-                }
+                $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $tDate, 'referenceType' => 'CONTRA_TRANSFER', 'referenceId' => $id, 'referenceNumber' => $tNo, 'narration' => "Contra transfer {$fromAcc['account_name']} -> {$toAcc['account_name']}", 'status' => 'POSTED', 'lines' => [['accountId' => $tCoa, 'description' => "Transfer in from {$fromAcc['account_name']}", 'bankAccountId' => $toAcc['id'], 'debit' => $amt, 'credit' => 0], ['accountId' => $fCoa, 'description' => "Transfer out to {$toAcc['account_name']}", 'bankAccountId' => $fromAcc['id'], 'debit' => 0, 'credit' => $amt]]], $actor);
                 $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?')->execute([$amt, $fromAcc['id']]);
                 $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?')->execute([$amt, $toAcc['id']]);
                 $pdo->prepare("INSERT INTO `solar_acc_bank_transfers` (`id`,`transfer_number`,`transfer_date`,`from_account_id`,`to_account_id`,`amount`,`mode`,`reference_no`,`notes`,`journal_entry_id`,`created_by`) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
@@ -4000,7 +4419,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 $bankCoa = $bank['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $bank['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
                 $lines = [['accountId' => $exp['expense_account_id'] ?: 'acc-5040', 'description' => $exp['category'], 'projectId' => $exp['project_id'] ?? '', 'debit' => $netExp, 'credit' => 0]];
                 if ($itc) $lines[] = ['accountId' => $settings['default_input_gst_account_id'] ?? 'acc-1150', 'description' => 'Input GST Credit', 'debit' => $gst, 'credit' => 0];
-                $lines[] = ['accountId' => $bankCoa, 'description' => "Paid via {$bank['account_name']}", 'debit' => 0, 'credit' => $amt];
+                $lines[] = ['accountId' => $bankCoa, 'description' => "Paid via {$bank['account_name']}", 'projectId' => $exp['project_id'] ?? '', 'bankAccountId' => $bank['id'], 'debit' => 0, 'credit' => $amt];
                 $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $payDate, 'referenceType' => 'EXPENSE_PAYMENT', 'referenceId' => $exp['id'], 'referenceNumber' => $exp['expense_number'], 'narration' => "Expense {$exp['expense_number']} ({$exp['category']})", 'status' => 'POSTED', 'lines' => $lines], $actor);
                 $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?')->execute([$amt, $bank['id']]);
                 $actorName = $actor['name'] ?? 'Admin';
@@ -4033,7 +4452,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 if (!$bank) throw new Exception('Bank account required.');
                 $amt = accRound2(floatval($tds['tds_amount']));
                 $bankCoa = $bank['coa_account_id'] ?: 'acc-1020';
-                $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $dDate, 'referenceType' => 'TDS_CHALLAN', 'referenceId' => $id, 'referenceNumber' => $body['challanNo'] ?? $tds['source_number'], 'narration' => "TDS Challan deposit ({$tds['section']})", 'status' => 'POSTED', 'lines' => [['accountId' => $settings['default_tds_account_id'] ?? 'acc-2150', 'debit' => $amt, 'credit' => 0], ['accountId' => $bankCoa, 'debit' => 0, 'credit' => $amt]]], $actor);
+                $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $dDate, 'referenceType' => 'TDS_CHALLAN', 'referenceId' => $id, 'referenceNumber' => $body['challanNo'] ?? $tds['source_number'], 'narration' => "TDS Challan deposit ({$tds['section']})", 'status' => 'POSTED', 'lines' => [['accountId' => $settings['default_tds_account_id'] ?? 'acc-2150', 'debit' => $amt, 'credit' => 0], ['accountId' => $bankCoa, 'description' => "Challan via {$bank['account_name']}", 'bankAccountId' => $bank['id'], 'debit' => 0, 'credit' => $amt]]], $actor);
                 $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?')->execute([$amt, $bank['id']]);
                 $pdo->prepare('UPDATE `solar_acc_tds_entries` SET `status`=?,`challan_no`=?,`bsr_code`=?,`deposit_date`=? WHERE `id`=?')->execute(['DEPOSITED', $body['challanNo'] ?? '', $body['bsrCode'] ?? '', $dDate, $id]);
                 accLogAuditPhp($pdo, $actor, 'GST_TAX', 'DEPOSIT_TDS', $id, $body['challanNo'] ?? $id, "Deposited TDS Sec {$tds['section']} {$amt}");
@@ -4115,7 +4534,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                     if (!$bank) throw new Exception('Bank account not found.');
                     $payBankId = $bank['id'];
                     $bankCoa = $bank['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $bank['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
-                    $pjId = accInsertJournalTxPhp($pdo, ['entryDate' => $pDate, 'referenceType' => 'ASSET_PURCHASE', 'referenceId' => $id, 'referenceNumber' => $code, 'narration' => "Capitalization of {$code} - {$body['name']}", 'status' => 'POSTED', 'lines' => [['accountId' => $assetAcc, 'debit' => $cost, 'credit' => 0], ['accountId' => $bankCoa, 'debit' => 0, 'credit' => $cost]]], $actor);
+                    $pjId = accInsertJournalTxPhp($pdo, ['entryDate' => $pDate, 'referenceType' => 'ASSET_PURCHASE', 'referenceId' => $id, 'referenceNumber' => $code, 'narration' => "Capitalization of {$code} - {$body['name']}", 'status' => 'POSTED', 'lines' => [['accountId' => $assetAcc, 'debit' => $cost, 'credit' => 0], ['accountId' => $bankCoa, 'description' => "Paid via {$bank['account_name']}", 'bankAccountId' => $bank['id'], 'debit' => 0, 'credit' => $cost]]], $actor);
                     $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?')->execute([$cost, $bank['id']]);
                 }
 
@@ -4232,7 +4651,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                     $bs->execute([$body['bankAccountId'] ?? 'bank-main-current']);
                     $bank = $bs->fetch(PDO::FETCH_ASSOC);
                     if (!$bank) throw new Exception('Bank account required for disposal proceeds.');
-                    $lines[] = ['accountId' => $bank['coa_account_id'] ?: 'acc-1020', 'debit' => $proceeds, 'credit' => 0];
+                    $lines[] = ['accountId' => $bank['coa_account_id'] ?: 'acc-1020', 'description' => "Disposal proceeds for {$asset['asset_code']}", 'bankAccountId' => $bank['id'], 'debit' => $proceeds, 'credit' => 0];
                     $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?')->execute([$proceeds, $bank['id']]);
                 }
                 if ($accum > 0) $lines[] = ['accountId' => 'acc-1590', 'debit' => $accum, 'credit' => 0];
@@ -4362,7 +4781,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                         $bankCoa = !empty($p['bank_account_id'])
                             ? accResolveBankCoaTxPhp($pdo, $p['bank_account_id'], $settings)
                             : (stripos($p['payment_mode'] ?? '', 'cash') !== false ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($settings['default_bank_account_id'] ?? 'acc-1020'));
-                        $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $safeD($p['paid_date'] ?: ($p['due_date'] ?? null)), 'referenceType' => 'CUSTOMER_RECEIPT', 'referenceId' => $p['id'], 'referenceNumber' => $p['receipt_number'] ?? $p['id'], 'narration' => "Receipt " . ($p['receipt_number'] ?? $p['id']) . (!empty($p['customer_name']) ? " from {$p['customer_name']}" : ''), 'status' => 'POSTED', 'lines' => [['accountId' => $bankCoa, 'description' => $p['payment_mode'] ?? 'Receipt', 'debit' => $amt, 'credit' => 0, 'projectId' => $p['project_id'] ?? '', 'partyType' => 'CUSTOMER', 'partyId' => $p['customer_id'] ?? '', 'partyName' => $p['customer_name'] ?? ''], ['accountId' => $settings['default_ar_account_id'] ?? 'acc-1100', 'description' => $p['milestone'] ?? 'Customer Receipt', 'debit' => 0, 'credit' => $amt, 'projectId' => $p['project_id'] ?? '', 'partyType' => 'CUSTOMER', 'partyId' => $p['customer_id'] ?? '', 'partyName' => $p['customer_name'] ?? '']]], $actor);
+                        $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $safeD($p['paid_date'] ?: ($p['due_date'] ?? null)), 'referenceType' => 'CUSTOMER_RECEIPT', 'referenceId' => $p['id'], 'referenceNumber' => $p['receipt_number'] ?? $p['id'], 'narration' => "Receipt " . ($p['receipt_number'] ?? $p['id']) . (!empty($p['customer_name']) ? " from {$p['customer_name']}" : ''), 'status' => 'POSTED', 'lines' => [['accountId' => $bankCoa, 'description' => $p['payment_mode'] ?? 'Receipt', 'debit' => $amt, 'credit' => 0, 'projectId' => $p['project_id'] ?? '', 'partyType' => 'CUSTOMER', 'partyId' => $p['customer_id'] ?? '', 'partyName' => $p['customer_name'] ?? '', 'bankAccountId' => $p['bank_account_id'] ?? ''], ['accountId' => $settings['default_ar_account_id'] ?? 'acc-1100', 'description' => $p['milestone'] ?? 'Customer Receipt', 'debit' => 0, 'credit' => $amt, 'projectId' => $p['project_id'] ?? '', 'partyType' => 'CUSTOMER', 'partyId' => $p['customer_id'] ?? '', 'partyName' => $p['customer_name'] ?? '']]], $actor);
                         if (isset($payCols['journal_entry_id'])) {
                             $pdo->prepare('UPDATE `solar_payments` SET `journal_entry_id`=? WHERE `id`=?')->execute([$jeId, $p['id']]);
                         }
@@ -4387,7 +4806,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                         $bankCoa = !empty($vp['bank_account_id'])
                             ? accResolveBankCoaTxPhp($pdo, $vp['bank_account_id'], $settings)
                             : (stripos($vp['payment_mode'] ?? '', 'cash') !== false ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($settings['default_bank_account_id'] ?? 'acc-1020'));
-                        $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $safeD($vp['payment_date'] ?? null), 'referenceType' => 'VENDOR_SALES_RECEIPT', 'referenceId' => $vp['id'], 'referenceNumber' => $vp['invoice_number'] ?? $vp['id'], 'narration' => "Vendor Sales Receipt for " . ($vp['invoice_number'] ?? $vp['invoice_id']), 'status' => 'POSTED', 'lines' => [['accountId' => $bankCoa, 'description' => $vp['payment_mode'] ?? 'Vendor Sales Receipt', 'debit' => $amt, 'credit' => 0, 'partyType' => 'VENDOR', 'partyId' => $vp['vendor_id'] ?? '', 'partyName' => $vp['vendor_name'] ?? ''], ['accountId' => $settings['default_ar_account_id'] ?? 'acc-1100', 'description' => "Receivable settlement - " . ($vp['invoice_number'] ?? ($vp['invoice_id'] ?? '')), 'debit' => 0, 'credit' => $amt, 'partyType' => 'VENDOR', 'partyId' => $vp['vendor_id'] ?? '', 'partyName' => $vp['vendor_name'] ?? '']]], $actor);
+                        $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $safeD($vp['payment_date'] ?? null), 'referenceType' => 'VENDOR_SALES_RECEIPT', 'referenceId' => $vp['id'], 'referenceNumber' => $vp['invoice_number'] ?? $vp['id'], 'narration' => "Vendor Sales Receipt for " . ($vp['invoice_number'] ?? $vp['invoice_id']), 'status' => 'POSTED', 'lines' => [['accountId' => $bankCoa, 'description' => $vp['payment_mode'] ?? 'Vendor Sales Receipt', 'debit' => $amt, 'credit' => 0, 'partyType' => 'VENDOR', 'partyId' => $vp['vendor_id'] ?? '', 'partyName' => $vp['vendor_name'] ?? '', 'bankAccountId' => $vp['bank_account_id'] ?? ''], ['accountId' => $settings['default_ar_account_id'] ?? 'acc-1100', 'description' => "Receivable settlement - " . ($vp['invoice_number'] ?? ($vp['invoice_id'] ?? '')), 'debit' => 0, 'credit' => $amt, 'partyType' => 'VENDOR', 'partyId' => $vp['vendor_id'] ?? '', 'partyName' => $vp['vendor_name'] ?? '']]], $actor);
                         if (isset($vsPayCols['journal_entry_id'])) {
                             $pdo->prepare('UPDATE `solar_vendor_sales_payments` SET `journal_entry_id`=? WHERE `id`=?')->execute([$jeId, $vp['id']]);
                         }
@@ -4415,7 +4834,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                         $bankCoa = !empty($ex['bank_account_id'])
                             ? accResolveBankCoaTxPhp($pdo, $ex['bank_account_id'], $settings)
                             : (stripos($ex['payment_mode'] ?? '', 'cash') !== false ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($settings['default_bank_account_id'] ?? 'acc-1020'));
-                        $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $safeD($ex['expense_date'] ?? null), 'referenceType' => 'EXPENSE_PAYMENT', 'referenceId' => $ex['id'], 'referenceNumber' => $ex['expense_number'] ?? $ex['id'], 'narration' => "Expense " . ($ex['expense_number'] ?? $ex['id']) . (!empty($ex['vendor_name']) ? " - {$ex['vendor_name']}" : ''), 'status' => 'POSTED', 'lines' => [['accountId' => !empty($ex['expense_account_id']) ? $ex['expense_account_id'] : ($settings['default_cogs_account_id'] ?? 'acc-5040'), 'description' => $ex['category'] ?? 'Expense', 'debit' => $amt, 'credit' => 0, 'projectId' => $ex['project_id'] ?? '', 'partyType' => 'VENDOR', 'partyName' => $ex['vendor_name'] ?? ''], ['accountId' => $bankCoa, 'description' => $ex['payment_mode'] ?? 'Bank Payment', 'projectId' => $ex['project_id'] ?? '', 'debit' => 0, 'credit' => $amt]]], $actor);
+                        $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $safeD($ex['expense_date'] ?? null), 'referenceType' => 'EXPENSE_PAYMENT', 'referenceId' => $ex['id'], 'referenceNumber' => $ex['expense_number'] ?? $ex['id'], 'narration' => "Expense " . ($ex['expense_number'] ?? $ex['id']) . (!empty($ex['vendor_name']) ? " - {$ex['vendor_name']}" : ''), 'status' => 'POSTED', 'lines' => [['accountId' => !empty($ex['expense_account_id']) ? $ex['expense_account_id'] : ($settings['default_cogs_account_id'] ?? 'acc-5040'), 'description' => $ex['category'] ?? 'Expense', 'debit' => $amt, 'credit' => 0, 'projectId' => $ex['project_id'] ?? '', 'partyType' => 'VENDOR', 'partyName' => $ex['vendor_name'] ?? ''], ['accountId' => $bankCoa, 'description' => $ex['payment_mode'] ?? 'Bank Payment', 'projectId' => $ex['project_id'] ?? '', 'bankAccountId' => $ex['bank_account_id'] ?? '', 'debit' => 0, 'credit' => $amt]]], $actor);
                         if (isset($expCols['status']) && isset($expCols['journal_entry_id'])) {
                             $pdo->prepare('UPDATE `solar_expenses` SET `status`=?,`journal_entry_id`=? WHERE `id`=?')->execute(['PAID', $jeId, $ex['id']]);
                         } elseif (isset($expCols['journal_entry_id'])) {
