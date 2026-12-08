@@ -13,6 +13,7 @@ import { DeleteConfirmDialog } from '../hrms/DeleteConfirmDialog';
 import { PayslipGeneratorModal } from '../hrms/PayslipGeneratorModal';
 import { PayslipViewModal } from '../hrms/PayslipViewModal';
 import { LeaveManagementView } from '../hrms/LeaveManagementView';
+import { EmployeeExpenseClaimsView } from '../hrms/EmployeeExpenseClaimsView';
 import { getCurrentSalaryMonth, getYearGroupedSalaryPeriods } from '../../utils/payrollPeriods';
 import {
   MapPin,
@@ -86,7 +87,7 @@ const formatINR = (val: number | string | undefined | null): string => {
 };
 
 export const HrmsView: React.FC = () => {
-  const { showToast, openImportExportModal, triggerRefresh, refreshTrigger } = useApp();
+  const { showToast, openImportExportModal, triggerRefresh, refreshTrigger, activeHrmsTab, setActiveHrmsTab } = useApp();
   const { currentUser, hasPermission, isAuthenticated, loading: authLoading } = useAuth();
   const { revision } = useModuleData(['attendance', 'payslips', 'holidays', 'expenses', 'projects']);
 
@@ -97,6 +98,7 @@ export const HrmsView: React.FC = () => {
   const canPunchAttendance = hasPermission('hrms.attendance_punch') || canManageHr;
   const canApplyLeave = hasPermission('hrms.leave_apply') || canManageHr || currentUser?.role !== 'Customer';
   const canReviewLeaves = hasPermission('hrms.leave_review') || canManageHr;
+  const canAccessExpenseClaims = Boolean(currentUser && currentUser.role !== 'Customer');
   const currentRoleLower = String(currentUser?.role || '').trim().toLowerCase();
   const canApproveFuel =
     currentRoleLower === 'admin' ||
@@ -104,15 +106,34 @@ export const HrmsView: React.FC = () => {
     currentRoleLower === 'hr manager' ||
     hasPermission('hrms.fuel_approve');
 
-  const [activeTab, setActiveTab] = useState<
-    'EMPLOYEES' | 'ATTENDANCE' | 'PAYROLL' | 'LEAVES'
-  >(() => (hasPermission('hrms.view') || hasPermission('hrms.manage') ? 'EMPLOYEES' : 'LEAVES'));
+  const [activeTab, setActiveTabState] = useState<
+    'EMPLOYEES' | 'ATTENDANCE' | 'PAYROLL' | 'LEAVES' | 'EXPENSES'
+  >(() => {
+    if (activeHrmsTab) return activeHrmsTab;
+    return hasPermission('hrms.view') || hasPermission('hrms.manage') ? 'EMPLOYEES' : 'EXPENSES';
+  });
+
+  const setActiveTab = useCallback(
+    (tab: 'EMPLOYEES' | 'ATTENDANCE' | 'PAYROLL' | 'LEAVES' | 'EXPENSES') => {
+      setActiveTabState(tab);
+      setActiveHrmsTab(tab);
+    },
+    [setActiveHrmsTab]
+  );
+
+  useEffect(() => {
+    if (activeHrmsTab && activeHrmsTab !== activeTab) {
+      setActiveTabState(activeHrmsTab);
+    }
+  }, [activeHrmsTab, activeTab]);
+
   const [searchTerm, setSearchTerm] = useState('');
   const [isPunching, setIsPunching] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
   const [updatingFuelId, setUpdatingFuelId] = useState<string | null>(null);
   const [localUpdateCounter, setLocalUpdateCounter] = useState(0);
   const [leaveApplySignal, setLeaveApplySignal] = useState(0);
+  const [expenseSubmitSignal, setExpenseSubmitSignal] = useState(0);
 
   // Modal states
   const [isEmployeeModalOpen, setIsEmployeeModalOpen] = useState(false);
@@ -354,6 +375,17 @@ export const HrmsView: React.FC = () => {
     });
   }, [employeePayrollRows, searchTerm, payrollStatusFilter]);
 
+  // Pending employee expense claims count for tab badge
+  const pendingExpenseClaimsCount = useMemo(() => {
+    const allExpenses = storageService.getExpenses() || [];
+    return allExpenses.filter(
+      e =>
+        e &&
+        (e.isEmployeeClaim || e.expenseType === 'REIMBURSEMENT') &&
+        String(e.status || '').toUpperCase() === 'PENDING_APPROVAL'
+    ).length;
+  }, [refreshTrigger, localUpdateCounter, revision]);
+
   // Aggregate metrics for selected cycle
   const payrollSummary = useMemo(() => {
     const activeCyclePayslips = (payslips || []).filter(
@@ -361,8 +393,14 @@ export const HrmsView: React.FC = () => {
     );
 
     const totalBaseSalary = (employees || []).reduce((sum, e) => sum + (Number(e?.salaryMonthly) || 0), 0);
-    const totalOvertime = activeCyclePayslips.reduce((sum, p) => sum + (Number(p?.overtimeAmount) || 0), 0);
-    const totalExpenses = activeCyclePayslips.reduce((sum, p) => sum + (Number(p?.totalAdditionalExpenses) || 0), 0);
+    const totalOvertime = activeCyclePayslips.reduce(
+      (sum, p) => sum + (Number(p?.overtimeAmount) || 0) + (Number(p?.allowancesAmount) || 0),
+      0
+    );
+    const totalExpenses = activeCyclePayslips.reduce(
+      (sum, p) => sum + (Number(p?.totalAdditionalExpenses) || 0) + (Number(p?.totalExpenseReimbursements) || 0),
+      0
+    );
     const totalDeductions = activeCyclePayslips.reduce((sum, p) => sum + (Number(p?.totalDeductions) || 0), 0);
     const totalNetPay = activeCyclePayslips.reduce((sum, p) => sum + (Number(p?.netPay) || 0), 0);
 
@@ -776,6 +814,21 @@ export const HrmsView: React.FC = () => {
             </button>
           )}
 
+          {/* Quick Submit Expense Claim CTA */}
+          {canAccessExpenseClaims && (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('EXPENSES');
+                setExpenseSubmitSignal(s => s + 1);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl transition-all shadow-2xs cursor-pointer"
+            >
+              <Receipt className="w-4 h-4" />
+              <span>Submit Expense Claim</span>
+            </button>
+          )}
+
           {/* Excel Hub */}
           <button
             type="button"
@@ -834,6 +887,23 @@ export const HrmsView: React.FC = () => {
             >
               <Calendar className="w-3.5 h-3.5 text-amber-700" />
               <span>Leave Management</span>
+            </button>
+          )}
+          {canAccessExpenseClaims && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('EXPENSES')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                activeTab === 'EXPENSES' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Receipt className="w-3.5 h-3.5 text-amber-700" />
+              <span>Expense Claims</span>
+              {pendingExpenseClaimsCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-mono font-bold">
+                  {pendingExpenseClaimsCount}
+                </span>
+              )}
             </button>
           )}
         </div>
@@ -1603,17 +1673,21 @@ export const HrmsView: React.FC = () => {
                             <span className="text-[10px] text-slate-400">Fixed Base</span>
                           </td>
 
-                          {/* Overtime */}
+                          {/* Overtime & Allowances */}
                           <td className="py-3.5 px-4">
-                            {slip && Number(slip.overtimeAmount) > 0 ? (
+                            {slip && (Number(slip.overtimeAmount) + Number(slip.allowancesAmount || 0)) > 0 ? (
                               <div>
-                                <span className="font-semibold text-emerald-700">
-                                  +₹{formatINR(slip.overtimeAmount)}
+                                <span className="font-semibold text-emerald-700 font-mono tabular-nums">
+                                  +₹{formatINR(Number(slip.overtimeAmount || 0) + Number(slip.allowancesAmount || 0))}
                                 </span>
                                 <span className="text-[10px] text-slate-400 block">
-                                  {slip.overtimeType === 'CALCULATED'
-                                    ? `${slip.overtimeHours ?? 0}h @ ₹${slip.overtimeRatePerHour ?? 0}`
-                                    : 'Direct'}
+                                  {Number(slip.overtimeAmount || 0) > 0
+                                    ? slip.overtimeType === 'CALCULATED'
+                                      ? `${slip.overtimeHours ?? 0}h OT`
+                                      : 'OT'
+                                    : ''}
+                                  {Number(slip.overtimeAmount || 0) > 0 && Number(slip.allowancesAmount || 0) > 0 ? ' + ' : ''}
+                                  {Number(slip.allowancesAmount || 0) > 0 ? 'Allowances' : ''}
                                 </span>
                               </div>
                             ) : (
@@ -1621,15 +1695,17 @@ export const HrmsView: React.FC = () => {
                             )}
                           </td>
 
-                          {/* Additional Expenses */}
+                          {/* Expense Reimbursements & Claims */}
                           <td className="py-3.5 px-4">
-                            {slip && Number(slip.totalAdditionalExpenses) > 0 ? (
+                            {slip && (Number(slip.totalAdditionalExpenses || 0) + Number(slip.totalExpenseReimbursements || 0)) > 0 ? (
                               <div>
-                                <span className="font-semibold text-sky-700">
-                                  +₹{formatINR(slip.totalAdditionalExpenses)}
+                                <span className="font-semibold text-sky-700 font-mono tabular-nums">
+                                  +₹{formatINR(Number(slip.totalAdditionalExpenses || 0) + Number(slip.totalExpenseReimbursements || 0))}
                                 </span>
                                 <span className="text-[10px] text-slate-400 block">
-                                  {slip.additionalExpenses?.length || 0} item(s)
+                                  {(slip.expenseReimbursements?.length || 0) > 0
+                                    ? `${slip.expenseReimbursements?.length} approved claim(s)`
+                                    : `${slip.additionalExpenses?.length || 0} item(s)`}
                                 </span>
                               </div>
                             ) : (
@@ -1637,15 +1713,16 @@ export const HrmsView: React.FC = () => {
                             )}
                           </td>
 
-                          {/* Deductions */}
+                          {/* Deductions & TDS */}
                           <td className="py-3.5 px-4">
                             {slip && Number(slip.totalDeductions) > 0 ? (
                               <div>
-                                <span className="font-semibold text-rose-700">
+                                <span className="font-semibold text-rose-700 font-mono tabular-nums">
                                   -₹{formatINR(slip.totalDeductions)}
                                 </span>
                                 <span className="text-[10px] text-slate-400 block">
                                   {slip.deductions?.length || 0} item(s)
+                                  {Number(slip.tdsAmount || 0) > 0 ? ` · TDS ₹${formatINR(slip.tdsAmount)}` : ''}
                                 </span>
                               </div>
                             ) : (
@@ -1654,7 +1731,7 @@ export const HrmsView: React.FC = () => {
                           </td>
 
                           {/* Gross Earnings */}
-                          <td className="py-3.5 px-4 font-semibold text-slate-800">
+                          <td className="py-3.5 px-4 font-semibold text-slate-800 font-mono tabular-nums">
                             {slip ? (
                               <span>₹{formatINR(slip.grossEarnings)}</span>
                             ) : (
@@ -1663,7 +1740,7 @@ export const HrmsView: React.FC = () => {
                           </td>
 
                           {/* Net Payable */}
-                          <td className="py-3.5 px-4">
+                          <td className="py-3.5 px-4 font-mono tabular-nums">
                             {slip ? (
                               <span className="font-black text-slate-900 text-sm">
                                 ₹{formatINR(slip.netPay)}
@@ -1678,17 +1755,24 @@ export const HrmsView: React.FC = () => {
                           {/* Status */}
                           <td className="py-3.5 px-4">
                             {slip ? (
-                              <span
-                                className={`text-[10px] px-2 py-0.5 rounded-md font-bold border ${
-                                  slip.status === 'PAID'
-                                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                    : 'bg-amber-50 text-amber-800 border-amber-200'
-                                }`}
-                              >
-                                {slip.status}
-                              </span>
+                              <div className="space-y-1">
+                                <span
+                                  className={`inline-block text-[10px] px-2 py-0.5 rounded font-bold border ${
+                                    slip.status === 'PAID'
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                                  }`}
+                                >
+                                  {slip.status}
+                                </span>
+                                {slip.journalEntryId && (
+                                  <span className="block text-[9px] font-mono text-indigo-700">
+                                    GL: {slip.journalEntryId}
+                                  </span>
+                                )}
+                              </div>
                             ) : (
-                              <span className="text-[10px] px-2 py-0.5 rounded-md font-bold bg-slate-100 text-slate-500 border border-slate-200">
+                              <span className="inline-block text-[10px] px-2 py-0.5 rounded font-bold bg-slate-100 text-slate-500 border border-slate-200">
                                 PENDING
                               </span>
                             )}
@@ -1758,6 +1842,15 @@ export const HrmsView: React.FC = () => {
           employees={employees}
           searchTerm={searchTerm}
           openApplySignal={leaveApplySignal}
+        />
+      )}
+
+      {/* TAB 5: EMPLOYEE EXPENSE CLAIMS & APPROVALS */}
+      {activeTab === 'EXPENSES' && (
+        <EmployeeExpenseClaimsView
+          employees={employees}
+          openSubmitSignal={expenseSubmitSignal}
+          onClaimsChanged={() => setLocalUpdateCounter(c => c + 1)}
         />
       )}
 

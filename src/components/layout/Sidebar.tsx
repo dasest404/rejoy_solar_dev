@@ -22,7 +22,8 @@ import {
   ShoppingCart,
   ShieldCheck,
   Navigation,
-  LogOut
+  LogOut,
+  Receipt
 } from 'lucide-react';
 
 interface SidebarProps {
@@ -40,7 +41,9 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onCloseMobile }) => {
     activeSettingsTab,
     openSettingsTab,
     activeFinanceTab,
-    openFinanceTab
+    openFinanceTab,
+    activeHrmsTab,
+    openHrmsTab
   } = useApp();
   const { currentUser, isCustomer, isAdmin, isFieldStaff, canAccessModule, hasPermission, currentRole, logout } = useAuth();
 
@@ -516,11 +519,26 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onCloseMobile }) => {
                     Human Resources
                   </div>
                   <button
-                    onClick={() => navigateTo('hrms')}
-                    className={navItemClass(activeView === 'hrms')}
+                    onClick={() => {
+                      openHrmsTab(
+                        hasPermission('hrms.view') || hasPermission('hrms.manage') ? 'EMPLOYEES' : 'LEAVES'
+                      );
+                      onCloseMobile();
+                    }}
+                    className={navItemClass(activeView === 'hrms' && activeHrmsTab !== 'EXPENSES')}
                   >
                     <UserSquare2 className="w-4 h-4" />
                     <span>Team, Attendance & GPS</span>
+                  </button>
+                  <button
+                    onClick={() => {
+                      openHrmsTab('EXPENSES');
+                      onCloseMobile();
+                    }}
+                    className={navItemClass(activeView === 'hrms' && activeHrmsTab === 'EXPENSES')}
+                  >
+                    <Receipt className="w-4 h-4" />
+                    <span>Expense Claims</span>
                   </button>
                 </div>
               )}

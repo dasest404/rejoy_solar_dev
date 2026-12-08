@@ -1,7 +1,8 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   AccountingWorkspace,
   Creditor,
+  ExpenseClaimAttachment,
   ExpenseRecord,
   SolarProject,
   Employee,
@@ -16,7 +17,24 @@ import { CreateMasterOptionModal } from './CreateMasterOptionModal';
 import { SearchableVendorSelect } from '../common/SearchableVendorSelect';
 import { SearchableCreditorSelect } from '../common/SearchableCreditorSelect';
 import { QuickCreditorModal } from './QuickCreditorModal';
-import { Plus, Search, CheckCircle2, XCircle, Wallet, FileCode, X, Eye, Edit2, Trash2, AlertCircle, RotateCcw } from 'lucide-react';
+import {
+  Plus,
+  Search,
+  CheckCircle2,
+  XCircle,
+  Wallet,
+  FileCode,
+  X,
+  Eye,
+  Edit2,
+  Trash2,
+  AlertCircle,
+  RotateCcw,
+  Paperclip,
+  Download,
+  Loader2,
+  Users
+} from 'lucide-react';
 
 const resolveEntryTypeMeta = (
   code: string,
@@ -75,7 +93,9 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
   onOpenXml,
   showToast
 }) => {
+  const [subView, setSubView] = useState<'REGISTER' | 'EMPLOYEE_LEDGER'>('REGISTER');
   const [filterType, setFilterType] = useState<'ALL' | 'DIRECT_EXPENSE' | 'REIMBURSEMENT' | 'PENDING_APPROVAL'>('ALL');
+  const [employeeFilterId, setEmployeeFilterId] = useState<string>('');
   const [search, setSearch] = useState('');
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [viewExpense, setViewExpense] = useState<ExpenseRecord | null>(null);
@@ -92,6 +112,37 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
   );
   const [rejectTargetId, setRejectTargetId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState('');
+  const [rejectError, setRejectError] = useState<string | null>(null);
+
+  const [billPreview, setBillPreview] = useState<{
+    isOpen: boolean;
+    voucherNo: string;
+    attachments: ExpenseClaimAttachment[];
+    activeIndex: number;
+    blobUrl: string | null;
+    mimeType: string;
+    loading: boolean;
+    error: string | null;
+  }>({
+    isOpen: false,
+    voucherNo: '',
+    attachments: [],
+    activeIndex: 0,
+    blobUrl: null,
+    mimeType: '',
+    loading: false,
+    error: null
+  });
+  const billBlobRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (billBlobRef.current && billBlobRef.current.startsWith('blob:')) {
+        URL.revokeObjectURL(billBlobRef.current);
+        billBlobRef.current = null;
+      }
+    };
+  }, []);
 
   const today = new Date().toISOString().slice(0, 10);
 
@@ -223,31 +274,116 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
   const totals = useMemo(() => {
     const approvedPaid = round2(
       expenses
-        .filter(e => e.status !== 'REJECTED')
+        .filter(e => e.status === 'APPROVED' || e.status === 'PAID')
         .reduce((s, e) => s + Number(e.amount || 0), 0)
     );
-    const pendingCount = expenses.filter(e => e.status === 'PENDING_APPROVAL').length;
-    const pendingReimb = round2(
+    const pendingList = expenses.filter(e => e.status === 'PENDING_APPROVAL');
+    const pendingCount = pendingList.length;
+    const pendingAmt = round2(pendingList.reduce((s, e) => s + Number(e.amount || 0), 0));
+    const approvedLiability = round2(
       expenses
-        .filter(
-          e =>
-            resolveEntryTypeMeta(e.expenseType, entryTypeOptions).requiresEmployee &&
-            e.status !== 'PAID' &&
-            e.status !== 'REJECTED'
-        )
+        .filter(e => e.status === 'APPROVED')
         .reduce((s, e) => s + Number(e.amount || 0), 0)
     );
-    return { approvedPaid, pendingCount, pendingReimb };
-  }, [expenses, entryTypeOptions]);
+    return { approvedPaid, pendingCount, pendingAmt, approvedLiability };
+  }, [expenses]);
+
+  const employeeLedger = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        employeeId: string;
+        employeeName: string;
+        employeeCode: string;
+        department: string;
+        claimCount: number;
+        submittedTotal: number;
+        pendingAmount: number;
+        approvedUnpaidAmount: number;
+        paidViaPayrollAmount: number;
+        paidSeparatelyAmount: number;
+        rejectedAmount: number;
+      }
+    >();
+
+    for (const exp of expenses) {
+      const isEmpReimb =
+        Boolean(exp.isEmployeeClaim) ||
+        resolveEntryTypeMeta(exp.expenseType, entryTypeOptions).requiresEmployee ||
+        Boolean(exp.employeeId);
+      if (!isEmpReimb) continue;
+      const empId = exp.employeeId || `EMP-NAME:${exp.employeeName || 'UNKNOWN'}`;
+      const emp = employees.find(e => e.id === exp.employeeId);
+      const row = map.get(empId) || {
+        employeeId: empId,
+        employeeName: emp?.name || exp.employeeName || 'Employee',
+        employeeCode: emp?.employeeCode || '',
+        department: emp?.department || '',
+        claimCount: 0,
+        submittedTotal: 0,
+        pendingAmount: 0,
+        approvedUnpaidAmount: 0,
+        paidViaPayrollAmount: 0,
+        paidSeparatelyAmount: 0,
+        rejectedAmount: 0
+      };
+      const amt = round2(Number(exp.amount || 0));
+      const st = String(exp.status || 'APPROVED').toUpperCase();
+      const sm = String(exp.settlementMethod || 'NONE').toUpperCase();
+      row.claimCount += 1;
+      row.submittedTotal = round2(row.submittedTotal + amt);
+      if (st === 'PENDING_APPROVAL') row.pendingAmount = round2(row.pendingAmount + amt);
+      else if (st === 'APPROVED') row.approvedUnpaidAmount = round2(row.approvedUnpaidAmount + amt);
+      else if (st === 'REJECTED') row.rejectedAmount = round2(row.rejectedAmount + amt);
+      else if (st === 'PAID') {
+        if (sm === 'PAYROLL') row.paidViaPayrollAmount = round2(row.paidViaPayrollAmount + amt);
+        else row.paidSeparatelyAmount = round2(row.paidSeparatelyAmount + amt);
+      }
+      map.set(empId, row);
+    }
+
+    const rows = Array.from(map.values()).sort(
+      (a, b) => b.approvedUnpaidAmount - a.approvedUnpaidAmount || b.submittedTotal - a.submittedTotal
+    );
+
+    const summary = rows.reduce(
+      (acc, r) => ({
+        claimCount: acc.claimCount + r.claimCount,
+        submittedTotal: round2(acc.submittedTotal + r.submittedTotal),
+        pendingAmount: round2(acc.pendingAmount + r.pendingAmount),
+        approvedUnpaidAmount: round2(acc.approvedUnpaidAmount + r.approvedUnpaidAmount),
+        paidViaPayrollAmount: round2(acc.paidViaPayrollAmount + r.paidViaPayrollAmount),
+        paidSeparatelyAmount: round2(acc.paidSeparatelyAmount + r.paidSeparatelyAmount),
+        rejectedAmount: round2(acc.rejectedAmount + r.rejectedAmount)
+      }),
+      {
+        claimCount: 0,
+        submittedTotal: 0,
+        pendingAmount: 0,
+        approvedUnpaidAmount: 0,
+        paidViaPayrollAmount: 0,
+        paidSeparatelyAmount: 0,
+        rejectedAmount: 0
+      }
+    );
+
+    return { rows, summary };
+  }, [expenses, employees, entryTypeOptions]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return expenses
       .filter(e => {
-        const isReimb = resolveEntryTypeMeta(e.expenseType, entryTypeOptions).requiresEmployee;
-        if (filterType === 'PENDING_APPROVAL') return e.status === 'PENDING_APPROVAL';
-        if (filterType === 'REIMBURSEMENT') return isReimb;
-        if (filterType === 'DIRECT_EXPENSE') return !isReimb;
+        const isReimb =
+          Boolean(e.isEmployeeClaim) ||
+          resolveEntryTypeMeta(e.expenseType, entryTypeOptions).requiresEmployee;
+        if (filterType === 'PENDING_APPROVAL' && e.status !== 'PENDING_APPROVAL') return false;
+        if (filterType === 'REIMBURSEMENT' && !isReimb) return false;
+        if (filterType === 'DIRECT_EXPENSE' && isReimb) return false;
+        if (employeeFilterId) {
+          const rowKey = e.employeeId || `EMP-NAME:${e.employeeName || 'UNKNOWN'}`;
+          if (rowKey !== employeeFilterId) return false;
+        }
         return true;
       })
       .filter(e => {
@@ -261,10 +397,11 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
           accName.toLowerCase().includes(q) ||
           (e.projectCode || '').toLowerCase().includes(q) ||
           (e.notes || '').toLowerCase().includes(q) ||
-          (e.category || '').toLowerCase().includes(q)
+          (e.category || '').toLowerCase().includes(q) ||
+          (e.payslipNumber || '').toLowerCase().includes(q)
         );
       });
-  }, [expenses, filterType, search, entryTypeOptions, accountById]);
+  }, [expenses, filterType, employeeFilterId, search, entryTypeOptions, accountById]);
 
   const grossAmount = round2(Number(form.amount || 0));
   const tdsPct = round2(Number(form.tdsPercentage || 0));
@@ -490,7 +627,88 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     }
   };
 
+  const loadBillAttachmentBlob = async (att: ExpenseClaimAttachment) => {
+    if (billBlobRef.current && billBlobRef.current.startsWith('blob:')) {
+      URL.revokeObjectURL(billBlobRef.current);
+      billBlobRef.current = null;
+    }
+    setBillPreview(prev => ({ ...prev, loading: true, error: null, blobUrl: null }));
+    try {
+      const { blobUrl, mimeType } = await apiClient.fetchAuthorizedBlobUrl(att.fileUrl);
+      billBlobRef.current = blobUrl;
+      setBillPreview(prev => ({
+        ...prev,
+        blobUrl,
+        mimeType: mimeType || att.mimeType || 'application/octet-stream',
+        loading: false,
+        error: null
+      }));
+    } catch (err: any) {
+      setBillPreview(prev => ({
+        ...prev,
+        loading: false,
+        error: err?.message || 'Unable to load attachment preview.'
+      }));
+    }
+  };
+
+  const openBillPreviewModal = async (exp: ExpenseRecord, startIndex = 0) => {
+    const atts = Array.isArray(exp.attachments) ? exp.attachments : [];
+    if (atts.length === 0) return;
+    const idx = Math.max(0, Math.min(startIndex, atts.length - 1));
+    setBillPreview({
+      isOpen: true,
+      voucherNo: exp.expenseNumber,
+      attachments: atts,
+      activeIndex: idx,
+      blobUrl: null,
+      mimeType: atts[idx].mimeType || '',
+      loading: true,
+      error: null
+    });
+    await loadBillAttachmentBlob(atts[idx]);
+  };
+
+  const closeBillPreviewModal = () => {
+    if (billBlobRef.current && billBlobRef.current.startsWith('blob:')) {
+      URL.revokeObjectURL(billBlobRef.current);
+      billBlobRef.current = null;
+    }
+    setBillPreview({
+      isOpen: false,
+      voucherNo: '',
+      attachments: [],
+      activeIndex: 0,
+      blobUrl: null,
+      mimeType: '',
+      loading: false,
+      error: null
+    });
+  };
+
+  const handleDownloadBillAttachment = async (att: ExpenseClaimAttachment) => {
+    try {
+      const { blobUrl } = await apiClient.fetchAuthorizedBlobUrl(att.fileUrl);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = att.fileName || 'expense-bill';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      if (blobUrl.startsWith('blob:')) {
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 2500);
+      }
+    } catch (err: any) {
+      showToast(err?.message || 'Failed to download attachment.', 'error');
+    }
+  };
+
   const handleDecision = async (id: string, decision: 'APPROVED' | 'REJECTED', reason?: string) => {
+    if (decision === 'REJECTED' && !String(reason || '').trim()) {
+      setRejectError('Rejection remarks are mandatory.');
+      return;
+    }
+    setRejectError(null);
     setBusyId(id);
     try {
       await apiClient.approveAccountingExpense(id, decision, reason);
@@ -508,6 +726,10 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
   const handlePayExpense = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!payModalExpense || busyId) return;
+    if (String(payModalExpense.settlementMethod || '').toUpperCase() === 'PAYROLL') {
+      setPayError('This claim is linked to Payroll settlement and cannot be disbursed separately.');
+      return;
+    }
     setPayError(null);
     setBusyId(payModalExpense.id);
     try {
@@ -529,75 +751,204 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
 
   return (
     <div className="space-y-4">
+      {/* Sub-view Switcher: Expense Register vs Employee Reimbursement Ledger */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="inline-flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+          <button
+            type="button"
+            onClick={() => setSubView('REGISTER')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+              subView === 'REGISTER' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Expense & Claim Register
+          </button>
+          <button
+            type="button"
+            onClick={() => setSubView('EMPLOYEE_LEDGER')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer inline-flex items-center gap-1.5 ${
+              subView === 'EMPLOYEE_LEDGER' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Users className="w-3.5 h-3.5 text-indigo-600" />
+            <span>Employee Reimbursement Ledger ({employeeLedger.rows.length})</span>
+          </button>
+        </div>
+
+        {employeeFilterId && subView === 'REGISTER' && (
+          <button
+            type="button"
+            onClick={() => setEmployeeFilterId('')}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-xs font-bold cursor-pointer"
+          >
+            <span>Filtered by Employee</span>
+            <X className="w-3.5 h-3.5" />
+          </button>
+        )}
+      </div>
+
       {/* KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs font-medium text-slate-500">Total Active Expenses</div>
+          <div className="text-xs font-medium text-slate-500">Approved & Disbursed Expenses</div>
           <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">{formatINR(totals.approvedPaid)}</div>
           <div className="text-xs text-slate-500 mt-0.5">
-            Approval threshold: {formatINR(workspace.settings.approvalThreshold)}
+            Excludes pending & rejected · Threshold: {formatINR(workspace.settings.approvalThreshold)}
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="text-xs font-medium text-slate-500">Pending Approval Queue</div>
           <div className={`text-xl font-bold font-mono tabular-nums mt-1 ${totals.pendingCount > 0 ? 'text-amber-700' : 'text-emerald-700'}`}>
-            {totals.pendingCount}
+            {totals.pendingCount} <span className="text-xs font-semibold text-slate-500">({formatINR(totals.pendingAmt)})</span>
           </div>
-          <div className="text-xs text-slate-500 mt-0.5">Requiring manager/accountant sign-off</div>
+          <div className="text-xs text-slate-500 mt-0.5">Excluded from ledger until approved</div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs font-medium text-slate-500">Unpaid Reimbursements</div>
-          <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">{formatINR(totals.pendingReimb)}</div>
-          <div className="text-xs text-slate-500 mt-0.5">Employee claims awaiting disbursement</div>
+          <div className="text-xs font-medium text-slate-500">Approved Unpaid Liability (acc-2200)</div>
+          <div className="text-xl font-bold font-mono tabular-nums text-sky-700 mt-1">{formatINR(totals.approvedLiability)}</div>
+          <div className="text-xs text-slate-500 mt-0.5">Accrued payable via Payroll or Direct Payout</div>
         </div>
       </div>
 
-      {/* Controls */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {(
-            [
-              { id: 'ALL', label: `All (${expenses.length})` },
-              { id: 'DIRECT_EXPENSE', label: 'Direct Expenses' },
-              { id: 'REIMBURSEMENT', label: 'Employee Reimbursements' },
-              { id: 'PENDING_APPROVAL', label: `Pending Approval (${totals.pendingCount})` }
-            ] as const
-          ).map(t => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setFilterType(t.id)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
-                filterType === t.id ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-          <div className="relative flex-1 sm:flex-none min-w-0">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={search}
-              onChange={e => setSearch(e.target.value)}
-              placeholder="Search voucher, payee, ledger..."
-              className="pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg w-full sm:w-52"
-            />
+      {subView === 'EMPLOYEE_LEDGER' ? (
+        <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h4 className="text-xs font-bold text-slate-900 uppercase tracking-wider">
+                Employee-wise Expense & Reimbursement Ledger
+              </h4>
+              <p className="text-[11px] text-slate-500">
+                Click any employee row to view itemized vouchers, attached receipts, and payroll/bank settlement status.
+              </p>
+            </div>
           </div>
-          {canEdit && (
-            <button
-              type="button"
-              onClick={openCreateModal}
-              className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold rounded-lg cursor-pointer"
-            >
-              <Plus className="w-3.5 h-3.5" /> Record Expense / Claim
-            </button>
-          )}
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[780px] text-left text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 text-slate-500 font-semibold uppercase tracking-wider">
+                <tr>
+                  <th className="py-2.5 px-4">Employee</th>
+                  <th className="py-2.5 px-3 text-center">Claims</th>
+                  <th className="py-2.5 px-3 text-right">Submitted</th>
+                  <th className="py-2.5 px-3 text-right">Pending Approval</th>
+                  <th className="py-2.5 px-3 text-right">Approved Unpaid (acc-2200)</th>
+                  <th className="py-2.5 px-3 text-right">Paid via Payroll</th>
+                  <th className="py-2.5 px-3 text-right">Paid Separately</th>
+                  <th className="py-2.5 px-4 text-right">Rejected</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {employeeLedger.rows.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="py-8 text-center text-slate-500">
+                      No employee reimbursement claims recorded yet.
+                    </td>
+                  </tr>
+                ) : (
+                  <>
+                    {employeeLedger.rows.map(row => (
+                      <tr
+                        key={row.employeeId}
+                        onClick={() => {
+                          setEmployeeFilterId(row.employeeId);
+                          setFilterType('REIMBURSEMENT');
+                          setSubView('REGISTER');
+                        }}
+                        className="hover:bg-amber-50/40 cursor-pointer transition-colors"
+                      >
+                        <td className="py-2.5 px-4">
+                          <div className="font-bold text-slate-900">{row.employeeName}</div>
+                          <div className="text-[11px] text-slate-500 font-mono">
+                            {row.employeeCode || row.employeeId}
+                            {row.department ? ` · ${row.department}` : ''}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 text-center font-mono tabular-nums text-slate-700">
+                          {row.claimCount}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-semibold text-slate-900">
+                          {formatINR(row.submittedTotal)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-700">
+                          {formatINR(row.pendingAmount)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums font-bold text-sky-700">
+                          {formatINR(row.approvedUnpaidAmount)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-indigo-700">
+                          {formatINR(row.paidViaPayrollAmount)}
+                        </td>
+                        <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700">
+                          {formatINR(row.paidSeparatelyAmount)}
+                        </td>
+                        <td className="py-2.5 px-4 text-right font-mono tabular-nums text-rose-600">
+                          {formatINR(row.rejectedAmount)}
+                        </td>
+                      </tr>
+                    ))}
+                    <tr className="bg-slate-50 font-bold border-t-2 border-slate-200">
+                      <td className="py-2.5 px-4 text-slate-900 uppercase text-[11px]">Total</td>
+                      <td className="py-2.5 px-3 text-center font-mono tabular-nums">{employeeLedger.summary.claimCount}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums">{formatINR(employeeLedger.summary.submittedTotal)}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-700">{formatINR(employeeLedger.summary.pendingAmount)}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-sky-700">{formatINR(employeeLedger.summary.approvedUnpaidAmount)}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-indigo-700">{formatINR(employeeLedger.summary.paidViaPayrollAmount)}</td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700">{formatINR(employeeLedger.summary.paidSeparatelyAmount)}</td>
+                      <td className="py-2.5 px-4 text-right font-mono tabular-nums text-rose-600">{formatINR(employeeLedger.summary.rejectedAmount)}</td>
+                    </tr>
+                  </>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
-      </div>
+      ) : (
+        <>
+          {/* Controls */}
+          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'ALL', label: `All (${expenses.length})` },
+                  { id: 'DIRECT_EXPENSE', label: 'Direct Expenses' },
+                  { id: 'REIMBURSEMENT', label: 'Employee Reimbursements' },
+                  { id: 'PENDING_APPROVAL', label: `Pending Approval (${totals.pendingCount})` }
+                ] as const
+              ).map(t => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setFilterType(t.id)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
+                    filterType === t.id ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+              <div className="relative flex-1 sm:flex-none min-w-0">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={e => setSearch(e.target.value)}
+                  placeholder="Search voucher, payee, ledger..."
+                  className="pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg w-full sm:w-52"
+                />
+              </div>
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={openCreateModal}
+                  className="w-full sm:w-auto justify-center inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Record Expense / Claim
+                </button>
+              )}
+            </div>
+          </div>
 
       {/* Mobile Cards + Desktop Table */}
       <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -690,7 +1041,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                         </button>
                       </>
                     )}
-                    {canApprove && st === 'APPROVED' && (
+                    {canApprove && st === 'APPROVED' && String(exp.settlementMethod || '').toUpperCase() !== 'PAYROLL' && (
                       <button
                         type="button"
                         onClick={() => {
@@ -702,6 +1053,15 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                         <Wallet className="w-3 h-3" /> Pay
                       </button>
                     )}
+                    {Array.isArray(exp.attachments) && exp.attachments.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void openBillPreviewModal(exp, 0)}
+                        className="inline-flex items-center gap-1 text-sky-700 hover:text-sky-900 font-semibold cursor-pointer"
+                      >
+                        <Paperclip className="w-3.5 h-3.5" /> Bills ({exp.attachments.length})
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => onOpenXml(generateTallyExpenseXML(exp, settings))}
@@ -709,7 +1069,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                     >
                       <FileCode className="w-3.5 h-3.5" /> XML
                     </button>
-                    {canApprove && (
+                    {canApprove && String(exp.settlementMethod || '').toUpperCase() !== 'PAYROLL' && (
                       <button
                         type="button"
                         disabled={busyId === exp.id}
@@ -735,7 +1095,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                 <th className="py-2.5 px-4">Payee / Employee</th>
                 <th className="py-2.5 px-4">Expense Ledger / Project</th>
                 <th className="py-2.5 px-4 text-right">Amount (₹)</th>
-                <th className="py-2.5 px-4">Workflow Status</th>
+                <th className="py-2.5 px-4">Workflow & Settlement</th>
                 <th className="py-2.5 px-4 text-right">Actions</th>
               </tr>
             </thead>
@@ -749,6 +1109,8 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
               ) : (
                 filtered.map(exp => {
                   const st = exp.status || 'APPROVED';
+                  const sm = String(exp.settlementMethod || 'NONE').toUpperCase();
+                  const attCount = Array.isArray(exp.attachments) ? exp.attachments.length : 0;
                   const expTds = round2(Number(exp.tdsAmount || 0));
                   const expNet = exp.netPayable !== undefined ? round2(Number(exp.netPayable)) : round2(Math.max(0, Number(exp.amount || 0) - expTds));
                   const primaryPayee =
@@ -763,7 +1125,20 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                     (exp.category && exp.category !== 'General Expense' ? exp.category : 'General Expense');
                   return (
                     <tr key={exp.id} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-4 font-mono font-bold text-slate-900 whitespace-nowrap">{exp.expenseNumber}</td>
+                      <td className="py-2.5 px-4 font-mono font-bold text-slate-900 whitespace-nowrap">
+                        <div>{exp.expenseNumber}</div>
+                        {attCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => void openBillPreviewModal(exp, 0)}
+                            className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-50 border border-sky-200 text-sky-700 text-[10px] font-semibold cursor-pointer"
+                            title="Preview uploaded bill attachments"
+                          >
+                            <Paperclip className="w-2.5 h-2.5" />
+                            <span>{attCount} bill{attCount > 1 ? 's' : ''}</span>
+                          </button>
+                        )}
+                      </td>
                       <td className="py-2.5 px-4 whitespace-nowrap">
                         <div className="font-medium text-slate-800">
                           {resolveEntryTypeMeta(exp.expenseType, entryTypeOptions).label}
@@ -793,16 +1168,29 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                       </td>
                       <td className="py-2.5 px-4 whitespace-nowrap">
                         <span
-                          className={`font-semibold ${
-                            st === 'PAID' || st === 'APPROVED'
-                              ? 'text-emerald-700'
-                              : st === 'REJECTED'
-                              ? 'text-rose-700'
-                              : 'text-amber-700'
+                          className={`inline-block px-2 py-0.5 rounded border text-[10px] font-bold uppercase ${
+                            st === 'PAID'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : st === 'APPROVED'
+                                ? 'bg-sky-50 text-sky-700 border-sky-200'
+                                : st === 'REJECTED'
+                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                  : 'bg-amber-50 text-amber-700 border-amber-200'
                           }`}
                         >
                           {st}
                         </span>
+                        {sm === 'PAYROLL' && (
+                          <div className="text-[10px] font-mono text-indigo-700 mt-1">
+                            Payroll · {exp.payslipNumber || 'Linked'}
+                          </div>
+                        )}
+                        {sm === 'SEPARATE_PAYMENT' && (
+                          <div className="text-[10px] font-mono text-emerald-700 mt-1">Paid Separately</div>
+                        )}
+                        {sm === 'NONE' && st === 'APPROVED' && (exp.isEmployeeClaim || exp.expenseType === 'REIMBURSEMENT') && (
+                          <div className="text-[10px] font-mono text-slate-500 mt-1">Payable (acc-2200)</div>
+                        )}
                       </td>
                       <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-2">
                         <button
@@ -813,7 +1201,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                         >
                           <Eye className="w-3.5 h-3.5" />
                         </button>
-                        {canEdit && (
+                        {canEdit && sm !== 'PAYROLL' && (
                           <button
                             type="button"
                             onClick={() => openEditModal(exp)}
@@ -836,7 +1224,11 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                             <button
                               type="button"
                               disabled={busyId === exp.id}
-                              onClick={() => setRejectTargetId(exp.id)}
+                              onClick={() => {
+                                setRejectError(null);
+                                setRejectReason('');
+                                setRejectTargetId(exp.id);
+                              }}
                               className="inline-flex items-center gap-1 text-rose-700 hover:text-rose-800 font-semibold cursor-pointer"
                             >
                               <XCircle className="w-3.5 h-3.5" /> Reject
@@ -844,16 +1236,25 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                           </>
                         )}
                         {canApprove && st === 'APPROVED' && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setPayError(null);
-                              setPayModalExpense(exp);
-                            }}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded text-xs font-semibold cursor-pointer"
-                          >
-                            <Wallet className="w-3 h-3" /> Pay
-                          </button>
+                          sm === 'PAYROLL' ? (
+                            <span
+                              className="inline-flex items-center px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[10px] font-semibold"
+                              title="Settled via monthly Payroll; direct payout disabled to prevent duplicate payment."
+                            >
+                              In Payroll
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPayError(null);
+                                setPayModalExpense(exp);
+                              }}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded text-xs font-semibold cursor-pointer"
+                            >
+                              <Wallet className="w-3 h-3" /> Pay
+                            </button>
+                          )
                         )}
                         <button
                           type="button"
@@ -862,7 +1263,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                         >
                           <FileCode className="w-3.5 h-3.5" /> XML
                         </button>
-                        {canApprove && (
+                        {canApprove && sm !== 'PAYROLL' && (
                           <button
                             type="button"
                             disabled={busyId === exp.id}
@@ -882,25 +1283,35 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
           </table>
         </div>
       </div>
+        </>
+      )}
 
       {/* Reject Reason Modal */}
       {rejectTargetId && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/50">
           <div className="w-full max-w-sm max-h-[90vh] overflow-y-auto bg-white rounded-xl border border-slate-200 shadow-xl p-4 sm:p-5 space-y-3">
             <h4 className="text-sm font-bold text-slate-900">Reject Expense Claim</h4>
-            <input
-              type="text"
+            <p className="text-[11px] text-slate-500">
+              Rejection remarks are mandatory and visible to the submitting employee.
+            </p>
+            <textarea
+              rows={2}
               value={rejectReason}
-              onChange={e => setRejectReason(e.target.value)}
-              placeholder="Reason for rejection"
+              onChange={e => {
+                setRejectReason(e.target.value);
+                setRejectError(null);
+              }}
+              placeholder="Mandatory reason for rejection..."
               className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
             />
+            {rejectError && <p className="text-[11px] text-rose-600 font-semibold">{rejectError}</p>}
             <div className="flex flex-wrap justify-end gap-2">
               <button
                 type="button"
                 onClick={() => {
                   setRejectTargetId(null);
                   setRejectReason('');
+                  setRejectError(null);
                 }}
                 className="px-3 py-1.5 text-xs font-semibold text-slate-600 cursor-pointer"
               >
@@ -908,8 +1319,9 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
               </button>
               <button
                 type="button"
+                disabled={!rejectReason.trim() || busyId === rejectTargetId}
                 onClick={() => handleDecision(rejectTargetId, 'REJECTED', rejectReason)}
-                className="px-4 py-1.5 bg-rose-600 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                className="px-4 py-1.5 bg-rose-600 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-50"
               >
                 Confirm Rejection
               </button>
@@ -1398,10 +1810,59 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                   <span className="text-slate-800">{viewExpense.paidBy}</span>
                 </div>
               )}
+              {viewExpense.approvalJournalEntryId && (
+                <div className="flex flex-wrap justify-between gap-1">
+                  <span className="text-slate-500">Accrual Journal (acc-2200):</span>
+                  <span className="font-mono text-sky-700 break-all">{viewExpense.approvalJournalEntryId}</span>
+                </div>
+              )}
               {viewExpense.journalEntryId && (
                 <div className="flex flex-wrap justify-between gap-1">
-                  <span className="text-slate-500">Journal Ref:</span>
+                  <span className="text-slate-500">Settlement Journal:</span>
                   <span className="font-mono text-slate-700 break-all">{viewExpense.journalEntryId}</span>
+                </div>
+              )}
+              {viewExpense.settlementMethod && viewExpense.settlementMethod !== 'NONE' && (
+                <div className="flex flex-wrap justify-between gap-1">
+                  <span className="text-slate-500">Settlement Channel:</span>
+                  <span className="font-mono text-indigo-700">
+                    {viewExpense.settlementMethod === 'PAYROLL'
+                      ? `Payroll (${viewExpense.payslipNumber || viewExpense.payslipId})`
+                      : 'Direct Cash / Bank Payout'}
+                  </span>
+                </div>
+              )}
+              {Array.isArray(viewExpense.attachments) && viewExpense.attachments.length > 0 && (
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded space-y-1.5">
+                  <span className="font-semibold text-slate-600 block">
+                    Attached Bills ({viewExpense.attachments.length})
+                  </span>
+                  <div className="flex flex-wrap gap-1.5">
+                    {viewExpense.attachments.map((att, idx) => (
+                      <button
+                        key={att.id}
+                        type="button"
+                        onClick={() => void openBillPreviewModal(viewExpense, idx)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white border border-slate-200 hover:bg-slate-100 text-[11px] font-semibold text-slate-700 cursor-pointer"
+                      >
+                        <Paperclip className="w-3 h-3 text-amber-600" />
+                        <span className="truncate max-w-[160px]">{att.fileName}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {Array.isArray(viewExpense.approvalHistory) && viewExpense.approvalHistory.length > 0 && (
+                <div className="p-2.5 bg-slate-50 border border-slate-200 rounded space-y-1.5">
+                  <span className="font-semibold text-slate-600 block">Approval & Audit Trail</span>
+                  <div className="space-y-1">
+                    {viewExpense.approvalHistory.map((h, idx) => (
+                      <div key={idx} className="text-[11px] text-slate-600 border-b border-slate-200/70 pb-1 last:border-b-0 last:pb-0">
+                        <span className="font-bold text-slate-800">{h.action}</span> · {h.actorName}
+                        {h.remarks ? ` — ${h.remarks}` : ''}
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
               {viewExpense.rejectionReason && (
@@ -1579,6 +2040,97 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
           void onRefresh();
         }}
       />
+
+      {/* Authenticated Bill Attachment Preview Modal */}
+      {billPreview.isOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between bg-slate-50">
+              <div>
+                <h4 className="text-sm font-bold text-slate-900">
+                  Bill Attachments · {billPreview.voucherNo}
+                </h4>
+                <p className="text-[11px] text-slate-500 font-mono">
+                  {billPreview.attachments[billPreview.activeIndex]?.fileName}
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                {billPreview.attachments[billPreview.activeIndex] && (
+                  <button
+                    type="button"
+                    onClick={() => void handleDownloadBillAttachment(billPreview.attachments[billPreview.activeIndex])}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Download</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={closeBillPreviewModal}
+                  className="p-1.5 text-slate-500 hover:bg-slate-200 rounded-lg cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+
+            {billPreview.attachments.length > 1 && (
+              <div className="px-4 py-2 border-b border-slate-200 flex items-center gap-1.5 overflow-x-auto bg-slate-50">
+                {billPreview.attachments.map((att, idx) => (
+                  <button
+                    key={att.id}
+                    type="button"
+                    onClick={() => {
+                      setBillPreview(prev => ({ ...prev, activeIndex: idx }));
+                      void loadBillAttachmentBlob(att);
+                    }}
+                    className={`px-2.5 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                      idx === billPreview.activeIndex
+                        ? 'bg-amber-500 text-white'
+                        : 'bg-white border border-slate-200 text-slate-700'
+                    }`}
+                  >
+                    {att.fileName}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            <div className="p-4 flex-1 overflow-auto bg-slate-100 flex items-center justify-center min-h-[340px]">
+              {billPreview.loading ? (
+                <div className="flex items-center gap-2 text-xs text-slate-600">
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-600" />
+                  <span>Loading bill preview...</span>
+                </div>
+              ) : billPreview.error ? (
+                <div className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg p-3">
+                  {billPreview.error}
+                </div>
+              ) : billPreview.blobUrl ? (
+                billPreview.mimeType.toLowerCase().includes('pdf') ||
+                billPreview.attachments[billPreview.activeIndex]?.fileName?.toLowerCase().endsWith('.pdf') ? (
+                  <iframe
+                    src={billPreview.blobUrl}
+                    title="Expense Bill PDF"
+                    className="w-full h-[65vh] rounded-lg border border-slate-200 bg-white"
+                  />
+                ) : (
+                  <img
+                    src={billPreview.blobUrl}
+                    alt="Expense Bill"
+                    className="max-w-full max-h-[65vh] object-contain rounded-lg border border-slate-200 bg-white"
+                  />
+                )
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

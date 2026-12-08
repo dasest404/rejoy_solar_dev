@@ -274,10 +274,52 @@ CREATE TABLE IF NOT EXISTS `solar_expenses` (
   `notes` TEXT,
   `receipt_url` TEXT,
   `approved_by` VARCHAR(255) DEFAULT '',
+  `expense_type` VARCHAR(64) DEFAULT 'DIRECT_EXPENSE',
+  `is_employee_claim` TINYINT(1) NOT NULL DEFAULT 0,
+  `status` VARCHAR(32) DEFAULT 'PAID',
+  `employee_id` VARCHAR(64) DEFAULT '',
+  `employee_name` VARCHAR(255) DEFAULT '',
+  `payroll_month` VARCHAR(16) DEFAULT '',
+  `description` TEXT,
+  `attachments_json` LONGTEXT DEFAULT NULL,
+  `gst_amount` DECIMAL(14,2) DEFAULT 0.00,
+  `itc_eligible` TINYINT(1) DEFAULT 0,
+  `bank_account_id` VARCHAR(64) DEFAULT '',
+  `expense_account_id` VARCHAR(64) DEFAULT '',
+  `journal_entry_id` VARCHAR(64) DEFAULT '',
+  `approval_journal_entry_id` VARCHAR(64) DEFAULT '',
+  `submitted_by` VARCHAR(255) DEFAULT '',
+  `submitted_at` VARCHAR(64) DEFAULT NULL,
+  `reviewed_by` VARCHAR(255) DEFAULT '',
+  `reviewed_at` VARCHAR(64) DEFAULT NULL,
+  `approved_at` VARCHAR(64) DEFAULT NULL,
+  `rejection_reason` TEXT,
+  `approval_history_json` LONGTEXT DEFAULT NULL,
+  `settlement_method` VARCHAR(32) DEFAULT 'NONE',
+  `payslip_id` VARCHAR(64) DEFAULT '',
+  `payslip_number` VARCHAR(64) DEFAULT '',
+  `reimbursed_in_payroll_at` VARCHAR(64) DEFAULT NULL,
+  `paid_at` VARCHAR(64) DEFAULT NULL,
+  `paid_by` VARCHAR(255) DEFAULT '',
   `tally_sync_status` VARCHAR(32) DEFAULT 'NOT SYNCED',
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_expenses_project` (`project_id`),
-  INDEX `idx_expenses_category` (`category`)
+  INDEX `idx_expenses_category` (`category`),
+  INDEX `idx_expenses_claim` (`is_employee_claim`, `status`),
+  INDEX `idx_expenses_payslip` (`payslip_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS `solar_expense_attachments` (
+  `id` VARCHAR(64) PRIMARY KEY,
+  `expense_id` VARCHAR(64) NOT NULL,
+  `file_name` VARCHAR(255) NOT NULL,
+  `file_url` TEXT NOT NULL,
+  `file_path` VARCHAR(512) NOT NULL,
+  `mime_type` VARCHAR(128) NOT NULL,
+  `file_size` BIGINT NOT NULL DEFAULT 0,
+  `uploaded_by` VARCHAR(255) DEFAULT '',
+  `uploaded_at` VARCHAR(64) DEFAULT NULL,
+  INDEX `idx_exp_att_expense` (`expense_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS `solar_acc_creditors` (
@@ -403,6 +445,12 @@ CREATE TABLE IF NOT EXISTS `solar_payslips` (
   `overtime_rate` DECIMAL(10,2) DEFAULT 0.00,
   `payment_mode` VARCHAR(64) DEFAULT 'NEFT/RTGS Bank Transfer',
   `bank_reference_no` VARCHAR(128) DEFAULT '',
+  `allowances_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `tds_amount` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `expense_reimbursements_json` LONGTEXT DEFAULT NULL,
+  `expense_reimbursement_total` DECIMAL(14,2) NOT NULL DEFAULT 0.00,
+  `bank_account_id` VARCHAR(64) DEFAULT '',
+  `journal_entry_id` VARCHAR(64) DEFAULT '',
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   INDEX `idx_payslips_emp` (`employee_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

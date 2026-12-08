@@ -2926,6 +2926,115 @@ class ApiClient {
       vendorBills: Array.isArray(data.vendorBills) ? data.vendorBills : []
     };
   }
+
+  // --- Employee Expense Claims & Approval Workflow ---
+  async getEmployeeExpenseClaims(params: {
+    scope?: 'all' | 'mine';
+    employeeId?: string;
+    status?: string;
+    month?: string;
+  } = {}): Promise<any[]> {
+    const qs = new URLSearchParams();
+    if (params.scope) qs.set('scope', params.scope);
+    if (params.employeeId) qs.set('employeeId', params.employeeId);
+    if (params.status) qs.set('status', params.status);
+    if (params.month) qs.set('month', params.month);
+    const q = qs.toString();
+    const res = await this.request(`${this.baseUrl}/expense-claims${q ? `?${q}` : ''}`, {
+      headers: this.getAuthHeaders()
+    });
+    const data = await this.parseJsonResponse(res, 'Failed to fetch employee expense claims');
+    return Array.isArray(data.data) ? data.data : (Array.isArray(data) ? data : []);
+  }
+
+  async saveEmployeeExpenseClaim(payload: any): Promise<any> {
+    const isEdit = Boolean(payload?.id);
+    const url = isEdit
+      ? `${this.baseUrl}/expense-claims/${encodeURIComponent(payload.id)}`
+      : `${this.baseUrl}/expense-claims`;
+    const res = await this.request(url, {
+      method: isEdit ? 'PUT' : 'POST',
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    const data = await this.parseJsonResponse(res, isEdit ? 'Failed to update expense claim' : 'Failed to submit expense claim');
+    return data.data || data;
+  }
+
+  async uploadExpenseClaimAttachment(
+    claimId: string,
+    payload: { fileName: string; fileData: string; mimeType?: string }
+  ): Promise<{ attachment: any; attachments: any[] }> {
+    const res = await this.request(
+      `${this.baseUrl}/expense-claims/${encodeURIComponent(claimId)}/attachments`,
+      {
+        method: 'POST',
+        headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify(payload)
+      }
+    );
+    const data = await this.parseJsonResponse(res, 'Failed to upload expense claim attachment');
+    return {
+      attachment: data.attachment,
+      attachments: Array.isArray(data.attachments) ? data.attachments : []
+    };
+  }
+
+  async deleteExpenseClaimAttachment(
+    claimId: string,
+    attachmentId: string
+  ): Promise<{ attachments: any[] }> {
+    const res = await this.request(
+      `${this.baseUrl}/expense-claims/${encodeURIComponent(claimId)}/attachments/${encodeURIComponent(attachmentId)}`,
+      {
+        method: 'DELETE',
+        headers: this.getAuthHeaders()
+      }
+    );
+    const data = await this.parseJsonResponse(res, 'Failed to delete expense claim attachment');
+    return {
+      attachments: Array.isArray(data.attachments) ? data.attachments : []
+    };
+  }
+
+  async approveEmployeeExpenseClaim(id: string, remarks?: string): Promise<any> {
+    const res = await this.request(`${this.baseUrl}/expense-claims/${encodeURIComponent(id)}/approve`, {
+      method: 'POST',
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ remarks: remarks || '' })
+    });
+    const data = await this.parseJsonResponse(res, 'Failed to approve expense claim');
+    return data.data || data;
+  }
+
+  async rejectEmployeeExpenseClaim(id: string, reason: string): Promise<any> {
+    const res = await this.request(`${this.baseUrl}/expense-claims/${encodeURIComponent(id)}/reject`, {
+      method: 'POST',
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ reason })
+    });
+    const data = await this.parseJsonResponse(res, 'Failed to reject expense claim');
+    return data.data || data;
+  }
+
+  async payEmployeeExpenseClaim(id: string, payload: { bankAccountId: string; paidDate?: string; remarks?: string }): Promise<any> {
+    const res = await this.request(`${this.baseUrl}/expense-claims/${encodeURIComponent(id)}/pay`, {
+      method: 'POST',
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    const data = await this.parseJsonResponse(res, 'Failed to record direct reimbursement payout');
+    return data.data || data;
+  }
+
+  async deleteEmployeeExpenseClaim(id: string): Promise<boolean> {
+    const res = await this.request(`${this.baseUrl}/expense-claims/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: this.getAuthHeaders()
+    });
+    await this.parseJsonResponse(res, 'Failed to delete expense claim');
+    return true;
+  }
 }
 
 export interface EmailSettingsInfo {

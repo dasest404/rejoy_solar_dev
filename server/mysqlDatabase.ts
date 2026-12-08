@@ -314,7 +314,13 @@ class MySqlDatabaseManager {
           overtime_hours: "DECIMAL(6,2) DEFAULT 0.00",
           overtime_rate: "DECIMAL(10,2) DEFAULT 0.00",
           payment_mode: "VARCHAR(64) DEFAULT 'NEFT/RTGS Bank Transfer'",
-          bank_reference_no: "VARCHAR(128) DEFAULT ''"
+          bank_reference_no: "VARCHAR(128) DEFAULT ''",
+          allowances_amount: "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+          tds_amount: "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+          expense_reimbursements_json: "LONGTEXT DEFAULT NULL",
+          expense_reimbursement_total: "DECIMAL(14,2) NOT NULL DEFAULT 0.00",
+          bank_account_id: "VARCHAR(64) DEFAULT ''",
+          journal_entry_id: "VARCHAR(64) DEFAULT ''"
         };
         for (const [col, typeDef] of Object.entries(neededPayslipCols)) {
           if (!existing.has(col.toLowerCase())) {
@@ -323,6 +329,23 @@ class MySqlDatabaseManager {
             } catch {}
           }
         }
+      } catch {}
+
+      try {
+        await this.pool.query(`
+          CREATE TABLE IF NOT EXISTS \`solar_expense_attachments\` (
+            \`id\` VARCHAR(64) PRIMARY KEY,
+            \`expense_id\` VARCHAR(64) NOT NULL,
+            \`file_name\` VARCHAR(255) NOT NULL,
+            \`file_url\` TEXT NOT NULL,
+            \`file_path\` VARCHAR(512) NOT NULL,
+            \`mime_type\` VARCHAR(128) NOT NULL,
+            \`file_size\` BIGINT NOT NULL DEFAULT 0,
+            \`uploaded_by\` VARCHAR(255) DEFAULT '',
+            \`uploaded_at\` VARCHAR(64) DEFAULT NULL,
+            INDEX \`idx_exp_att_expense\` (\`expense_id\`)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        `);
       } catch {}
 
       // Auto-migrate extended columns on Sales & Purchase ERP tables
@@ -393,10 +416,14 @@ class MySqlDatabaseManager {
           journal_entry_id: "VARCHAR(64) DEFAULT ''"
         },
         solar_expenses: {
-          expense_type: "VARCHAR(32) DEFAULT 'DIRECT_EXPENSE'",
+          expense_type: "VARCHAR(64) DEFAULT 'DIRECT_EXPENSE'",
+          is_employee_claim: "TINYINT(1) NOT NULL DEFAULT 0",
           status: "VARCHAR(32) DEFAULT 'PAID'",
           employee_id: "VARCHAR(64) DEFAULT ''",
           employee_name: "VARCHAR(255) DEFAULT ''",
+          payroll_month: "VARCHAR(16) DEFAULT ''",
+          description: "TEXT",
+          attachments_json: "LONGTEXT DEFAULT NULL",
           vendor_id: "VARCHAR(64) DEFAULT ''",
           creditor_id: "VARCHAR(64) DEFAULT ''",
           creditor_name: "VARCHAR(255) DEFAULT ''",
@@ -408,8 +435,18 @@ class MySqlDatabaseManager {
           bank_account_id: "VARCHAR(64) DEFAULT ''",
           expense_account_id: "VARCHAR(64) DEFAULT ''",
           journal_entry_id: "VARCHAR(64) DEFAULT ''",
+          approval_journal_entry_id: "VARCHAR(64) DEFAULT ''",
+          submitted_by: "VARCHAR(255) DEFAULT ''",
+          submitted_at: "VARCHAR(64) DEFAULT NULL",
+          reviewed_by: "VARCHAR(255) DEFAULT ''",
+          reviewed_at: "VARCHAR(64) DEFAULT NULL",
           approved_at: "VARCHAR(64) DEFAULT NULL",
           rejection_reason: "TEXT",
+          approval_history_json: "LONGTEXT DEFAULT NULL",
+          settlement_method: "VARCHAR(32) DEFAULT 'NONE'",
+          payslip_id: "VARCHAR(64) DEFAULT ''",
+          payslip_number: "VARCHAR(64) DEFAULT ''",
+          reimbursed_in_payroll_at: "VARCHAR(64) DEFAULT NULL",
           paid_at: "VARCHAR(64) DEFAULT NULL",
           paid_by: "VARCHAR(255) DEFAULT ''"
         },
@@ -6367,6 +6404,35 @@ class MySqlDatabaseManager {
     if (!this.isConnected) return this.getFallbackItems('expenses');
     this.assertDbConnected();
     const [rows] = await this.pool!.query('SELECT * FROM `solar_expenses` ORDER BY `created_at` DESC');
+    const expRows = (rows as any[]) || [];
+    const attachmentsMap = new Map<string, any[]>();
+    if (expRows.length > 0) {
+      try {
+        const expIds = expRows.map(r => r.id).filter(Boolean);
+        if (expIds.length > 0) {
+          const ph = expIds.map(() => '?').join(',');
+          const [attRows] = await this.pool!.query(
+            `SELECT * FROM \`solar_expense_attachments\` WHERE \`expense_id\` IN (${ph}) ORDER BY \`uploaded_at\` ASC`,
+            expIds
+          );
+          for (const a of (attRows as any[]) || []) {
+            const arr = attachmentsMap.get(a.expense_id) || [];
+            arr.push({
+              id: a.id,
+              expenseId: a.expense_id,
+              fileName: a.file_name,
+              fileUrl: a.file_url,
+              mimeType: a.mime_type,
+              fileSize: Number(a.file_size || 0),
+              uploadedAt: a.uploaded_at || '',
+              uploadedBy: a.uploaded_by || ''
+            });
+            attachmentsMap.set(a.expense_id, arr);
+          }
+        }
+      } catch {}
+    }
+
     const formatDateOnly = (raw: any): string => {
       if (raw instanceof Date) {
         return `${raw.getFullYear()}-${String(raw.getMonth() + 1).padStart(2, '0')}-${String(raw.getDate()).padStart(2, '0')}`;
@@ -6375,7 +6441,17 @@ class MySqlDatabaseManager {
       const s = String(raw).trim();
       return s.includes('T') ? s.split('T')[0] : (s.length >= 10 ? s.slice(0, 10) : s);
     };
-    const mapped = (rows as any[]).map(r => {
+    const parseJsonArr = (raw: any): any[] => {
+      try {
+        if (!raw) return [];
+        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    };
+
+    const mapped = expRows.map(r => {
       const expDate = formatDateOnly(r.expense_date);
       const amount = Math.round((Number(r.amount) || 0) * 100) / 100;
       const tdsPercentage = Math.round((Number(r.tds_percentage) || 0) * 100) / 100;
@@ -6390,6 +6466,10 @@ class MySqlDatabaseManager {
           : storedNet === 0 && tdsAmount === 0 && amount > 0
           ? computedNet
           : storedNet;
+      const tableAtts = attachmentsMap.get(r.id) || [];
+      const jsonAtts = parseJsonArr(r.attachments_json);
+      const attachments = tableAtts.length > 0 ? tableAtts : jsonAtts;
+
       return {
         id: r.id,
         expenseNumber: r.expense_number,
@@ -6406,12 +6486,16 @@ class MySqlDatabaseManager {
         netPayable,
         expenseDate: expDate,
         date: expDate,
+        payrollMonth: r.payroll_month || (expDate ? expDate.slice(0, 7) : ''),
         paymentMode: r.payment_mode,
         referenceNo: r.reference_no,
+        description: r.description || r.notes || '',
         notes: r.notes,
-        receiptUrl: r.receipt_url,
+        receiptUrl: r.receipt_url || attachments[0]?.fileUrl || '',
+        attachments,
         approvedBy: r.approved_by,
         expenseType: r.expense_type || 'DIRECT_EXPENSE',
+        isEmployeeClaim: Boolean(Number(r.is_employee_claim || 0)) || String(r.expense_type || '').toUpperCase() === 'REIMBURSEMENT',
         status: r.status || 'PAID',
         employeeId: r.employee_id || '',
         employeeName: r.employee_name || '',
@@ -6420,8 +6504,18 @@ class MySqlDatabaseManager {
         bankAccountId: r.bank_account_id || '',
         expenseAccountId: r.expense_account_id || '',
         journalEntryId: r.journal_entry_id || '',
+        approvalJournalEntryId: r.approval_journal_entry_id || '',
+        submittedBy: r.submitted_by || r.employee_name || '',
+        submittedAt: r.submitted_at || (r.created_at ? String(r.created_at) : ''),
+        reviewedBy: r.reviewed_by || r.approved_by || '',
+        reviewedAt: r.reviewed_at || r.approved_at || '',
         approvedAt: r.approved_at || '',
         rejectionReason: r.rejection_reason || '',
+        approvalHistory: parseJsonArr(r.approval_history_json),
+        settlementMethod: r.settlement_method || 'NONE',
+        payslipId: r.payslip_id || '',
+        payslipNumber: r.payslip_number || '',
+        reimbursedInPayrollAt: r.reimbursed_in_payroll_at || '',
         paidAt: r.paid_at || '',
         paidBy: r.paid_by || '',
         tallySyncStatus: r.tally_sync_status,
@@ -6455,10 +6549,22 @@ class MySqlDatabaseManager {
     const netPayable = Math.max(0, Math.round((amount - tdsAmount) * 100) / 100);
     const paymentMode = item.paymentMode ?? item.paymentMethod ?? item.payment_mode ?? existing?.payment_mode ?? 'Bank Payment';
     const referenceNo = item.referenceNo ?? item.referenceNumber ?? item.reference_no ?? existing?.reference_no ?? '';
+    const description = item.description ?? existing?.description ?? item.notes ?? existing?.notes ?? '';
     const notes = item.notes ?? existing?.notes ?? '';
     const receiptUrl = item.receiptUrl ?? item.receipt_url ?? existing?.receipt_url ?? '';
+    const attachmentsJson = item.attachments !== undefined
+      ? JSON.stringify(Array.isArray(item.attachments) ? item.attachments : [])
+      : (existing?.attachments_json || '[]');
     const approvedBy = item.approvedBy ?? item.approved_by ?? existing?.approved_by ?? '';
     const expenseType = item.expenseType ?? item.expense_type ?? existing?.expense_type ?? 'DIRECT_EXPENSE';
+    const isEmployeeClaim = (
+      item.isEmployeeClaim !== undefined
+        ? Boolean(item.isEmployeeClaim)
+        : (existing?.is_employee_claim !== undefined
+            ? Boolean(Number(existing.is_employee_claim))
+            : String(expenseType).toUpperCase() === 'REIMBURSEMENT')
+    ) ? 1 : 0;
+    const payrollMonth = item.payrollMonth ?? item.payroll_month ?? existing?.payroll_month ?? expDate.slice(0, 7);
     const status = item.status ?? existing?.status ?? 'PAID';
     const employeeId = item.employeeId ?? item.employee_id ?? existing?.employee_id ?? '';
     const employeeName = item.employeeName ?? item.employee_name ?? existing?.employee_name ?? '';
@@ -6467,8 +6573,20 @@ class MySqlDatabaseManager {
     const bankAccountId = item.bankAccountId ?? item.bank_account_id ?? existing?.bank_account_id ?? '';
     const expenseAccountId = item.expenseAccountId ?? item.expense_account_id ?? existing?.expense_account_id ?? '';
     const journalEntryId = item.journalEntryId ?? item.journal_entry_id ?? existing?.journal_entry_id ?? '';
+    const approvalJournalEntryId = item.approvalJournalEntryId ?? item.approval_journal_entry_id ?? existing?.approval_journal_entry_id ?? '';
+    const submittedBy = item.submittedBy ?? item.submitted_by ?? existing?.submitted_by ?? employeeName;
+    const submittedAt = item.submittedAt ?? item.submitted_at ?? existing?.submitted_at ?? new Date().toISOString();
+    const reviewedBy = item.reviewedBy ?? item.reviewed_by ?? existing?.reviewed_by ?? approvedBy;
+    const reviewedAt = item.reviewedAt ?? item.reviewed_at ?? existing?.reviewed_at ?? item.approvedAt ?? existing?.approved_at ?? null;
     const approvedAt = item.approvedAt ?? item.approved_at ?? existing?.approved_at ?? null;
     const rejectionReason = item.rejectionReason ?? item.rejection_reason ?? existing?.rejection_reason ?? '';
+    const approvalHistoryJson = item.approvalHistory !== undefined
+      ? JSON.stringify(Array.isArray(item.approvalHistory) ? item.approvalHistory : [])
+      : (existing?.approval_history_json || '[]');
+    const settlementMethod = item.settlementMethod ?? item.settlement_method ?? existing?.settlement_method ?? 'NONE';
+    const payslipId = item.payslipId ?? item.payslip_id ?? existing?.payslip_id ?? '';
+    const payslipNumber = item.payslipNumber ?? item.payslip_number ?? existing?.payslip_number ?? '';
+    const reimbursedInPayrollAt = item.reimbursedInPayrollAt ?? item.reimbursed_in_payroll_at ?? existing?.reimbursed_in_payroll_at ?? null;
     const paidAt = item.paidAt ?? item.paid_at ?? existing?.paid_at ?? null;
     const paidBy = item.paidBy ?? item.paid_by ?? existing?.paid_by ?? '';
     const tallySyncStatus = item.tallySyncStatus ?? item.tally_sync_status ?? existing?.tally_sync_status ?? 'NOT SYNCED';
@@ -6478,12 +6596,15 @@ class MySqlDatabaseManager {
         \`id\`, \`expense_number\`, \`project_id\`, \`project_code\`,
         \`vendor_id\`, \`vendor_name\`, \`creditor_id\`, \`creditor_name\`,
         \`category\`, \`amount\`, \`tds_percentage\`, \`tds_amount\`, \`net_payable\`,
-        \`expense_date\`, \`payment_mode\`, \`reference_no\`,
-        \`notes\`, \`receipt_url\`, \`approved_by\`,
-        \`expense_type\`, \`status\`, \`employee_id\`, \`employee_name\`, \`gst_amount\`, \`itc_eligible\`,
-        \`bank_account_id\`, \`expense_account_id\`, \`journal_entry_id\`, \`approved_at\`, \`rejection_reason\`, \`paid_at\`, \`paid_by\`,
-        \`tally_sync_status\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        \`expense_date\`, \`payroll_month\`, \`payment_mode\`, \`reference_no\`,
+        \`description\`, \`notes\`, \`receipt_url\`, \`attachments_json\`, \`approved_by\`,
+        \`expense_type\`, \`is_employee_claim\`, \`status\`, \`employee_id\`, \`employee_name\`, \`gst_amount\`, \`itc_eligible\`,
+        \`bank_account_id\`, \`expense_account_id\`, \`journal_entry_id\`, \`approval_journal_entry_id\`,
+        \`submitted_by\`, \`submitted_at\`, \`reviewed_by\`, \`reviewed_at\`,
+        \`approved_at\`, \`rejection_reason\`, \`approval_history_json\`,
+        \`settlement_method\`, \`payslip_id\`, \`payslip_number\`, \`reimbursed_in_payroll_at\`,
+        \`paid_at\`, \`paid_by\`, \`tally_sync_status\`
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         \`project_id\` = VALUES(\`project_id\`), \`project_code\` = VALUES(\`project_code\`),
         \`vendor_id\` = VALUES(\`vendor_id\`), \`vendor_name\` = VALUES(\`vendor_name\`),
@@ -6491,15 +6612,23 @@ class MySqlDatabaseManager {
         \`category\` = VALUES(\`category\`),
         \`amount\` = VALUES(\`amount\`), \`tds_percentage\` = VALUES(\`tds_percentage\`),
         \`tds_amount\` = VALUES(\`tds_amount\`), \`net_payable\` = VALUES(\`net_payable\`),
-        \`expense_date\` = VALUES(\`expense_date\`),
+        \`expense_date\` = VALUES(\`expense_date\`), \`payroll_month\` = VALUES(\`payroll_month\`),
         \`payment_mode\` = VALUES(\`payment_mode\`), \`reference_no\` = VALUES(\`reference_no\`),
-        \`notes\` = VALUES(\`notes\`), \`receipt_url\` = VALUES(\`receipt_url\`),
+        \`description\` = VALUES(\`description\`), \`notes\` = VALUES(\`notes\`),
+        \`receipt_url\` = VALUES(\`receipt_url\`), \`attachments_json\` = VALUES(\`attachments_json\`),
         \`approved_by\` = VALUES(\`approved_by\`), \`expense_type\` = VALUES(\`expense_type\`),
+        \`is_employee_claim\` = VALUES(\`is_employee_claim\`),
         \`status\` = VALUES(\`status\`), \`employee_id\` = VALUES(\`employee_id\`),
         \`employee_name\` = VALUES(\`employee_name\`), \`gst_amount\` = VALUES(\`gst_amount\`),
         \`itc_eligible\` = VALUES(\`itc_eligible\`), \`bank_account_id\` = VALUES(\`bank_account_id\`),
         \`expense_account_id\` = VALUES(\`expense_account_id\`), \`journal_entry_id\` = VALUES(\`journal_entry_id\`),
+        \`approval_journal_entry_id\` = VALUES(\`approval_journal_entry_id\`),
+        \`submitted_by\` = VALUES(\`submitted_by\`), \`submitted_at\` = VALUES(\`submitted_at\`),
+        \`reviewed_by\` = VALUES(\`reviewed_by\`), \`reviewed_at\` = VALUES(\`reviewed_at\`),
         \`approved_at\` = VALUES(\`approved_at\`), \`rejection_reason\` = VALUES(\`rejection_reason\`),
+        \`approval_history_json\` = VALUES(\`approval_history_json\`),
+        \`settlement_method\` = VALUES(\`settlement_method\`), \`payslip_id\` = VALUES(\`payslip_id\`),
+        \`payslip_number\` = VALUES(\`payslip_number\`), \`reimbursed_in_payroll_at\` = VALUES(\`reimbursed_in_payroll_at\`),
         \`paid_at\` = VALUES(\`paid_at\`), \`paid_by\` = VALUES(\`paid_by\`),
         \`tally_sync_status\` = VALUES(\`tally_sync_status\`)
     `;
@@ -6507,12 +6636,19 @@ class MySqlDatabaseManager {
       id, expenseNumber, projectId, projectCode,
       vendorId, vendorName, creditorId, creditorName,
       category, amount, tdsPercentage, tdsAmount, netPayable,
-      expDate, paymentMode, referenceNo,
-      notes, receiptUrl, approvedBy,
-      expenseType, status, employeeId, employeeName, gstAmount, itcEligible,
-      bankAccountId, expenseAccountId, journalEntryId, approvedAt, rejectionReason, paidAt, paidBy,
-      tallySyncStatus
+      expDate, payrollMonth, paymentMode, referenceNo,
+      description, notes, receiptUrl, attachmentsJson, approvedBy,
+      expenseType, isEmployeeClaim, status, employeeId, employeeName, gstAmount, itcEligible,
+      bankAccountId, expenseAccountId, journalEntryId, approvalJournalEntryId,
+      submittedBy, submittedAt, reviewedBy, reviewedAt,
+      approvedAt, rejectionReason, approvalHistoryJson,
+      settlementMethod, payslipId, payslipNumber, reimbursedInPayrollAt,
+      paidAt, paidBy, tallySyncStatus
     ]);
+
+    const parseArrSafe = (raw: string): any[] => {
+      try { const p = JSON.parse(raw); return Array.isArray(p) ? p : []; } catch { return []; }
+    };
 
     const normalized = {
       ...item,
@@ -6531,12 +6667,16 @@ class MySqlDatabaseManager {
       netPayable,
       expenseDate: expDate,
       date: expDate,
+      payrollMonth,
       paymentMode,
       referenceNo,
+      description,
       notes,
       receiptUrl,
+      attachments: parseArrSafe(attachmentsJson),
       approvedBy,
       expenseType,
+      isEmployeeClaim: Boolean(isEmployeeClaim),
       status,
       employeeId,
       employeeName,
@@ -6545,8 +6685,18 @@ class MySqlDatabaseManager {
       bankAccountId,
       expenseAccountId,
       journalEntryId,
+      approvalJournalEntryId,
+      submittedBy,
+      submittedAt,
+      reviewedBy,
+      reviewedAt,
       approvedAt: approvedAt || '',
       rejectionReason,
+      approvalHistory: parseArrSafe(approvalHistoryJson),
+      settlementMethod,
+      payslipId,
+      payslipNumber,
+      reimbursedInPayrollAt: reimbursedInPayrollAt || '',
       paidAt: paidAt || '',
       paidBy,
       tallySyncStatus
@@ -11356,10 +11506,12 @@ class MySqlDatabaseManager {
   public async getPayslips(): Promise<any[]> {
     if (!this.isConnected) return this.getFallbackItems('payslips');
     this.assertDbConnected();
-    const [rows] = await this.pool!.query('SELECT * FROM `solar_payslips` ORDER BY `year` DESC, `month` DESC');
+    const [rows] = await this.pool!.query('SELECT * FROM `solar_payslips` ORDER BY `year` DESC, `month` DESC, `created_at` DESC');
     const mapped = (rows as any[]).map(r => {
       const basicSalary = Number(r.basic_salary) || 0;
-      const allowances = Number(r.allowances) || 0;
+      const overtimeAmount = Number(r.allowances) || 0;
+      const allowancesAmount = Number(r.allowances_amount) || 0;
+      const tdsAmount = Number(r.tds_amount) || 0;
       const netSalary = Number(r.net_salary) || 0;
       let additionalExpenses: any[] = [];
       try {
@@ -11367,6 +11519,14 @@ class MySqlDatabaseManager {
           additionalExpenses = typeof r.additional_expenses_json === 'string'
             ? JSON.parse(r.additional_expenses_json)
             : r.additional_expenses_json;
+        }
+      } catch {}
+      let expenseReimbursements: any[] = [];
+      try {
+        if (r.expense_reimbursements_json) {
+          expenseReimbursements = typeof r.expense_reimbursements_json === 'string'
+            ? JSON.parse(r.expense_reimbursements_json)
+            : r.expense_reimbursements_json;
         }
       } catch {}
       let deductionsList: any[] = [];
@@ -11380,9 +11540,17 @@ class MySqlDatabaseManager {
       const totalAdditionalExpenses = Array.isArray(additionalExpenses)
         ? additionalExpenses.reduce((s, it) => s + (Number(it.amount) || 0), 0)
         : 0;
-      const totalDeductions = deductionsList.length > 0
+      const totalExpenseReimbursements = Number(r.expense_reimbursement_total) || (
+        Array.isArray(expenseReimbursements)
+          ? expenseReimbursements.reduce((s, it) => s + (Number(it.amount) || 0), 0)
+          : 0
+      );
+      const otherDeductionsSum = deductionsList.length > 0
         ? deductionsList.reduce((s, it) => s + (Number(it.amount) || 0), 0)
-        : (Number(r.deductions) || 0);
+        : 0;
+      const totalDeductions = Number(r.deductions) || (otherDeductionsSum + tdsAmount);
+      const grossEarnings = Math.round((basicSalary + overtimeAmount + allowancesAmount + totalAdditionalExpenses + totalExpenseReimbursements) * 100) / 100;
+      const computedNet = Math.max(0, Math.round((grossEarnings - totalDeductions) * 100) / 100);
 
       return {
         id: r.id,
@@ -11394,23 +11562,29 @@ class MySqlDatabaseManager {
         year: Number(r.year) || 2026,
         baseSalary: basicSalary,
         basicSalary: basicSalary,
-        allowances: allowances,
-        overtimeAmount: allowances,
+        allowances: overtimeAmount,
+        allowancesAmount,
+        overtimeAmount,
         overtimeType: (r.overtime_hours && Number(r.overtime_hours) > 0) ? 'CALCULATED' : 'DIRECT',
         overtimeHours: Number(r.overtime_hours) || 0,
         overtimeRatePerHour: Number(r.overtime_rate) || 0,
         totalAdditionalExpenses,
         additionalExpenses: Array.isArray(additionalExpenses) ? additionalExpenses : [],
+        expenseReimbursements: Array.isArray(expenseReimbursements) ? expenseReimbursements : [],
+        totalExpenseReimbursements,
         deductions: Array.isArray(deductionsList) ? deductionsList : [],
+        tdsAmount,
         totalDeductions,
-        grossEarnings: basicSalary + allowances + totalAdditionalExpenses,
-        netPay: netSalary || Math.max(0, basicSalary + allowances + totalAdditionalExpenses - totalDeductions),
-        netSalary: netSalary || Math.max(0, basicSalary + allowances + totalAdditionalExpenses - totalDeductions),
-        paymentStatus: r.payment_status || 'PAID',
+        grossEarnings,
+        netPay: netSalary || computedNet,
+        netSalary: netSalary || computedNet,
+        paymentStatus: r.payment_status || 'GENERATED',
         status: r.payment_status === 'PAID' ? 'PAID' : (r.payment_status || 'GENERATED'),
         paymentDate: r.payment_date,
         paymentMode: r.payment_mode || 'NEFT/RTGS Bank Transfer',
         bankReferenceNo: r.bank_reference_no || '',
+        bankAccountId: r.bank_account_id || '',
+        journalEntryId: r.journal_entry_id || '',
         notes: r.notes || '',
         createdAt: r.created_at
       };
@@ -11419,82 +11593,328 @@ class MySqlDatabaseManager {
     return mapped;
   }
 
-  public async savePayslip(item: any): Promise<any> {
+  public async savePayslip(item: any, actor?: any): Promise<any> {
     this.assertDbConnected();
-    const basicSalary = Number(item.baseSalary ?? item.basicSalary ?? item.basic_salary) || 0;
-    const allowances = Number(item.overtimeAmount ?? item.allowances) || 0;
-    const deductions = Number(item.totalDeductions ?? (Array.isArray(item.deductions) ? item.deductions.reduce((s: number, d: any) => s + (Number(d.amount) || 0), 0) : item.deductions)) || 0;
-    const additionalExpensesJson = item.additionalExpenses ? JSON.stringify(item.additionalExpenses) : (item.additional_expenses_json || '[]');
-    const deductionsJson = item.deductions ? (Array.isArray(item.deductions) ? JSON.stringify(item.deductions) : JSON.stringify([])) : (item.deductions_json || '[]');
-    const totalAdditionalExpenses = Number(item.totalAdditionalExpenses ?? (Array.isArray(item.additionalExpenses) ? item.additionalExpenses.reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0) : 0)) || 0;
-    const netSalary = Number(item.netPay ?? item.netSalary ?? item.net_salary) || Math.max(0, basicSalary + allowances + totalAdditionalExpenses - deductions);
-    const overtimeHours = Number(item.overtimeHours ?? item.overtime_hours) || 0;
-    const overtimeRate = Number(item.overtimeRatePerHour ?? item.overtime_rate) || 0;
-    const paymentMode = item.paymentMode ?? item.payment_mode ?? 'NEFT/RTGS Bank Transfer';
-    const bankRefNo = item.bankReferenceNo ?? item.bank_reference_no ?? '';
+    await accountingService.ensureAccountingSchema(this.pool!);
+    const conn = await this.pool!.getConnection();
+    try {
+      await conn.beginTransaction();
 
-    const sql = `
-      INSERT INTO \`solar_payslips\` (
-        \`id\`, \`employee_id\`, \`employee_name\`, \`month\`, \`year\`,
-        \`basic_salary\`, \`allowances\`, \`deductions\`, \`net_salary\`,
-        \`payment_status\`, \`payment_date\`, \`notes\`,
-        \`additional_expenses_json\`, \`deductions_json\`, \`overtime_hours\`, \`overtime_rate\`,
-        \`payment_mode\`, \`bank_reference_no\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON DUPLICATE KEY UPDATE
-        \`employee_name\` = VALUES(\`employee_name\`),
-        \`month\` = VALUES(\`month\`),
-        \`year\` = VALUES(\`year\`),
-        \`basic_salary\` = VALUES(\`basic_salary\`),
-        \`allowances\` = VALUES(\`allowances\`),
-        \`deductions\` = VALUES(\`deductions\`),
-        \`net_salary\` = VALUES(\`net_salary\`),
-        \`payment_status\` = VALUES(\`payment_status\`),
-        \`payment_date\` = VALUES(\`payment_date\`),
-        \`notes\` = VALUES(\`notes\`),
-        \`additional_expenses_json\` = VALUES(\`additional_expenses_json\`),
-        \`deductions_json\` = VALUES(\`deductions_json\`),
-        \`overtime_hours\` = VALUES(\`overtime_hours\`),
-        \`overtime_rate\` = VALUES(\`overtime_rate\`),
-        \`payment_mode\` = VALUES(\`payment_mode\`),
-        \`bank_reference_no\` = VALUES(\`bank_reference_no\`)
-    `;
+      const id = String(item.id || `pay-${Date.now()}`).trim();
+      const [existingRows]: any = await conn.query('SELECT * FROM `solar_payslips` WHERE `id` = ? LIMIT 1 FOR UPDATE', [id]);
+      const existing = existingRows?.[0] || null;
 
-    await this.pool!.query(sql, [
-      item.id,
-      item.employeeId,
-      item.employeeName,
-      item.month,
-      Number(item.year) || 2026,
-      basicSalary,
-      allowances,
-      deductions,
-      netSalary,
-      item.status || item.paymentStatus || 'UNPAID',
-      item.paymentDate ? String(item.paymentDate).split('T')[0] : null,
-      item.notes || '',
-      additionalExpensesJson,
-      deductionsJson,
-      overtimeHours,
-      overtimeRate,
-      paymentMode,
-      bankRefNo
-    ]);
+      const basicSalary = Math.round((Number(item.baseSalary ?? item.basicSalary ?? item.basic_salary ?? existing?.basic_salary) || 0) * 100) / 100;
+      const overtimeAmount = Math.round((Number(item.overtimeAmount ?? item.allowances ?? existing?.allowances) || 0) * 100) / 100;
+      const allowancesAmount = Math.round((Number(item.allowancesAmount ?? item.allowances_amount ?? existing?.allowances_amount) || 0) * 100) / 100;
+      const tdsAmount = Math.max(0, Math.round((Number(item.tdsAmount ?? item.tds_amount ?? existing?.tds_amount) || 0) * 100) / 100);
+      const deductionsList = Array.isArray(item.deductions) ? item.deductions : [];
+      const deductionsOtherSum = deductionsList.reduce((s: number, d: any) => s + (Number(d.amount) || 0), 0);
+      const totalDeductions = item.totalDeductions !== undefined
+        ? Math.round((Number(item.totalDeductions) || 0) * 100) / 100
+        : (deductionsList.length > 0
+            ? Math.round((deductionsOtherSum + tdsAmount) * 100) / 100
+            : Math.round((Number(existing?.deductions) || tdsAmount) * 100) / 100);
+      const additionalExpensesArr = Array.isArray(item.additionalExpenses) ? item.additionalExpenses : [];
+      const additionalExpensesJson = item.additionalExpenses
+        ? JSON.stringify(additionalExpensesArr)
+        : (item.additional_expenses_json || existing?.additional_expenses_json || '[]');
+      const deductionsJson = item.deductions
+        ? JSON.stringify(deductionsList)
+        : (item.deductions_json || existing?.deductions_json || '[]');
+      const totalAdditionalExpenses = Math.round((Number(item.totalAdditionalExpenses ?? additionalExpensesArr.reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0)) || 0) * 100) / 100;
 
-    const items = this.getFallbackItems('payslips');
-    const idx = items.findIndex(p => p.id === item.id);
-    if (idx >= 0) items[idx] = { ...items[idx], ...item };
-    else items.unshift(item);
-    this.setFallbackItems('payslips', items);
-    return item;
+      const overtimeHours = Number(item.overtimeHours ?? item.overtime_hours ?? existing?.overtime_hours) || 0;
+      const overtimeRate = Number(item.overtimeRatePerHour ?? item.overtime_rate ?? existing?.overtime_rate) || 0;
+      const paymentMode = item.paymentMode ?? item.payment_mode ?? existing?.payment_mode ?? 'NEFT/RTGS Bank Transfer';
+      const bankRefNo = item.bankReferenceNo ?? item.bank_reference_no ?? existing?.bank_reference_no ?? '';
+      const bankAccountId = String(item.bankAccountId ?? item.bank_account_id ?? existing?.bank_account_id ?? '').trim();
+      const status = String(item.status ?? item.paymentStatus ?? existing?.payment_status ?? 'GENERATED').toUpperCase();
+      const paymentDate = item.paymentDate ? String(item.paymentDate).split('T')[0] : (existing?.payment_date || null);
+      const yearNum = Number(item.year ?? existing?.year) || 2026;
+      const monthStr = String(item.month ?? existing?.month ?? '').trim();
+      const employeeId = String(item.employeeId ?? existing?.employee_id ?? '').trim();
+      const employeeName = String(item.employeeName ?? existing?.employee_name ?? '').trim();
+
+      // Compute preliminary totals; linkAndFinalizePayslipExpensesTx will authoritatively validate claims
+      const prelimReimb = Math.round((Number(item.totalExpenseReimbursements ?? (Array.isArray(item.expenseReimbursements) ? item.expenseReimbursements.reduce((s: number, e: any) => s + (Number(e.amount) || 0), 0) : 0)) || 0) * 100) / 100;
+      const prelimNet = Math.max(0, Math.round((basicSalary + overtimeAmount + allowancesAmount + totalAdditionalExpenses + prelimReimb - totalDeductions) * 100) / 100);
+      const existingJeId = String(item.journalEntryId ?? existing?.journal_entry_id ?? '').trim();
+
+      const sql = `
+        INSERT INTO \`solar_payslips\` (
+          \`id\`, \`employee_id\`, \`employee_name\`, \`month\`, \`year\`,
+          \`basic_salary\`, \`allowances\`, \`allowances_amount\`, \`deductions\`, \`tds_amount\`, \`net_salary\`,
+          \`payment_status\`, \`payment_date\`, \`notes\`,
+          \`additional_expenses_json\`, \`expense_reimbursements_json\`, \`expense_reimbursement_total\`,
+          \`deductions_json\`, \`overtime_hours\`, \`overtime_rate\`,
+          \`payment_mode\`, \`bank_reference_no\`, \`bank_account_id\`, \`journal_entry_id\`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          \`employee_name\` = VALUES(\`employee_name\`),
+          \`month\` = VALUES(\`month\`),
+          \`year\` = VALUES(\`year\`),
+          \`basic_salary\` = VALUES(\`basic_salary\`),
+          \`allowances\` = VALUES(\`allowances\`),
+          \`allowances_amount\` = VALUES(\`allowances_amount\`),
+          \`deductions\` = VALUES(\`deductions\`),
+          \`tds_amount\` = VALUES(\`tds_amount\`),
+          \`net_salary\` = VALUES(\`net_salary\`),
+          \`payment_status\` = VALUES(\`payment_status\`),
+          \`payment_date\` = VALUES(\`payment_date\`),
+          \`notes\` = VALUES(\`notes\`),
+          \`additional_expenses_json\` = VALUES(\`additional_expenses_json\`),
+          \`deductions_json\` = VALUES(\`deductions_json\`),
+          \`overtime_hours\` = VALUES(\`overtime_hours\`),
+          \`overtime_rate\` = VALUES(\`overtime_rate\`),
+          \`payment_mode\` = VALUES(\`payment_mode\`),
+          \`bank_reference_no\` = VALUES(\`bank_reference_no\`),
+          \`bank_account_id\` = VALUES(\`bank_account_id\`)
+      `;
+
+      await conn.query(sql, [
+        id,
+        employeeId,
+        employeeName,
+        monthStr,
+        yearNum,
+        basicSalary,
+        overtimeAmount,
+        allowancesAmount,
+        totalDeductions,
+        tdsAmount,
+        prelimNet,
+        status,
+        paymentDate,
+        item.notes || existing?.notes || '',
+        additionalExpensesJson,
+        JSON.stringify(Array.isArray(item.expenseReimbursements) ? item.expenseReimbursements : []),
+        prelimReimb,
+        deductionsJson,
+        overtimeHours,
+        overtimeRate,
+        paymentMode,
+        bankRefNo,
+        bankAccountId,
+        existingJeId
+      ]);
+
+      // Authoritatively validate, link/unlink approved expense claims & recalculate final net pay
+      let finalReimbursements = Array.isArray(item.expenseReimbursements) ? item.expenseReimbursements : [];
+      let finalReimbursementTotal = prelimReimb;
+      let finalJournalEntryId = existingJeId;
+
+      const hasClaimInput = Array.isArray(item.expenseClaimIds) || Array.isArray(item.expenseReimbursements);
+      if (hasClaimInput || status === 'PAID') {
+        const linkedRes = await accountingService.linkAndFinalizePayslipExpensesTx(
+          conn,
+          {
+            id,
+            payslipNumber: String(item.payslipNumber || id),
+            employeeId,
+            employeeName,
+            month: monthStr,
+            year: yearNum,
+            status,
+            paymentDate,
+            paymentMode,
+            bankAccountId,
+            netPay: prelimNet,
+            tdsAmount,
+            expenseReimbursements: hasClaimInput ? item.expenseReimbursements : undefined,
+            expenseClaimIds: Array.isArray(item.expenseClaimIds)
+              ? item.expenseClaimIds
+              : (existing?.expense_reimbursements_json
+                  ? (() => {
+                      try {
+                        const parsed = JSON.parse(existing.expense_reimbursements_json);
+                        return Array.isArray(parsed) ? parsed.map((x: any) => x.claimId || x.id).filter(Boolean) : [];
+                      } catch {
+                        return [];
+                      }
+                    })()
+                  : [])
+          },
+          actor || { id: 'system', name: 'Payroll Admin', role: 'Admin' }
+        );
+        finalReimbursements = linkedRes.expenseReimbursements;
+        finalReimbursementTotal = linkedRes.totalExpenseReimbursements;
+        if (linkedRes.journalEntryId) {
+          finalJournalEntryId = linkedRes.journalEntryId;
+        }
+      }
+
+      const grossEarnings = Math.round((basicSalary + overtimeAmount + allowancesAmount + totalAdditionalExpenses + finalReimbursementTotal) * 100) / 100;
+      const finalNetPay = Math.max(0, Math.round((grossEarnings - totalDeductions) * 100) / 100);
+
+      await conn.query(
+        `UPDATE \`solar_payslips\`
+         SET \`expense_reimbursements_json\` = ?,
+             \`expense_reimbursement_total\` = ?,
+             \`net_salary\` = ?,
+             \`journal_entry_id\` = COALESCE(NULLIF(?, ''), \`journal_entry_id\`)
+         WHERE \`id\` = ?`,
+        [
+          JSON.stringify(finalReimbursements),
+          finalReimbursementTotal,
+          finalNetPay,
+          finalJournalEntryId,
+          id
+        ]
+      );
+
+      await conn.commit();
+
+      const savedObj = {
+        ...item,
+        id,
+        payslipNumber: item.payslipNumber || id,
+        employeeId,
+        employeeName,
+        employeeCode: item.employeeCode || employeeId,
+        month: monthStr,
+        year: yearNum,
+        baseSalary: basicSalary,
+        basicSalary,
+        allowances: overtimeAmount,
+        allowancesAmount,
+        overtimeAmount,
+        overtimeHours,
+        overtimeRatePerHour: overtimeRate,
+        additionalExpenses: additionalExpensesArr,
+        totalAdditionalExpenses,
+        expenseReimbursements: finalReimbursements,
+        totalExpenseReimbursements: finalReimbursementTotal,
+        deductions: deductionsList,
+        tdsAmount,
+        totalDeductions,
+        grossEarnings,
+        netPay: finalNetPay,
+        netSalary: finalNetPay,
+        status,
+        paymentStatus: status,
+        paymentDate,
+        paymentMode,
+        bankReferenceNo: bankRefNo,
+        bankAccountId,
+        journalEntryId: finalJournalEntryId
+      };
+
+      const items = this.getFallbackItems('payslips');
+      const idx = items.findIndex(p => p.id === id);
+      if (idx >= 0) items[idx] = { ...items[idx], ...savedObj };
+      else items.unshift(savedObj);
+      this.setFallbackItems('payslips', items);
+      return savedObj;
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
-  public async deletePayslip(id: string): Promise<boolean> {
+  public async deletePayslip(id: string, actor?: any): Promise<boolean> {
     this.assertDbConnected();
-    await this.pool!.query('DELETE FROM `solar_payslips` WHERE `id` = ?', [id]);
-    const items = this.getFallbackItems('payslips').filter(p => p.id !== id);
-    this.setFallbackItems('payslips', items);
-    return true;
+    await accountingService.ensureAccountingSchema(this.pool!);
+    const conn = await this.pool!.getConnection();
+    try {
+      await conn.beginTransaction();
+      const [psRows]: any = await conn.query('SELECT * FROM `solar_payslips` WHERE `id` = ? LIMIT 1 FOR UPDATE', [id]);
+      const ps = psRows?.[0];
+      if (!ps) {
+        await conn.commit();
+        return true;
+      }
+
+      const [settingsRows]: any = await conn.query('SELECT `lock_date` FROM `solar_acc_settings` WHERE `id` = \'default\' LIMIT 1');
+      const lockDate = this.toSqlDate(settingsRows?.[0]?.lock_date);
+
+      const jeIdsToRemove = new Set<string>();
+      if (ps.journal_entry_id) jeIdsToRemove.add(String(ps.journal_entry_id));
+      const [refJes]: any = await conn.query(
+        "SELECT `id` FROM `solar_acc_journal_entries` WHERE `reference_type` = 'PAYROLL' AND `reference_id` = ? FOR UPDATE",
+        [id]
+      );
+      for (const r of refJes || []) {
+        if (r?.id) jeIdsToRemove.add(String(r.id));
+      }
+
+      let removedJournal = false;
+      for (const jeId of jeIdsToRemove) {
+        const [jeRows]: any = await conn.query('SELECT * FROM `solar_acc_journal_entries` WHERE `id` = ? LIMIT 1 FOR UPDATE', [jeId]);
+        const je = jeRows?.[0];
+        if (!je) continue;
+        const jeDate = this.toSqlDate(je.entry_date);
+        if (lockDate && jeDate && jeDate <= lockDate) {
+          throw Object.assign(new Error(`Accounting period is locked on/before ${lockDate}. Cannot delete posted payroll journal.`), { statusCode: 400 });
+        }
+        const [jLines]: any = await conn.query('SELECT * FROM `solar_acc_journal_lines` WHERE `journal_id` = ?', [jeId]);
+        for (const l of jLines || []) {
+          if (l.bank_account_id) {
+            const delta = Math.round(((Number(l.credit || 0) - Number(l.debit || 0)) * 100)) / 100;
+            if (Math.abs(delta) > 0.001) {
+              await conn.query(
+                'UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?',
+                [delta, l.bank_account_id]
+              );
+            }
+          }
+        }
+        await conn.query('DELETE FROM `solar_acc_journal_lines` WHERE `journal_id` = ?', [jeId]);
+        await conn.query('DELETE FROM `solar_acc_journal_entries` WHERE `id` = ?', [jeId]);
+        removedJournal = true;
+      }
+
+      if (removedJournal) {
+        await accountingService.recalculateAccountBalances(conn);
+      }
+
+      // Unlink any expense claims tied to this payslip back to APPROVED (keep approval_journal_entry_id intact!)
+      const [linkedClaims]: any = await conn.query('SELECT `id`, `approval_history_json` FROM `solar_expenses` WHERE `payslip_id` = ? FOR UPDATE', [id]);
+      for (const cl of linkedClaims || []) {
+        let hist: any[] = [];
+        try {
+          hist = typeof cl.approval_history_json === 'string' ? JSON.parse(cl.approval_history_json) : (cl.approval_history_json || []);
+          if (!Array.isArray(hist)) hist = [];
+        } catch {
+          hist = [];
+        }
+        hist.push({
+          action: 'PAYSLIP_DELETED',
+          actorId: String(actor?.id || 'system'),
+          actorName: String(actor?.name || 'Admin'),
+          actorRole: String(actor?.role || 'Admin'),
+          timestamp: new Date().toISOString(),
+          remarks: `Payslip ${id} was deleted; claim returned to Approved Unpaid status.`
+        });
+        await conn.query(
+          `UPDATE \`solar_expenses\`
+           SET \`payslip_id\` = '',
+               \`payslip_number\` = '',
+               \`settlement_method\` = 'NONE',
+               \`reimbursed_in_payroll_at\` = NULL,
+               \`status\` = 'APPROVED',
+               \`paid_at\` = NULL,
+               \`paid_by\` = '',
+               \`journal_entry_id\` = '',
+               \`approval_history_json\` = ?
+           WHERE \`id\` = ?`,
+          [JSON.stringify(hist), cl.id]
+        );
+      }
+
+      await conn.query('DELETE FROM `solar_payslips` WHERE `id` = ?', [id]);
+      await conn.commit();
+      const items = this.getFallbackItems('payslips').filter(p => p.id !== id);
+      this.setFallbackItems('payslips', items);
+      return true;
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   // ==========================================================

@@ -2291,7 +2291,11 @@ class StorageService {
       return {
         ...e,
         date: normalizedDate,
-        expenseDate: e.expenseDate || normalizedDate
+        expenseDate: e.expenseDate || normalizedDate,
+        payrollMonth: e.payrollMonth || String(normalizedDate).slice(0, 7),
+        attachments: Array.isArray(e.attachments) ? e.attachments : [],
+        approvalHistory: Array.isArray(e.approvalHistory) ? e.approvalHistory : [],
+        settlementMethod: e.settlementMethod || 'NONE'
       };
     });
   }
@@ -2773,11 +2777,20 @@ class StorageService {
     return safeList.filter(Boolean).map(p => {
       const baseSalary = Number((p as any).baseSalary ?? (p as any).basicSalary ?? (p as any).basic_salary) || 0;
       const overtimeAmount = Number((p as any).overtimeAmount ?? (p as any).allowances) || 0;
+      const allowancesAmount = Number((p as any).allowancesAmount ?? (p as any).allowances_amount) || 0;
+      const tdsAmount = Number((p as any).tdsAmount ?? (p as any).tds_amount) || 0;
       const totalAdditionalExpenses = Number((p as any).totalAdditionalExpenses) || 0;
+      const expenseReimbursements = Array.isArray((p as any).expenseReimbursements) ? (p as any).expenseReimbursements : [];
+      const totalExpenseReimbursements = Number(
+        (p as any).totalExpenseReimbursements
+          ?? expenseReimbursements.reduce((s: number, it: any) => s + (Number(it.amount) || 0), 0)
+      ) || 0;
       const deductionsArr = Array.isArray(p.deductions) ? p.deductions : [];
       const totalDeductions = Number((p as any).totalDeductions ?? (typeof (p as any).deductions === 'number' ? (p as any).deductions : 0)) || 0;
-      const grossEarnings = Number((p as any).grossEarnings ?? (baseSalary + overtimeAmount + totalAdditionalExpenses)) || 0;
-      const netPay = Number((p as any).netPay ?? (p as any).netSalary ?? (p as any).net_salary ?? (grossEarnings - totalDeductions)) || 0;
+      const grossEarnings = Number(
+        (p as any).grossEarnings ?? (baseSalary + overtimeAmount + allowancesAmount + totalAdditionalExpenses + totalExpenseReimbursements)
+      ) || 0;
+      const netPay = Number((p as any).netPay ?? (p as any).netSalary ?? (p as any).net_salary ?? Math.max(0, grossEarnings - totalDeductions)) || 0;
 
       return {
         ...p,
@@ -2794,12 +2807,18 @@ class StorageService {
         overtimeHours: p.overtimeHours ?? 0,
         overtimeRatePerHour: p.overtimeRatePerHour ?? 0,
         overtimeAmount,
+        allowancesAmount,
         additionalExpenses: Array.isArray(p.additionalExpenses) ? p.additionalExpenses : [],
         totalAdditionalExpenses,
+        expenseReimbursements,
+        totalExpenseReimbursements,
         deductions: deductionsArr,
+        tdsAmount,
         totalDeductions,
         grossEarnings,
         netPay,
+        bankAccountId: (p as any).bankAccountId || '',
+        journalEntryId: (p as any).journalEntryId || '',
         status: (p.status as any) || ((p as any).paymentStatus === 'PAID' ? 'PAID' : 'GENERATED')
       };
     });
@@ -2817,7 +2836,7 @@ class StorageService {
   }
 
   async savePayslipAsync(payslip: Payslip): Promise<Payslip> {
-    const committed = await this.confirmSyncPush('payslips', payslip);
+    const committed = await apiClient.savePayslip(payslip);
     const saved = committed?.id ? committed : payslip;
     const payslips = [...this.getPayslips()];
     const index = payslips.findIndex(p => p.id === saved.id);
@@ -2828,6 +2847,7 @@ class StorageService {
     }
     this.memStore.set(STORAGE_KEYS.PAYSLIPS, payslips);
     this.notifyStorageUpdated();
+    void this.refreshCollections(['expenses'], { silent: true });
     return saved;
   }
 
@@ -2839,10 +2859,11 @@ class StorageService {
   }
 
   async deletePayslipAsync(id: string): Promise<void> {
-    await this.confirmSyncDelete('payslips', id);
+    await apiClient.deletePayslip(id);
     const payslips = this.getPayslips().filter(p => p.id !== id);
     this.memStore.set(STORAGE_KEYS.PAYSLIPS, payslips);
     this.notifyStorageUpdated();
+    void this.refreshCollections(['expenses'], { silent: true });
   }
 
   // --- Holidays ---

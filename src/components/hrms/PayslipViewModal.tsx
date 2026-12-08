@@ -239,6 +239,11 @@ export const PayslipViewModal: React.FC<PayslipViewModalProps> = ({
               <span className="inline-block font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded text-[10px]">
                 {payslip.status}
               </span>
+              {payslip.journalEntryId && (
+                <span className="block text-[10px] font-mono text-indigo-700 mt-0.5">
+                  GL: {payslip.journalEntryId}
+                </span>
+              )}
             </div>
           </div>
 
@@ -279,6 +284,38 @@ export const PayslipViewModal: React.FC<PayslipViewModalProps> = ({
                     </span>
                   </div>
 
+                  {/* Special / Fixed Allowances */}
+                  {Number(payslip.allowancesAmount || 0) > 0 && (
+                    <div className="px-4 py-2.5 flex justify-between items-center">
+                      <div>
+                        <span className="font-semibold text-slate-800">Special & Field Allowances</span>
+                        <span className="text-[10px] text-emerald-700 block">Payroll Allowance</span>
+                      </div>
+                      <span className="font-semibold text-emerald-700 font-mono">
+                        {currencySymbol}{formatAmount(payslip.allowancesAmount)}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Approved Employee Expense Claim Reimbursements */}
+                  {payslip.expenseReimbursements && payslip.expenseReimbursements.length > 0 && (
+                    payslip.expenseReimbursements.map((claim, i) => (
+                      <div key={claim.claimId || i} className="px-4 py-2.5 flex justify-between items-center bg-sky-50/30">
+                        <div>
+                          <span className="font-semibold text-slate-800">
+                            {claim.expenseNumber} · {claim.category}
+                          </span>
+                          <span className="text-[10px] text-sky-700 block">
+                            Expense Claim ({claim.expenseDate}) — {claim.description}
+                          </span>
+                        </div>
+                        <span className="font-semibold text-sky-800 font-mono">
+                          {currencySymbol}{formatAmount(claim.amount)}
+                        </span>
+                      </div>
+                    ))
+                  )}
+
                   {/* Additional Expenses */}
                   {payslip.additionalExpenses && payslip.additionalExpenses.length > 0 ? (
                     payslip.additionalExpenses.map((exp, i) => (
@@ -287,14 +324,14 @@ export const PayslipViewModal: React.FC<PayslipViewModalProps> = ({
                           <span className="text-slate-800">{exp.description}</span>
                           <span className="text-[10px] text-sky-600 block">Approved Reimbursement</span>
                         </div>
-                        <span className="font-medium text-slate-800">{currencySymbol}{formatAmount(exp.amount)}</span>
+                        <span className="font-medium text-slate-800 font-mono">{currencySymbol}{formatAmount(exp.amount)}</span>
                       </div>
                     ))
-                  ) : (
+                  ) : !(payslip.expenseReimbursements && payslip.expenseReimbursements.length > 0) ? (
                     <div className="px-4 py-2 text-[11px] text-slate-400 italic">
                       No additional expenses claimed
                     </div>
-                  )}
+                  ) : null}
                 </div>
               </div>
 
@@ -318,6 +355,17 @@ export const PayslipViewModal: React.FC<PayslipViewModalProps> = ({
                 </div>
 
                 <div className="divide-y divide-slate-100 text-xs">
+                  {Number(payslip.tdsAmount || 0) > 0 && (
+                    <div className="px-4 py-2.5 flex justify-between items-center bg-rose-50/30">
+                      <div>
+                        <span className="font-semibold text-slate-800">TDS Income Tax Withholding</span>
+                        <span className="text-[10px] text-rose-700 block">Statutory Tax Deduction (acc-2150)</span>
+                      </div>
+                      <span className="font-semibold text-rose-700 font-mono">
+                        {currencySymbol}{formatAmount(payslip.tdsAmount)}
+                      </span>
+                    </div>
+                  )}
                   {payslip.deductions && payslip.deductions.length > 0 ? (
                     payslip.deductions.map((ded, i) => (
                       <div key={ded.id || i} className="px-4 py-2.5 flex justify-between items-center">
@@ -325,14 +373,14 @@ export const PayslipViewModal: React.FC<PayslipViewModalProps> = ({
                           <span className="text-slate-800">{ded.description}</span>
                           <span className="text-[10px] text-rose-600 block">Payroll Deduction</span>
                         </div>
-                        <span className="font-medium text-rose-700">{currencySymbol}{formatAmount(ded.amount)}</span>
+                        <span className="font-medium text-rose-700 font-mono">{currencySymbol}{formatAmount(ded.amount)}</span>
                       </div>
                     ))
-                  ) : (
+                  ) : Number(payslip.tdsAmount || 0) <= 0 ? (
                     <div className="px-4 py-6 text-center text-xs text-slate-400 italic">
                       Zero deductions applied for this pay cycle
                     </div>
-                  )}
+                  ) : null}
                 </div>
               </div>
 

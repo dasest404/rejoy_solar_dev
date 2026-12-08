@@ -1,4 +1,6 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import type mysql from 'mysql2/promise';
 import { roundQty4 } from '../utils/units';
 
@@ -509,10 +511,14 @@ class AccountingService {
         ['journal_entry_id', "VARCHAR(64) DEFAULT ''"]
       ]),
       this.ensureTableColumns(pool, 'solar_expenses', [
-        ['expense_type', "VARCHAR(32) DEFAULT 'DIRECT_EXPENSE'"],
+        ['expense_type', "VARCHAR(64) DEFAULT 'DIRECT_EXPENSE'"],
+        ['is_employee_claim', 'TINYINT(1) NOT NULL DEFAULT 0'],
         ['status', "VARCHAR(32) DEFAULT 'PAID'"],
         ['employee_id', "VARCHAR(64) DEFAULT ''"],
         ['employee_name', "VARCHAR(255) DEFAULT ''"],
+        ['payroll_month', "VARCHAR(16) DEFAULT ''"],
+        ['description', 'TEXT'],
+        ['attachments_json', 'LONGTEXT DEFAULT NULL'],
         ['vendor_id', "VARCHAR(64) DEFAULT ''"],
         ['creditor_id', "VARCHAR(64) DEFAULT ''"],
         ['creditor_name', "VARCHAR(255) DEFAULT ''"],
@@ -524,11 +530,43 @@ class AccountingService {
         ['bank_account_id', "VARCHAR(64) DEFAULT ''"],
         ['expense_account_id', "VARCHAR(64) DEFAULT ''"],
         ['journal_entry_id', "VARCHAR(64) DEFAULT ''"],
+        ['approval_journal_entry_id', "VARCHAR(64) DEFAULT ''"],
+        ['submitted_by', "VARCHAR(255) DEFAULT ''"],
+        ['submitted_at', 'VARCHAR(64) DEFAULT NULL'],
+        ['reviewed_by', "VARCHAR(255) DEFAULT ''"],
+        ['reviewed_at', 'VARCHAR(64) DEFAULT NULL'],
         ['approved_at', 'VARCHAR(64) DEFAULT NULL'],
         ['rejection_reason', 'TEXT'],
+        ['approval_history_json', 'LONGTEXT DEFAULT NULL'],
+        ['settlement_method', "VARCHAR(32) DEFAULT 'NONE'"],
+        ['payslip_id', "VARCHAR(64) DEFAULT ''"],
+        ['payslip_number', "VARCHAR(64) DEFAULT ''"],
+        ['reimbursed_in_payroll_at', 'VARCHAR(64) DEFAULT NULL'],
         ['paid_at', 'VARCHAR(64) DEFAULT NULL'],
         ['paid_by', "VARCHAR(255) DEFAULT ''"]
       ]),
+      this.ensureTableColumns(pool, 'solar_payslips', [
+        ['allowances_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['tds_amount', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['expense_reimbursements_json', 'LONGTEXT DEFAULT NULL'],
+        ['expense_reimbursement_total', 'DECIMAL(14,2) NOT NULL DEFAULT 0.00'],
+        ['bank_account_id', "VARCHAR(64) DEFAULT ''"],
+        ['journal_entry_id', "VARCHAR(64) DEFAULT ''"]
+      ]),
+      pool.query(`
+        CREATE TABLE IF NOT EXISTS \`solar_expense_attachments\` (
+          \`id\` VARCHAR(64) PRIMARY KEY,
+          \`expense_id\` VARCHAR(64) NOT NULL,
+          \`file_name\` VARCHAR(255) NOT NULL,
+          \`file_url\` TEXT NOT NULL,
+          \`file_path\` VARCHAR(512) NOT NULL,
+          \`mime_type\` VARCHAR(128) NOT NULL,
+          \`file_size\` BIGINT NOT NULL DEFAULT 0,
+          \`uploaded_by\` VARCHAR(255) DEFAULT '',
+          \`uploaded_at\` VARCHAR(64) DEFAULT NULL,
+          INDEX \`idx_exp_att_expense\` (\`expense_id\`)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+      `),
       this.ensureTableColumns(pool, 'solar_sales_invoices', [
         ['cgst_amount', 'DECIMAL(14,2) DEFAULT 0.00'],
         ['sgst_amount', 'DECIMAL(14,2) DEFAULT 0.00'],
@@ -4088,15 +4126,101 @@ class AccountingService {
     }
   }
 
+  private parseJsonArraySafe(raw: any): any[] {
+    if (Array.isArray(raw)) return raw;
+    if (!raw || typeof raw !== 'string') return [];
+    try {
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private resolveEmployeeExpenseCoaId(category: string, explicitAccountId?: string): string {
+    const exp = String(explicitAccountId || '').trim();
+    if (exp) return exp;
+    const catLower = String(category || '').toLowerCase();
+    if (
+      catLower.includes('office') ||
+      catLower.includes('admin') ||
+      catLower.includes('rent') ||
+      catLower.includes('utilit') ||
+      catLower.includes('internet') ||
+      catLower.includes('stationery') ||
+      catLower.includes('software') ||
+      catLower.includes('printing') ||
+      catLower.includes('courier')
+    ) {
+      return 'acc-5050';
+    }
+    if (
+      catLower.includes('panel') ||
+      catLower.includes('inverter') ||
+      catLower.includes('cable') ||
+      catLower.includes('material') ||
+      catLower.includes('structure') ||
+      catLower.includes('civil') ||
+      catLower.includes('labor') ||
+      catLower.includes('permit') ||
+      catLower.includes('tool')
+    ) {
+      return 'acc-5020';
+    }
+    return 'acc-5040';
+  }
+
+  private buildHistoryEntry(
+    action: string,
+    actor: any,
+    remarks = '',
+    extra?: { settlementMethod?: string; journalEntryId?: string }
+  ) {
+    return {
+      action,
+      actorId: String(actor?.id || '').trim() || undefined,
+      actorName: String(actor?.name || actor?.email || 'System').trim(),
+      actorRole: String(actor?.role || '').trim() || undefined,
+      timestamp: new Date().toISOString(),
+      remarks: String(remarks || '').trim(),
+      ...(extra?.settlementMethod ? { settlementMethod: extra.settlementMethod } : {}),
+      ...(extra?.journalEntryId ? { journalEntryId: extra.journalEntryId } : {})
+    };
+  }
+
   public async deleteExpense(pool: mysql.Pool, id: string, actor: any): Promise<void> {
     await this.ensureAccountingSchema(pool);
     const conn = await pool.getConnection();
+    const filesToCleanup: string[] = [];
     try {
       await conn.beginTransaction();
       const [rows]: any = await conn.query('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1 FOR UPDATE', [id]);
       const exp = rows?.[0];
       if (!exp) {
         throw createHttpError('Expense record not found.', 404);
+      }
+
+      const roleUpper = String(actor?.role || '').trim().toUpperCase();
+      const isPrivileged = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'].includes(roleUpper);
+      if (!isPrivileged) {
+        const callerEmp = await this.resolveEmployeeProfileForClaim(conn, actor);
+        const ownerMatch =
+          (callerEmp.employeeId && String(exp.employee_id || '') === callerEmp.employeeId) ||
+          (actor?.id && String(exp.employee_id || '') === String(actor.id)) ||
+          (callerEmp.employeeCode && String(exp.employee_id || '') === callerEmp.employeeCode);
+        if (!ownerMatch) {
+          throw createHttpError('Access denied: You can only delete your own pending or rejected expense claims.', 403);
+        }
+        if (!['PENDING_APPROVAL', 'REJECTED', 'DRAFT'].includes(String(exp.status || '').toUpperCase())) {
+          throw createHttpError('Approved or settled expense claims cannot be deleted by employees.', 400);
+        }
+      }
+
+      if (String(exp.settlement_method || '').toUpperCase() === 'PAYROLL' || String(exp.payslip_id || '').trim() !== '') {
+        throw createHttpError(
+          `Cannot delete expense claim because it is linked to Payslip ${exp.payslip_number || exp.payslip_id}. Remove it from the draft payslip first.`,
+          400
+        );
       }
 
       const expDate = toSqlDate(exp.expense_date) || todaySql();
@@ -4120,8 +4244,8 @@ class AccountingService {
       );
 
       const [jeRows]: any = await conn.query(
-        "SELECT * FROM `solar_acc_journal_entries` WHERE (`id` = ? OR (`reference_type` = 'EXPENSE_PAYMENT' AND `reference_id` = ?)) FOR UPDATE",
-        [exp.journal_entry_id || '', id]
+        "SELECT * FROM `solar_acc_journal_entries` WHERE (`id` = ? OR `id` = ? OR ((`reference_type` = 'EXPENSE_PAYMENT' OR `reference_type` = 'EXPENSE_ACCRUAL') AND `reference_id` = ?)) FOR UPDATE",
+        [exp.journal_entry_id || '', exp.approval_journal_entry_id || '', id]
       );
 
       let removedJournal = false;
@@ -4169,6 +4293,12 @@ class AccountingService {
         await this.recalculateAccountBalances(conn);
       }
 
+      const [attRows]: any = await conn.query('SELECT `file_path` FROM `solar_expense_attachments` WHERE `expense_id` = ?', [id]);
+      for (const att of attRows || []) {
+        if (att.file_path) filesToCleanup.push(String(att.file_path));
+      }
+      await conn.query('DELETE FROM `solar_expense_attachments` WHERE `expense_id` = ?', [id]);
+
       await conn.query('DELETE FROM `solar_expenses` WHERE `id` = ?', [id]);
       await this.logAudit(
         conn,
@@ -4177,9 +4307,17 @@ class AccountingService {
         'DELETE_EXPENSE',
         id,
         exp.expense_number || id,
-        `${removedJournal ? 'Deleted disbursed expense & reversed ledger entries for' : 'Deleted expense'} ${exp.expense_number || id} (₹${Number(exp.amount || 0).toFixed(2)})`
+        `${removedJournal ? 'Deleted expense & reversed ledger entries for' : 'Deleted expense'} ${exp.expense_number || id} (₹${Number(exp.amount || 0).toFixed(2)})`
       );
       await conn.commit();
+
+      const uploadsBase = path.resolve(process.cwd(), 'uploads');
+      for (const relPath of filesToCleanup) {
+        const resolved = path.resolve(uploadsBase, relPath);
+        if (resolved.startsWith(uploadsBase + path.sep) && fs.existsSync(resolved)) {
+          try { fs.unlinkSync(resolved); } catch {}
+        }
+      }
     } catch (err) {
       await conn.rollback();
       throw err;
@@ -4188,20 +4326,205 @@ class AccountingService {
     }
   }
 
-  public async approveOrRejectExpense(pool: mysql.Pool, id: string, decision: 'APPROVED' | 'REJECTED', reason: string, actor: any): Promise<any> {
+  public async approveOrRejectExpense(
+    pool: mysql.Pool,
+    id: string,
+    decision: 'APPROVED' | 'REJECTED',
+    reason: string,
+    actor: any
+  ): Promise<any> {
     await this.ensureAccountingSchema(pool);
-    const [rows]: any = await pool.query('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1', [id]);
-    const exp = rows?.[0];
-    if (!exp) throw new Error('Expense record not found.');
-    if (exp.status === 'PAID') throw new Error('Paid expenses cannot be rejected.');
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const settings = await this.getSettingsRow(conn);
+      const [rows]: any = await conn.query('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1 FOR UPDATE', [id]);
+      const exp = rows?.[0];
+      if (!exp) throw createHttpError('Expense record not found.', 404);
 
-    const nowIso = new Date().toISOString();
-    await pool.query(
-      'UPDATE `solar_expenses` SET `status` = ?, `approved_by` = ?, `approved_at` = ?, `rejection_reason` = ? WHERE `id` = ?',
-      [decision, String(actor?.name || 'Admin'), nowIso, decision === 'REJECTED' ? (reason || 'Rejected by Finance') : '', id]
-    );
-    await this.logAudit(pool, actor, 'EXPENSES', decision === 'APPROVED' ? 'APPROVE_EXPENSE' : 'REJECT_EXPENSE', id, exp.expense_number, `${decision} expense ${exp.expense_number}${reason ? `: ${reason}` : ''}`);
-    return { id, status: decision };
+      if (String(exp.status || '').toUpperCase() === 'PAID') {
+        throw createHttpError('Paid expenses cannot be modified or rejected.', 400);
+      }
+      if (String(exp.settlement_method || '').toUpperCase() === 'PAYROLL' || String(exp.payslip_id || '').trim() !== '') {
+        throw createHttpError(`Expense claim is already linked to Payslip ${exp.payslip_number || exp.payslip_id}.`, 400);
+      }
+
+      const cleanReason = String(reason || '').trim();
+      if (decision === 'REJECTED' && cleanReason.length < 3) {
+        throw createHttpError('Rejection remarks are mandatory (minimum 3 characters).', 400);
+      }
+
+      const expDate = toSqlDate(exp.expense_date) || todaySql();
+      const actorName = String(actor?.name || actor?.email || 'Admin').trim();
+      const nowIso = new Date().toISOString();
+      const history = this.parseJsonArraySafe(exp.approval_history_json);
+      const isEmployeeReimbursement =
+        Boolean(Number(exp.is_employee_claim || 0)) ||
+        String(exp.expense_type || '').toUpperCase() === 'REIMBURSEMENT' ||
+        String(exp.employee_id || '').trim() !== '';
+
+      if (decision === 'REJECTED') {
+        // Reverse any prior unsettled accrual journal if one existed
+        if (exp.approval_journal_entry_id) {
+          const [accrualJes]: any = await conn.query(
+            "SELECT * FROM `solar_acc_journal_entries` WHERE `id` = ? OR (`reference_type` = 'EXPENSE_ACCRUAL' AND `reference_id` = ?) FOR UPDATE",
+            [exp.approval_journal_entry_id, id]
+          );
+          let removed = false;
+          for (const je of accrualJes || []) {
+            await this.assertNotLockedDate(conn, toSqlDate(je.entry_date) || expDate);
+            await conn.query('DELETE FROM `solar_acc_journal_lines` WHERE `journal_id` = ?', [je.id]);
+            await conn.query('DELETE FROM `solar_acc_journal_entries` WHERE `id` = ?', [je.id]);
+            removed = true;
+          }
+          if (removed) await this.recalculateAccountBalances(conn);
+        }
+
+        history.push(this.buildHistoryEntry('REJECTED', actor, cleanReason));
+        await conn.query(
+          `UPDATE \`solar_expenses\`
+           SET \`status\` = 'REJECTED',
+               \`reviewed_by\` = ?, \`reviewed_at\` = ?,
+               \`approved_by\` = '', \`approved_at\` = NULL,
+               \`approval_journal_entry_id\` = '',
+               \`rejection_reason\` = ?,
+               \`approval_history_json\` = ?
+           WHERE \`id\` = ?`,
+          [actorName, nowIso, cleanReason, JSON.stringify(history), id]
+        );
+        await this.logAudit(conn, actor, 'EXPENSES', 'REJECT_EXPENSE', id, exp.expense_number, `Rejected expense ${exp.expense_number}: ${cleanReason}`);
+        await conn.commit();
+        return { id, expenseNumber: exp.expense_number, status: 'REJECTED', rejectionReason: cleanReason };
+      }
+
+      // APPROVED
+      await this.assertNotLockedDate(conn, expDate);
+      let approvalJournalEntryId = String(exp.approval_journal_entry_id || '').trim();
+      const amount = round2(Number(exp.amount || 0));
+      const tdsAmount = round2(Math.max(0, Math.min(amount, Number(exp.tds_amount || 0))));
+      const netPayable = round2(Math.max(0, amount - tdsAmount));
+      const gst = round2(Number(exp.gst_amount || 0));
+      const itc = Boolean(exp.itc_eligible && gst > 0 && gst < amount);
+      const netExp = itc ? round2(amount - gst) : amount;
+      const expAccId = this.resolveEmployeeExpenseCoaId(exp.category, exp.expense_account_id);
+
+      if (isEmployeeReimbursement && amount > 0) {
+        if (!approvalJournalEntryId) {
+          const [existingAccrual]: any = await conn.query(
+            "SELECT `id` FROM `solar_acc_journal_entries` WHERE `reference_type` = 'EXPENSE_ACCRUAL' AND `reference_id` = ? LIMIT 1 FOR UPDATE",
+            [id]
+          );
+          if (existingAccrual?.[0]?.id) {
+            approvalJournalEntryId = String(existingAccrual[0].id);
+          }
+        }
+        if (!approvalJournalEntryId) {
+          const partyId = String(exp.employee_id || '').trim();
+          const partyName = String(exp.employee_name || exp.vendor_name || 'Employee').trim();
+          const jLines: any[] = [
+            {
+              accountId: expAccId,
+              description: `${exp.category} - ${partyName}${exp.description ? ` (${String(exp.description).slice(0, 80)})` : ''}`,
+              projectId: exp.project_id || '',
+              partyType: 'EMPLOYEE',
+              partyId,
+              partyName,
+              debit: netExp,
+              credit: 0
+            }
+          ];
+          if (itc) {
+            jLines.push({
+              accountId: settings.default_input_gst_account_id || 'acc-1150',
+              description: `Input GST Credit - ${exp.expense_number}`,
+              projectId: exp.project_id || '',
+              debit: gst,
+              credit: 0
+            });
+          }
+          if (netPayable > 0) {
+            jLines.push({
+              accountId: 'acc-2200',
+              description: `Employee Reimbursement Payable - ${partyName} (${exp.expense_number})`,
+              projectId: exp.project_id || '',
+              partyType: 'EMPLOYEE',
+              partyId,
+              partyName,
+              debit: 0,
+              credit: netPayable
+            });
+          }
+          if (tdsAmount > 0) {
+            jLines.push({
+              accountId: settings.default_tds_account_id || 'acc-2150',
+              description: `TDS Payable - ${exp.expense_number}`,
+              projectId: exp.project_id || '',
+              partyType: 'EMPLOYEE',
+              partyId,
+              partyName,
+              debit: 0,
+              credit: tdsAmount
+            });
+          }
+          approvalJournalEntryId = await this.insertAndPostJournalTx(
+            conn,
+            {
+              entryDate: expDate,
+              referenceType: 'EXPENSE_ACCRUAL',
+              referenceId: exp.id,
+              referenceNumber: exp.expense_number,
+              narration: `Approved employee expense claim ${exp.expense_number} (${partyName} · ${exp.category})`,
+              status: 'POSTED',
+              lines: jLines
+            },
+            actor
+          );
+        }
+      }
+
+      if (String(exp.status || '').toUpperCase() !== 'APPROVED') {
+        history.push(
+          this.buildHistoryEntry('APPROVED', actor, cleanReason || 'Verified and approved for reimbursement', {
+            journalEntryId: approvalJournalEntryId || undefined
+          })
+        );
+      }
+
+      await conn.query(
+        `UPDATE \`solar_expenses\`
+         SET \`status\` = 'APPROVED',
+             \`expense_account_id\` = ?,
+             \`approval_journal_entry_id\` = ?,
+             \`approved_by\` = ?, \`approved_at\` = ?,
+             \`reviewed_by\` = ?, \`reviewed_at\` = ?,
+             \`rejection_reason\` = '',
+             \`approval_history_json\` = ?
+         WHERE \`id\` = ?`,
+        [expAccId, approvalJournalEntryId, actorName, nowIso, actorName, nowIso, JSON.stringify(history), id]
+      );
+
+      await this.logAudit(
+        conn,
+        actor,
+        'EXPENSES',
+        'APPROVE_EXPENSE',
+        id,
+        exp.expense_number,
+        `Approved expense ${exp.expense_number} (₹${amount.toFixed(2)})${approvalJournalEntryId ? ` · Posted accrual journal ${approvalJournalEntryId}` : ''}`
+      );
+      await conn.commit();
+      return {
+        id,
+        expenseNumber: exp.expense_number,
+        status: 'APPROVED',
+        approvalJournalEntryId: approvalJournalEntryId || undefined
+      };
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   public async payExpense(pool: mysql.Pool, id: string, payload: any, actor: any): Promise<any> {
@@ -4210,23 +4533,38 @@ class AccountingService {
     try {
       await conn.beginTransaction();
       const settings = await this.getSettingsRow(conn);
-      const [rows]: any = await conn.query('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1', [id]);
+      const [rows]: any = await conn.query('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1 FOR UPDATE', [id]);
       const exp = rows?.[0];
-      if (!exp) throw new Error('Expense record not found.');
+      if (!exp) throw createHttpError('Expense record not found.', 404);
+      if (String(exp.settlement_method || '').toUpperCase() === 'PAYROLL' || String(exp.payslip_id || '').trim() !== '') {
+        throw createHttpError(
+          `This expense claim is already included in Payslip ${exp.payslip_number || exp.payslip_id} and cannot be reimbursed separately.`,
+          400
+        );
+      }
       if (exp.status === 'PAID' && exp.journal_entry_id) {
-        throw new Error('This expense has already been paid and posted to the ledger.');
+        throw createHttpError('This expense has already been paid and posted to the ledger.', 400);
       }
       if (exp.status === 'REJECTED') {
-        throw new Error('Rejected expenses cannot be disbursed.');
+        throw createHttpError('Rejected expenses cannot be disbursed.', 400);
+      }
+      if (
+        (Boolean(Number(exp.is_employee_claim || 0)) || String(exp.expense_type || '').toUpperCase() === 'REIMBURSEMENT') &&
+        String(exp.status || '').toUpperCase() === 'PENDING_APPROVAL'
+      ) {
+        throw createHttpError('Employee expense claim must be approved before reimbursement payment.', 400);
       }
 
       const payDate = toSqlDate(payload.paidDate) || toSqlDate(exp.expense_date) || todaySql();
       await this.assertNotLockedDate(conn, payDate);
 
       const bankId = payload.bankAccountId || exp.bank_account_id || 'bank-main-current';
-      const [bankRows]: any = await conn.query('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1', [bankId]);
+      let [bankRows]: any = await conn.query('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1', [bankId]);
+      if (!bankRows?.length) {
+        [bankRows] = await conn.query('SELECT * FROM `solar_acc_bank_accounts` WHERE `is_active` = 1 ORDER BY `is_primary` DESC, `id` ASC LIMIT 1');
+      }
       const bank = bankRows?.[0];
-      if (!bank) throw new Error('Valid payment Cash/Bank account is required.');
+      if (!bank) throw createHttpError('Valid payment Cash/Bank account is required.', 400);
 
       const amount = round2(Number(exp.amount || 0));
       const tdsAmount = round2(Math.max(0, Math.min(amount, Number(exp.tds_amount || 0))));
@@ -4236,7 +4574,7 @@ class AccountingService {
       const gst = round2(Number(exp.gst_amount || 0));
       const itc = Boolean(exp.itc_eligible && gst > 0 && gst < amount);
       const netExp = itc ? round2(amount - gst) : amount;
-      const expAccId = exp.expense_account_id || settings.default_cogs_account_id || 'acc-5040';
+      const expAccId = exp.expense_account_id || this.resolveEmployeeExpenseCoaId(exp.category, settings.default_cogs_account_id || 'acc-5040');
       const isCashBank = (await this.getRegisterBaseBehavior(conn, bank.account_type)) === 'CASH';
       const bankCoaId = bank.coa_account_id || (isCashBank ? settings.default_cash_account_id : settings.default_bank_account_id);
 
@@ -4257,8 +4595,35 @@ class AccountingService {
         partyName = String(exp.creditor_name).trim();
       }
 
-      const jLines: any[] = [
-        {
+      const hasAccrualJournal = Boolean(String(exp.approval_journal_entry_id || '').trim());
+      const jLines: any[] = [];
+      if (hasAccrualJournal) {
+        // Expense was already debited and acc-2200 was credited at Approval -> clear acc-2200 now without double-debiting Expense
+        if (netPayable > 0) {
+          jLines.push({
+            accountId: 'acc-2200',
+            description: `Reimbursement Payable Cleared - ${partyName} (${exp.expense_number})`,
+            projectId: exp.project_id || '',
+            partyType,
+            partyId,
+            partyName,
+            debit: netPayable,
+            credit: 0
+          });
+          jLines.push({
+            accountId: bankCoaId,
+            description: `Reimbursed via ${bank.account_name}`,
+            projectId: exp.project_id || '',
+            partyType,
+            partyId,
+            partyName,
+            bankAccountId: bank.id,
+            debit: 0,
+            credit: netPayable
+          });
+        }
+      } else {
+        jLines.push({
           accountId: expAccId,
           description: `${exp.category} - ${partyName}`,
           projectId: exp.project_id || '',
@@ -4267,53 +4632,55 @@ class AccountingService {
           partyName,
           debit: netExp,
           credit: 0
+        });
+        if (itc) {
+          jLines.push({
+            accountId: settings.default_input_gst_account_id || 'acc-1150',
+            description: `Input GST Credit - ${exp.expense_number}`,
+            projectId: exp.project_id || '',
+            debit: gst,
+            credit: 0
+          });
         }
-      ];
-      if (itc) {
-        jLines.push({
-          accountId: settings.default_input_gst_account_id || 'acc-1150',
-          description: `Input GST Credit - ${exp.expense_number}`,
-          projectId: exp.project_id || '',
-          debit: gst,
-          credit: 0
-        });
-      }
-      if (netPayable > 0) {
-        jLines.push({
-          accountId: bankCoaId,
-          description: `Disbursed via ${bank.account_name}`,
-          projectId: exp.project_id || '',
-          bankAccountId: bank.id,
-          debit: 0,
-          credit: netPayable
-        });
-      }
-      if (tdsAmount > 0) {
-        jLines.push({
-          accountId: settings.default_tds_account_id || 'acc-2150',
-          description: `TDS Deducted${tdsPercentage > 0 ? ` (${tdsPercentage}%)` : ''} - ${exp.expense_number}`,
-          projectId: exp.project_id || '',
-          partyType,
-          partyId,
-          partyName,
-          debit: 0,
-          credit: tdsAmount
-        });
+        if (netPayable > 0) {
+          jLines.push({
+            accountId: bankCoaId,
+            description: `Disbursed via ${bank.account_name}`,
+            projectId: exp.project_id || '',
+            bankAccountId: bank.id,
+            debit: 0,
+            credit: netPayable
+          });
+        }
+        if (tdsAmount > 0) {
+          jLines.push({
+            accountId: settings.default_tds_account_id || 'acc-2150',
+            description: `TDS Deducted${tdsPercentage > 0 ? ` (${tdsPercentage}%)` : ''} - ${exp.expense_number}`,
+            projectId: exp.project_id || '',
+            partyType,
+            partyId,
+            partyName,
+            debit: 0,
+            credit: tdsAmount
+          });
+        }
       }
 
-      const journalEntryId = await this.insertAndPostJournalTx(
-        conn,
-        {
-          entryDate: payDate,
-          referenceType: 'EXPENSE_PAYMENT',
-          referenceId: exp.id,
-          referenceNumber: exp.expense_number,
-          narration: `Expense disbursement ${exp.expense_number} (${exp.category})${tdsAmount > 0 ? ` | Net ₹${netPayable.toFixed(2)}, TDS ₹${tdsAmount.toFixed(2)}` : ''}`,
-          status: 'POSTED',
-          lines: jLines
-        },
-        actor
-      );
+      const journalEntryId = jLines.length >= 2
+        ? await this.insertAndPostJournalTx(
+            conn,
+            {
+              entryDate: payDate,
+              referenceType: 'EXPENSE_PAYMENT',
+              referenceId: exp.id,
+              referenceNumber: exp.expense_number,
+              narration: `${hasAccrualJournal ? 'Employee reimbursement payout' : 'Expense disbursement'} ${exp.expense_number} (${exp.category})${tdsAmount > 0 ? ` | Net ₹${netPayable.toFixed(2)}, TDS ₹${tdsAmount.toFixed(2)}` : ''}`,
+              status: 'POSTED',
+              lines: jLines
+            },
+            actor
+          )
+        : '';
 
       if (netPayable > 0) {
         await conn.query(
@@ -4321,12 +4688,45 @@ class AccountingService {
           [netPayable, bank.id]
         );
       }
-      await conn.query(
-        'UPDATE `solar_expenses` SET `status` = ?, `net_payable` = ?, `bank_account_id` = ?, `journal_entry_id` = ?, `paid_at` = ?, `paid_by` = ?, `approved_by` = COALESCE(NULLIF(`approved_by`, ""), ?) WHERE `id` = ?',
-        ['PAID', netPayable, bank.id, journalEntryId, new Date().toISOString(), String(actor?.name || 'Admin'), String(actor?.name || 'Admin'), id]
+
+      const actorName = String(actor?.name || 'Admin');
+      const history = this.parseJsonArraySafe(exp.approval_history_json);
+      history.push(
+        this.buildHistoryEntry('PAID', actor, `Reimbursed via ${bank.account_name}${payload.referenceNo ? ` (Ref: ${payload.referenceNo})` : ''}`, {
+          settlementMethod: 'SEPARATE_PAYMENT',
+          journalEntryId: journalEntryId || undefined
+        })
       );
 
-      if (tdsAmount > 0) {
+      await conn.query(
+        `UPDATE \`solar_expenses\`
+         SET \`status\` = 'PAID',
+             \`settlement_method\` = 'SEPARATE_PAYMENT',
+             \`net_payable\` = ?,
+             \`bank_account_id\` = ?,
+             \`payment_mode\` = ?,
+             \`reference_no\` = COALESCE(NULLIF(?, ''), \`reference_no\`),
+             \`journal_entry_id\` = ?,
+             \`paid_at\` = ?,
+             \`paid_by\` = ?,
+             \`approved_by\` = COALESCE(NULLIF(\`approved_by\`, ''), ?),
+             \`approval_history_json\` = ?
+         WHERE \`id\` = ?`,
+        [
+          netPayable,
+          bank.id,
+          String(payload.paymentMode || bank.account_name || exp.payment_mode || 'Bank Payment'),
+          String(payload.referenceNo || '').trim(),
+          journalEntryId,
+          new Date().toISOString(),
+          actorName,
+          actorName,
+          JSON.stringify(history),
+          id
+        ]
+      );
+
+      if (tdsAmount > 0 && !hasAccrualJournal) {
         let pan = '';
         if (exp.creditor_id) {
           const [cPanRows]: any = await conn.query('SELECT `pan_number` FROM `solar_acc_creditors` WHERE `id` = ? LIMIT 1', [exp.creditor_id]);
@@ -5043,7 +5443,7 @@ class AccountingService {
         }
       }
 
-      // 5. Legacy/PAID Expenses without journal_entry_id
+      // 5. Legacy/PAID Direct Expenses without journal_entry_id (skip payroll-settled claims; handle pre-accrued claims)
       const expCols = await this.getTableColumnsTx(conn, 'solar_expenses');
       if (expCols) {
         const expConditions: string[] = [];
@@ -5052,6 +5452,12 @@ class AccountingService {
         }
         if (expCols.has('journal_entry_id')) {
           expConditions.push("(`journal_entry_id` IS NULL OR `journal_entry_id` = '')");
+        }
+        if (expCols.has('settlement_method')) {
+          expConditions.push("(`settlement_method` IS NULL OR `settlement_method` != 'PAYROLL')");
+        }
+        if (expCols.has('payslip_id')) {
+          expConditions.push("(`payslip_id` IS NULL OR `payslip_id` = '')");
         }
         const expWhere = expConditions.length > 0 ? `WHERE ${expConditions.join(' AND ')}` : '';
         const [expenses]: any = await conn.query(`SELECT * FROM \`solar_expenses\` ${expWhere}`);
@@ -5068,18 +5474,32 @@ class AccountingService {
           const partyType = ex.employee_id ? 'EMPLOYEE' : (ex.creditor_id && !ex.vendor_id ? 'CREDITOR' : 'VENDOR');
           const partyId = ex.employee_id || ex.creditor_id || ex.vendor_id || '';
           const partyName = ex.employee_name || ex.creditor_name || ex.vendor_name || '';
-          const syncLines: any[] = [
-            {
-              accountId: ex.expense_account_id || settings.default_cogs_account_id || 'acc-5040',
-              description: ex.category,
-              projectId: ex.project_id || '',
-              partyType,
-              partyId,
-              partyName,
-              debit: amt,
-              credit: 0
-            }
-          ];
+          const hasAccrual = Boolean(String(ex.approval_journal_entry_id || '').trim());
+          const syncLines: any[] = hasAccrual
+            ? [
+                {
+                  accountId: 'acc-2200',
+                  description: `Reimbursement Liability Cleared - ${ex.expense_number}`,
+                  projectId: ex.project_id || '',
+                  partyType,
+                  partyId,
+                  partyName,
+                  debit: netPay,
+                  credit: 0
+                }
+              ]
+            : [
+                {
+                  accountId: ex.expense_account_id || settings.default_cogs_account_id || 'acc-5040',
+                  description: ex.category,
+                  projectId: ex.project_id || '',
+                  partyType,
+                  partyId,
+                  partyName,
+                  debit: amt,
+                  credit: 0
+                }
+              ];
           if (netPay > 0) {
             syncLines.push({
               accountId: bankCoa,
@@ -5090,7 +5510,7 @@ class AccountingService {
               credit: netPay
             });
           }
-          if (tdsAmt > 0) {
+          if (!hasAccrual && tdsAmt > 0) {
             syncLines.push({
               accountId: settings.default_tds_account_id || 'acc-2150',
               description: `TDS Deducted - ${ex.expense_number}`,
@@ -5125,7 +5545,7 @@ class AccountingService {
         }
       }
 
-      // 6. Paid Payslips (schema uses `payment_status`, guard against `status` variant cleanly)
+      // 6. Paid Payslips (splits accrued employee reimbursement liability acc-2200 from salary expense acc-5030 to prevent double counting)
       const psCols = await this.getTableColumnsTx(conn, 'solar_payslips');
       if (psCols) {
         const psConditions: string[] = [];
@@ -5143,31 +5563,11 @@ class AccountingService {
         const [payslips]: any = await conn.query(`SELECT * FROM \`solar_payslips\` ${psWhere}`);
         for (const ps of payslips || []) {
           if (postedKeys.has(`PAYROLL:${ps.id}`)) continue;
-          const net = round2(Number(ps.net_salary || 0));
-          if (net <= 0) continue;
-          const isCash = String(ps.payment_mode || '').toLowerCase().includes('cash');
-          const payCoa = isCash ? (settings.default_cash_account_id || 'acc-1010') : (settings.default_bank_account_id || 'acc-1020');
-          const jeId = await this.insertAndPostJournalTx(
-            conn,
-            {
-              entryDate: safeDate(ps.payment_date || ps.created_at),
-              referenceType: 'PAYROLL',
-              referenceId: ps.id,
-              referenceNumber: `${ps.month}-${ps.year}`,
-              narration: `Payroll disbursement for ${ps.employee_name} (${ps.month} ${ps.year})`,
-              status: 'POSTED',
-              lines: [
-                { accountId: settings.default_payroll_account_id || 'acc-5030', description: `Salary Expense - ${ps.employee_name}`, partyType: 'EMPLOYEE', partyId: ps.employee_id, partyName: ps.employee_name, debit: net, credit: 0 },
-                { accountId: payCoa, description: `Salary Paid - ${ps.employee_name}`, partyType: 'EMPLOYEE', partyId: ps.employee_id, partyName: ps.employee_name, debit: 0, credit: net }
-              ]
-            },
-            actor
-          );
-          if (psCols.has('journal_entry_id')) {
-            await conn.query('UPDATE `solar_payslips` SET `journal_entry_id` = ? WHERE `id` = ?', [jeId, ps.id]);
+          const jeId = await this.postPayrollJournalTx(conn, ps, settings, actor, psCols);
+          if (jeId) {
+            postedKeys.add(`PAYROLL:${ps.id}`);
+            breakdown.payslips++;
           }
-          postedKeys.add(`PAYROLL:${ps.id}`);
-          breakdown.payslips++;
         }
       }
 
@@ -8143,6 +8543,959 @@ class AccountingService {
     } finally {
       conn.release();
     }
+  }
+
+  // ==========================================================
+  // EMPLOYEE EXPENSE CLAIMS, ATTACHMENTS & PAYROLL INTEGRATION
+  // ==========================================================
+  public async postPayrollJournalTx(
+    conn: mysql.PoolConnection,
+    ps: any,
+    settingsArg?: any,
+    actor?: any,
+    psColsArg?: Set<string> | null
+  ): Promise<string> {
+    if (!ps || !ps.id) return '';
+    if (String(ps.journal_entry_id || '').trim() !== '') {
+      return String(ps.journal_entry_id);
+    }
+    const [existingJes]: any = await conn.query(
+      "SELECT `id` FROM `solar_acc_journal_entries` WHERE `reference_type` = 'PAYROLL' AND `reference_id` = ? LIMIT 1",
+      [ps.id]
+    );
+    if (existingJes?.[0]?.id) {
+      const exId = String(existingJes[0].id);
+      const cols = psColsArg || (await this.getTableColumnsTx(conn, 'solar_payslips'));
+      if (cols?.has('journal_entry_id')) {
+        await conn.query('UPDATE `solar_payslips` SET `journal_entry_id` = ? WHERE `id` = ?', [exId, ps.id]);
+      }
+      return exId;
+    }
+
+    const net = round2(Number(ps.net_salary ?? ps.netPay ?? 0));
+    const tdsAmt = round2(Math.max(0, Number(ps.tds_amount ?? ps.tdsAmount ?? 0)));
+    if (net <= 0 && tdsAmt <= 0) return '';
+
+    const settings = settingsArg || (await this.getSettingsRow(conn));
+    const entryDate = toSqlDate(ps.payment_date || ps.paymentDate || ps.created_at) || todaySql();
+    await this.assertNotLockedDate(conn, entryDate);
+
+    // Linked approved employee expense claims settled via this payslip
+    const [linkedClaims]: any = await conn.query(
+      'SELECT `id`, `expense_number`, `amount`, `tds_amount`, `net_payable`, `approval_journal_entry_id`, `expense_account_id`, `category` FROM `solar_expenses` WHERE `payslip_id` = ? FOR UPDATE',
+      [ps.id]
+    );
+
+    let accruedClaimsTotal = 0;
+    let unaccruedClaimsTotal = 0;
+    for (const c of linkedClaims || []) {
+      const claimNet = round2(
+        c.net_payable !== undefined && c.net_payable !== null && Number(c.net_payable) > 0
+          ? Number(c.net_payable)
+          : Math.max(0, Number(c.amount || 0) - Number(c.tds_amount || 0))
+      );
+      if (claimNet <= 0) continue;
+      if (String(c.approval_journal_entry_id || '').trim() !== '') {
+        accruedClaimsTotal = round2(accruedClaimsTotal + claimNet);
+      } else {
+        unaccruedClaimsTotal = round2(unaccruedClaimsTotal + claimNet);
+      }
+    }
+
+    // Fallback: if payslip stores embedded expenseReimbursements total even if rows weren't updated yet
+    const embeddedClaimsTotal = round2(Number(ps.expense_reimbursement_total ?? ps.totalExpenseReimbursements ?? 0));
+    if (accruedClaimsTotal === 0 && unaccruedClaimsTotal === 0 && embeddedClaimsTotal > 0) {
+      unaccruedClaimsTotal = embeddedClaimsTotal;
+    }
+
+    const totalDebitsNeeded = round2(net + tdsAmt);
+    const accruedPortion = round2(Math.min(totalDebitsNeeded, accruedClaimsTotal));
+    const unaccruedPortion = round2(Math.min(Math.max(0, totalDebitsNeeded - accruedPortion), unaccruedClaimsTotal));
+    const salaryPart = round2(Math.max(0, totalDebitsNeeded - accruedPortion - unaccruedPortion));
+
+    const bankId = String(ps.bank_account_id ?? ps.bankAccountId ?? '').trim();
+    let payCoa = '';
+    let resolvedBankId = '';
+    if (bankId) {
+      const [bRows]: any = await conn.query('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1', [bankId]);
+      const bank = bRows?.[0];
+      if (bank) {
+        resolvedBankId = bank.id;
+        const isCashB = (await this.getRegisterBaseBehavior(conn, bank.account_type)) === 'CASH';
+        payCoa = bank.coa_account_id || (isCashB ? (settings.default_cash_account_id || 'acc-1010') : (settings.default_bank_account_id || 'acc-1020'));
+      }
+    }
+    if (!payCoa) {
+      const isCash = String(ps.payment_mode ?? ps.paymentMode ?? '').toLowerCase().includes('cash');
+      payCoa = isCash ? (settings.default_cash_account_id || 'acc-1010') : (settings.default_bank_account_id || 'acc-1020');
+    }
+
+    const lines: any[] = [];
+    if (salaryPart > 0) {
+      lines.push({
+        accountId: settings.default_payroll_account_id || 'acc-5030',
+        description: `Salary & Allowances - ${ps.employee_name || ps.employeeName}`,
+        partyType: 'EMPLOYEE',
+        partyId: ps.employee_id || ps.employeeId || '',
+        partyName: ps.employee_name || ps.employeeName || '',
+        debit: salaryPart,
+        credit: 0
+      });
+    }
+    if (accruedPortion > 0) {
+      lines.push({
+        accountId: 'acc-2200',
+        description: `Employee Expense Reimbursements Cleared (${(linkedClaims || []).length} claims)`,
+        partyType: 'EMPLOYEE',
+        partyId: ps.employee_id || ps.employeeId || '',
+        partyName: ps.employee_name || ps.employeeName || '',
+        debit: accruedPortion,
+        credit: 0
+      });
+    }
+    if (unaccruedPortion > 0) {
+      lines.push({
+        accountId: 'acc-5040',
+        description: `Employee Expense Reimbursements - ${ps.employee_name || ps.employeeName}`,
+        partyType: 'EMPLOYEE',
+        partyId: ps.employee_id || ps.employeeId || '',
+        partyName: ps.employee_name || ps.employeeName || '',
+        debit: unaccruedPortion,
+        credit: 0
+      });
+    }
+    if (net > 0) {
+      lines.push({
+        accountId: payCoa,
+        description: `Payroll Paid - ${ps.employee_name || ps.employeeName}`,
+        partyType: 'EMPLOYEE',
+        partyId: ps.employee_id || ps.employeeId || '',
+        partyName: ps.employee_name || ps.employeeName || '',
+        bankAccountId: resolvedBankId,
+        debit: 0,
+        credit: net
+      });
+    }
+    if (tdsAmt > 0) {
+      lines.push({
+        accountId: settings.default_tds_account_id || 'acc-2150',
+        description: `Payroll TDS Deducted - ${ps.employee_name || ps.employeeName}`,
+        partyType: 'EMPLOYEE',
+        partyId: ps.employee_id || ps.employeeId || '',
+        partyName: ps.employee_name || ps.employeeName || '',
+        debit: 0,
+        credit: tdsAmt
+      });
+    }
+
+    if (lines.length < 2) return '';
+
+    const jeId = await this.insertAndPostJournalTx(
+      conn,
+      {
+        entryDate,
+        referenceType: 'PAYROLL',
+        referenceId: ps.id,
+        referenceNumber: `${ps.month}-${ps.year || ''}`.replace(/-$/, ''),
+        narration: `Payroll disbursement for ${ps.employee_name || ps.employeeName} (${ps.month} ${ps.year || ''})${accruedPortion > 0 ? ` · Reimbursements ₹${accruedPortion.toFixed(2)}` : ''}`,
+        status: 'POSTED',
+        lines
+      },
+      actor || { id: 'system', name: 'Payroll System', role: 'Admin' }
+    );
+
+    if (resolvedBankId && net > 0) {
+      await conn.query(
+        'UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?',
+        [net, resolvedBankId]
+      );
+    }
+
+    const cols = psColsArg || (await this.getTableColumnsTx(conn, 'solar_payslips'));
+    if (cols?.has('journal_entry_id')) {
+      await conn.query('UPDATE `solar_payslips` SET `journal_entry_id` = ? WHERE `id` = ?', [jeId, ps.id]);
+    }
+    if ((linkedClaims || []).length > 0) {
+      await conn.query(
+        "UPDATE `solar_expenses` SET `status` = 'PAID', `settlement_method` = 'PAYROLL', `journal_entry_id` = ?, `paid_at` = COALESCE(NULLIF(`paid_at`, ''), ?), `paid_by` = COALESCE(NULLIF(`paid_by`, ''), ?) WHERE `payslip_id` = ?",
+        [jeId, new Date().toISOString(), String(actor?.name || 'Payroll'), ps.id]
+      );
+    }
+    return jeId;
+  }
+
+  public async linkAndFinalizePayslipExpensesTx(
+    conn: mysql.PoolConnection,
+    ps: {
+      id: string;
+      payslipNumber: string;
+      employeeId: string;
+      employeeName: string;
+      month: string;
+      year: number;
+      status: string;
+      paymentDate?: string | null;
+      paymentMode?: string;
+      bankAccountId?: string;
+      netPay: number;
+      tdsAmount: number;
+      expenseReimbursements?: any[];
+      expenseClaimIds?: string[];
+    },
+    actor: any
+  ): Promise<{ expenseReimbursements: any[]; totalExpenseReimbursements: number; journalEntryId?: string }> {
+    const requestedIdsRaw: string[] = Array.isArray(ps.expenseClaimIds)
+      ? ps.expenseClaimIds.map(x => String(x || '').trim()).filter(Boolean)
+      : (Array.isArray(ps.expenseReimbursements)
+          ? ps.expenseReimbursements.map((x: any) => String(x?.claimId || x?.id || '').trim()).filter(Boolean)
+          : []);
+    const requestedIds = Array.from(new Set(requestedIdsRaw));
+    const isPaid = String(ps.status || '').toUpperCase() === 'PAID';
+    const nowIso = new Date().toISOString();
+    const actorName = String(actor?.name || 'Payroll Admin');
+
+    // Lock existing claims linked to this payslip
+    const [currentlyLinkedRows]: any = await conn.query(
+      'SELECT * FROM `solar_expenses` WHERE `payslip_id` = ? FOR UPDATE',
+      [ps.id]
+    );
+    const requestedSet = new Set(requestedIds);
+    for (const prev of currentlyLinkedRows || []) {
+      if (!requestedSet.has(prev.id)) {
+        if (String(prev.status || '').toUpperCase() === 'PAID' && isPaid) {
+          throw createHttpError(`Cannot remove already-paid claim ${prev.expense_number} from a paid payslip.`, 400);
+        }
+        const prevHist = this.parseJsonArraySafe(prev.approval_history_json);
+        prevHist.push(this.buildHistoryEntry('UNLINKED_PAYROLL', actor, `Removed from Payslip ${ps.payslipNumber}`));
+        await conn.query(
+          `UPDATE \`solar_expenses\`
+           SET \`payslip_id\` = '', \`payslip_number\` = '', \`settlement_method\` = 'NONE', \`reimbursed_in_payroll_at\` = NULL, \`approval_history_json\` = ?
+           WHERE \`id\` = ?`,
+          [JSON.stringify(prevHist), prev.id]
+        );
+      }
+    }
+
+    const validatedItems: any[] = [];
+    let totalReimbursement = 0;
+
+    if (requestedIds.length > 0) {
+      const ph = requestedIds.map(() => '?').join(',');
+      const [claimRows]: any = await conn.query(
+        `SELECT * FROM \`solar_expenses\` WHERE \`id\` IN (${ph}) FOR UPDATE`,
+        requestedIds
+      );
+      const claimMap = new Map<string, any>();
+      for (const r of claimRows || []) claimMap.set(String(r.id), r);
+
+      for (const cid of requestedIds) {
+        const c = claimMap.get(cid);
+        if (!c) {
+          throw createHttpError(`Referenced expense claim (${cid}) was not found.`, 400);
+        }
+        const st = String(c.status || '').toUpperCase();
+        const sm = String(c.settlement_method || 'NONE').toUpperCase();
+        const existingPsId = String(c.payslip_id || '').trim();
+        if (sm === 'SEPARATE_PAYMENT') {
+          throw createHttpError(`Expense claim ${c.expense_number} has already been reimbursed separately.`, 400);
+        }
+        if (existingPsId !== '' && existingPsId !== ps.id) {
+          throw createHttpError(`Expense claim ${c.expense_number} is already included in Payslip ${c.payslip_number || existingPsId}.`, 400);
+        }
+        if (st === 'PENDING_APPROVAL' || st === 'REJECTED' || st === 'DRAFT') {
+          throw createHttpError(`Expense claim ${c.expense_number} (${st}) must be approved before payroll inclusion.`, 400);
+        }
+        if (st === 'PAID' && existingPsId !== ps.id) {
+          throw createHttpError(`Expense claim ${c.expense_number} has already been paid.`, 400);
+        }
+        if (String(c.employee_id || '').trim() !== '' && ps.employeeId && String(c.employee_id).trim() !== String(ps.employeeId).trim()) {
+          throw createHttpError(`Expense claim ${c.expense_number} belongs to a different employee.`, 400);
+        }
+
+        const claimNet = round2(
+          c.net_payable !== undefined && c.net_payable !== null && Number(c.net_payable) > 0
+            ? Number(c.net_payable)
+            : Math.max(0, Number(c.amount || 0) - Number(c.tds_amount || 0))
+        );
+        const atts = this.parseJsonArraySafe(c.attachments_json);
+        totalReimbursement = round2(totalReimbursement + claimNet);
+        validatedItems.push({
+          claimId: c.id,
+          expenseNumber: c.expense_number,
+          expenseDate: toSqlDate(c.expense_date) || '',
+          category: c.category || 'Expense',
+          description: c.description || c.notes || c.category || 'Expense Reimbursement',
+          amount: claimNet,
+          attachmentCount: atts.length || (c.receipt_url ? 1 : 0),
+          approvalJournalEntryId: c.approval_journal_entry_id || ''
+        });
+
+        const hist = this.parseJsonArraySafe(c.approval_history_json);
+        if (existingPsId !== ps.id) {
+          hist.push(
+            this.buildHistoryEntry('LINKED_PAYROLL', actor, `Included in Payslip ${ps.payslipNumber} (${ps.month})`, {
+              settlementMethod: 'PAYROLL'
+            })
+          );
+        }
+        if (isPaid && st !== 'PAID') {
+          hist.push(
+            this.buildHistoryEntry('PAID', actor, `Reimbursed via Payroll (${ps.payslipNumber})`, {
+              settlementMethod: 'PAYROLL'
+            })
+          );
+        }
+
+        await conn.query(
+          `UPDATE \`solar_expenses\`
+           SET \`payslip_id\` = ?,
+               \`payslip_number\` = ?,
+               \`settlement_method\` = 'PAYROLL',
+               \`reimbursed_in_payroll_at\` = COALESCE(\`reimbursed_in_payroll_at\`, ?),
+               \`status\` = ?,
+               \`payment_mode\` = ?,
+               \`bank_account_id\` = COALESCE(NULLIF(?, ''), \`bank_account_id\`),
+               \`paid_at\` = ?,
+               \`paid_by\` = ?,
+               \`approval_history_json\` = ?
+           WHERE \`id\` = ?`,
+          [
+            ps.id,
+            ps.payslipNumber,
+            nowIso,
+            isPaid ? 'PAID' : 'APPROVED',
+            isPaid ? (ps.paymentMode || 'Payroll Transfer') : (c.payment_mode || 'Payroll Transfer'),
+            isPaid ? String(ps.bankAccountId || '') : '',
+            isPaid ? (c.paid_at || nowIso) : c.paid_at || null,
+            isPaid ? (c.paid_by || actorName) : c.paid_by || '',
+            JSON.stringify(hist),
+            c.id
+          ]
+        );
+      }
+    }
+
+    let journalEntryId: string | undefined;
+    if (isPaid && String(ps.bankAccountId || '').trim() !== '') {
+      const [psRows]: any = await conn.query('SELECT * FROM `solar_payslips` WHERE `id` = ? LIMIT 1 FOR UPDATE', [ps.id]);
+      const psRow = psRows?.[0];
+      if (psRow && !String(psRow.journal_entry_id || '').trim()) {
+        const postedId = await this.postPayrollJournalTx(conn, { ...psRow, bank_account_id: ps.bankAccountId }, undefined, actor);
+        if (postedId) journalEntryId = postedId;
+      } else if (psRow?.journal_entry_id) {
+        journalEntryId = String(psRow.journal_entry_id);
+      }
+    }
+
+    return {
+      expenseReimbursements: validatedItems,
+      totalExpenseReimbursements: totalReimbursement,
+      journalEntryId
+    };
+  }
+
+  public async resolveEmployeeProfileForClaim(
+    connOrPool: any,
+    actor: any,
+    requestedEmployeeId?: string
+  ): Promise<{
+    employeeId: string;
+    employeeCode: string;
+    employeeName: string;
+    department: string;
+    designation: string;
+    email: string;
+  }> {
+    const roleUpper = String(actor?.role || '').trim().toUpperCase();
+    const isPrivileged = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'].includes(roleUpper);
+    const reqEmpId = String(requestedEmployeeId || '').trim();
+
+    let empTbl = 'solar_employee';
+    try {
+      const [chk]: any = await connOrPool.query("SHOW TABLES LIKE 'solar_employee'");
+      if (!Array.isArray(chk) || chk.length === 0) empTbl = 'solar_employees';
+    } catch {}
+
+    if (reqEmpId && isPrivileged) {
+      const [rows]: any = await connOrPool.query(
+        `SELECT * FROM \`${empTbl}\` WHERE \`id\` = ? OR \`employee_code\` = ? LIMIT 1`,
+        [reqEmpId, reqEmpId]
+      );
+      if (Array.isArray(rows) && rows.length > 0) {
+        const e = rows[0];
+        return {
+          employeeId: e.id,
+          employeeCode: e.employee_code || e.id,
+          employeeName: e.name,
+          department: e.department || 'Operations',
+          designation: e.designation || '',
+          email: e.email || ''
+        };
+      }
+      throw createHttpError('Selected employee record was not found.', 400);
+    }
+
+    if (reqEmpId && !isPrivileged) {
+      const caller = await this.resolveEmployeeProfileForClaim(connOrPool, actor, undefined);
+      if (reqEmpId !== caller.employeeId && reqEmpId !== caller.employeeCode && reqEmpId !== String(actor?.id || '')) {
+        throw createHttpError('Forbidden: You can only submit expense claims for your own account.', 403);
+      }
+      return caller;
+    }
+
+    const actorId = String(actor?.id || '').trim();
+    const actorEmpId = String(actor?.employeeId || '').trim();
+    const actorEmail = String(actor?.email || '').trim().toLowerCase();
+    const [empRows]: any = await connOrPool.query(
+      `SELECT * FROM \`${empTbl}\` WHERE \`id\` = ? OR \`auth_uid\` = ? OR (\`employee_code\` != '' AND \`employee_code\` = ?) OR (\`email\` != '' AND LOWER(\`email\`) = ?) LIMIT 1`,
+      [actorId, actorId, actorEmpId, actorEmail]
+    );
+    if (Array.isArray(empRows) && empRows.length > 0) {
+      const e = empRows[0];
+      return {
+        employeeId: e.id,
+        employeeCode: e.employee_code || e.id,
+        employeeName: e.name,
+        department: e.department || 'Operations',
+        designation: e.designation || '',
+        email: e.email || ''
+      };
+    }
+
+    return {
+      employeeId: actorEmpId || actorId,
+      employeeCode: actorEmpId || `EMP-${actorId.slice(-4).toUpperCase()}`,
+      employeeName: String(actor?.name || actor?.email || 'Employee'),
+      department: String(actor?.department || 'Operations'),
+      designation: String(actor?.designation || actor?.role || ''),
+      email: actorEmail
+    };
+  }
+
+  private mapExpenseClaimRow(r: any, attachmentsMap: Map<string, any[]>) {
+    const expDate = toSqlDate(r.expense_date) || '';
+    const amount = round2(Number(r.amount || 0));
+    const tdsPercentage = round2(Number(r.tds_percentage || 0));
+    const tdsAmount = round2(Number(r.tds_amount || 0));
+    const storedNet = r.net_payable !== null && r.net_payable !== undefined ? round2(Number(r.net_payable)) : null;
+    const computedNet = round2(Math.max(0, amount - tdsAmount));
+    const netPayable = storedNet === null || (storedNet === 0 && tdsAmount === 0 && amount > 0) ? computedNet : storedNet;
+    const fromTable = attachmentsMap.get(r.id) || [];
+    const fromJson = this.parseJsonArraySafe(r.attachments_json);
+    const attachments = fromTable.length > 0 ? fromTable : fromJson;
+
+    return {
+      id: r.id,
+      expenseNumber: r.expense_number,
+      projectId: r.project_id || '',
+      projectCode: r.project_code || '',
+      vendorId: r.vendor_id || '',
+      vendorName: r.vendor_name || r.employee_name || '',
+      creditorId: r.creditor_id || '',
+      creditorName: r.creditor_name || '',
+      category: r.category || 'Travel & Food',
+      amount,
+      tdsPercentage,
+      tdsAmount,
+      netPayable,
+      expenseDate: expDate,
+      date: expDate,
+      payrollMonth: r.payroll_month || (expDate ? expDate.slice(0, 7) : ''),
+      paymentMode: r.payment_mode || 'Bank Transfer',
+      referenceNo: r.reference_no || '',
+      description: r.description || r.notes || '',
+      notes: r.notes || '',
+      receiptUrl: r.receipt_url || (attachments[0]?.fileUrl || ''),
+      attachments,
+      approvedBy: r.approved_by || '',
+      expenseType: r.expense_type || 'REIMBURSEMENT',
+      isEmployeeClaim: Boolean(Number(r.is_employee_claim || 0)) || String(r.expense_type || '').toUpperCase() === 'REIMBURSEMENT',
+      status: r.status || 'PENDING_APPROVAL',
+      employeeId: r.employee_id || '',
+      employeeName: r.employee_name || '',
+      gstAmount: Number(r.gst_amount || 0),
+      itcEligible: Boolean(r.itc_eligible),
+      bankAccountId: r.bank_account_id || '',
+      expenseAccountId: r.expense_account_id || '',
+      journalEntryId: r.journal_entry_id || '',
+      approvalJournalEntryId: r.approval_journal_entry_id || '',
+      submittedBy: r.submitted_by || r.employee_name || '',
+      submittedAt: r.submitted_at || (r.created_at ? new Date(r.created_at).toISOString() : ''),
+      reviewedBy: r.reviewed_by || r.approved_by || '',
+      reviewedAt: r.reviewed_at || r.approved_at || '',
+      approvedAt: r.approved_at || '',
+      rejectionReason: r.rejection_reason || '',
+      approvalHistory: this.parseJsonArraySafe(r.approval_history_json),
+      settlementMethod: r.settlement_method || 'NONE',
+      payslipId: r.payslip_id || '',
+      payslipNumber: r.payslip_number || '',
+      reimbursedInPayrollAt: r.reimbursed_in_payroll_at || '',
+      paidAt: r.paid_at || '',
+      paidBy: r.paid_by || '',
+      tallySyncStatus: r.tally_sync_status || 'NOT SYNCED',
+      createdAt: r.created_at ? new Date(r.created_at).toISOString() : undefined
+    };
+  }
+
+  public async getEmployeeExpenseClaims(pool: mysql.Pool, actor: any) {
+    await this.ensureAccountingSchema(pool);
+    const roleUpper = String(actor?.role || '').trim().toUpperCase();
+    const canReview = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'].includes(roleUpper);
+    const myEmployee = await this.resolveEmployeeProfileForClaim(pool, actor);
+    const myIdVariants = Array.from(
+      new Set([myEmployee.employeeId, myEmployee.employeeCode, String(actor?.id || '').trim(), String(actor?.employeeId || '').trim()].filter(Boolean))
+    );
+
+    let rows: any[] = [];
+    if (canReview) {
+      const [resRows]: any = await pool.query(
+        `SELECT * FROM \`solar_expenses\`
+         WHERE \`is_employee_claim\` = 1 OR \`expense_type\` = 'REIMBURSEMENT' OR (\`employee_id\` IS NOT NULL AND \`employee_id\` != '')
+         ORDER BY FIELD(\`status\`, 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'PAID'), \`expense_date\` DESC, \`created_at\` DESC`
+      );
+      rows = resRows || [];
+    } else if (myIdVariants.length > 0) {
+      const ph = myIdVariants.map(() => '?').join(',');
+      const [resRows]: any = await pool.query(
+        `SELECT * FROM \`solar_expenses\`
+         WHERE \`employee_id\` IN (${ph})
+         ORDER BY FIELD(\`status\`, 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'PAID'), \`expense_date\` DESC, \`created_at\` DESC`,
+        myIdVariants
+      );
+      rows = resRows || [];
+    }
+
+    const attachmentsMap = new Map<string, any[]>();
+    if (rows.length > 0) {
+      const expIds = rows.map(r => r.id);
+      const ph = expIds.map(() => '?').join(',');
+      const [attRows]: any = await pool.query(
+        `SELECT * FROM \`solar_expense_attachments\` WHERE \`expense_id\` IN (${ph}) ORDER BY \`uploaded_at\` ASC`,
+        expIds
+      );
+      for (const a of attRows || []) {
+        const arr = attachmentsMap.get(a.expense_id) || [];
+        arr.push({
+          id: a.id,
+          expenseId: a.expense_id,
+          fileName: a.file_name,
+          fileUrl: a.file_url,
+          mimeType: a.mime_type,
+          fileSize: Number(a.file_size || 0),
+          uploadedAt: a.uploaded_at || '',
+          uploadedBy: a.uploaded_by || ''
+        });
+        attachmentsMap.set(a.expense_id, arr);
+      }
+    }
+
+    const claims = rows.map(r => this.mapExpenseClaimRow(r, attachmentsMap));
+    const ledgerByEmp = new Map<string, any>();
+    const summary = {
+      totalCount: claims.length,
+      pendingCount: 0,
+      pendingAmount: 0,
+      approvedUnpaidCount: 0,
+      approvedUnpaidAmount: 0,
+      paidPayrollCount: 0,
+      paidPayrollAmount: 0,
+      paidSeparateCount: 0,
+      paidSeparateAmount: 0,
+      rejectedCount: 0,
+      rejectedAmount: 0
+    };
+
+    for (const c of claims) {
+      const st = String(c.status || '').toUpperCase();
+      const sm = String(c.settlementMethod || 'NONE').toUpperCase();
+      const val = round2(c.netPayable ?? c.amount ?? 0);
+      const empKey = c.employeeId || c.employeeName || 'unknown';
+      if (!ledgerByEmp.has(empKey)) {
+        ledgerByEmp.set(empKey, {
+          employeeId: c.employeeId || empKey,
+          employeeName: c.employeeName || 'Employee',
+          totalSubmitted: 0,
+          pendingAmount: 0,
+          approvedLiabilityAmount: 0,
+          paidPayrollAmount: 0,
+          paidSeparateAmount: 0,
+          rejectedAmount: 0,
+          claimCount: 0
+        });
+      }
+      const empEntry = ledgerByEmp.get(empKey);
+      empEntry.claimCount++;
+
+      if (st === 'PENDING_APPROVAL') {
+        summary.pendingCount++;
+        summary.pendingAmount = round2(summary.pendingAmount + val);
+        empEntry.pendingAmount = round2(empEntry.pendingAmount + val);
+        empEntry.totalSubmitted = round2(empEntry.totalSubmitted + val);
+      } else if (st === 'APPROVED') {
+        summary.approvedUnpaidCount++;
+        summary.approvedUnpaidAmount = round2(summary.approvedUnpaidAmount + val);
+        empEntry.approvedLiabilityAmount = round2(empEntry.approvedLiabilityAmount + val);
+        empEntry.totalSubmitted = round2(empEntry.totalSubmitted + val);
+      } else if (st === 'PAID') {
+        empEntry.totalSubmitted = round2(empEntry.totalSubmitted + val);
+        if (sm === 'PAYROLL') {
+          summary.paidPayrollCount++;
+          summary.paidPayrollAmount = round2(summary.paidPayrollAmount + val);
+          empEntry.paidPayrollAmount = round2(empEntry.paidPayrollAmount + val);
+        } else {
+          summary.paidSeparateCount++;
+          summary.paidSeparateAmount = round2(summary.paidSeparateAmount + val);
+          empEntry.paidSeparateAmount = round2(empEntry.paidSeparateAmount + val);
+        }
+      } else if (st === 'REJECTED') {
+        summary.rejectedCount++;
+        summary.rejectedAmount = round2(summary.rejectedAmount + val);
+        empEntry.rejectedAmount = round2(empEntry.rejectedAmount + val);
+      }
+    }
+
+    return {
+      canReview,
+      canPay: ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'].includes(roleUpper),
+      myEmployee,
+      claims,
+      summary,
+      employeeLedger: Array.from(ledgerByEmp.values()).sort((a, b) => b.approvedLiabilityAmount - a.approvedLiabilityAmount)
+    };
+  }
+
+  public async saveEmployeeExpenseClaim(
+    pool: mysql.Pool,
+    data: any,
+    actor: any,
+    uploadedAttachmentRecords: Array<{
+      id: string;
+      fileName: string;
+      fileUrl: string;
+      filePath: string;
+      mimeType: string;
+      fileSize: number;
+      uploadedAt: string;
+      uploadedBy: string;
+    }> = []
+  ) {
+    await this.ensureAccountingSchema(pool);
+    const amount = round2(Number(data.amount || 0));
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw createHttpError('Claim amount must be greater than zero.', 400);
+    }
+
+    const expDate = toSqlDate(data.expenseDate || data.date);
+    if (!expDate) {
+      throw createHttpError('Valid expense date (YYYY-MM-DD) is required.', 400);
+    }
+    const category = String(data.category || '').trim();
+    if (!category) {
+      throw createHttpError('Expense category is required.', 400);
+    }
+    const description = String(data.description || data.notes || '').trim();
+    if (description.length < 3) {
+      throw createHttpError('Please provide a clear description (minimum 3 characters).', 400);
+    }
+
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      const targetEmp = await this.resolveEmployeeProfileForClaim(conn, actor, data.employeeId);
+      const id = String(data.id || '').trim() || `exp-${Date.now()}-${randHex(3)}`;
+
+      const [exRows]: any = await conn.query('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1 FOR UPDATE', [id]);
+      const existing = exRows?.[0];
+      const roleUpper = String(actor?.role || '').trim().toUpperCase();
+      const isPrivileged = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'].includes(roleUpper);
+
+      if (existing) {
+        if (!isPrivileged && String(existing.employee_id || '') !== targetEmp.employeeId && String(existing.employee_id || '') !== String(actor?.id || '')) {
+          throw createHttpError('Forbidden: You can only edit your own expense claims.', 403);
+        }
+        const curStatus = String(existing.status || '').toUpperCase();
+        if (curStatus === 'PAID' || String(existing.settlement_method || '').toUpperCase() === 'PAYROLL') {
+          throw createHttpError('Paid or payroll-settled expense claims cannot be edited.', 400);
+        }
+        if (!isPrivileged && !['PENDING_APPROVAL', 'REJECTED', 'DRAFT'].includes(curStatus)) {
+          throw createHttpError('Approved expense claims cannot be edited by employees.', 400);
+        }
+      }
+
+      let projectId = String(data.projectId || '').trim();
+      let projectCode = String(data.projectCode || '').trim();
+      if (projectId) {
+        const [pRows]: any = await conn.query('SELECT `id`, `project_code` FROM `solar_projects` WHERE `id` = ? LIMIT 1', [projectId]);
+        if (pRows?.[0]) {
+          projectCode = pRows[0].project_code || projectCode;
+        }
+      }
+
+      const expNo = existing?.expense_number || String(data.expenseNumber || '').trim() || `CLM-${expDate.slice(0, 4)}-${randDigits(4)}`;
+      const payrollMonth = expDate.slice(0, 7);
+      const expAccId = this.resolveEmployeeExpenseCoaId(category, data.expenseAccountId || existing?.expense_account_id);
+      const paymentMode = String(data.paymentMode || 'Self Paid (To Reimburse)').trim();
+      const referenceNo = String(data.referenceNo || '').trim();
+      const notes = String(data.notes || '').trim();
+      const nowIso = new Date().toISOString();
+      const actorName = String(actor?.name || actor?.email || targetEmp.employeeName).trim();
+
+      // Merge existing attachments with any newly uploaded ones
+      const [existingAttRows]: any = await conn.query(
+        'SELECT * FROM `solar_expense_attachments` WHERE `expense_id` = ? ORDER BY `uploaded_at` ASC',
+        [id]
+      );
+      const mergedAttachments: any[] = (existingAttRows || []).map((a: any) => ({
+        id: a.id,
+        expenseId: a.expense_id,
+        fileName: a.file_name,
+        fileUrl: a.file_url,
+        mimeType: a.mime_type,
+        fileSize: Number(a.file_size || 0),
+        uploadedAt: a.uploaded_at || '',
+        uploadedBy: a.uploaded_by || ''
+      }));
+
+      for (const up of uploadedAttachmentRecords) {
+        await conn.query(
+          `INSERT INTO \`solar_expense_attachments\`
+           (\`id\`, \`expense_id\`, \`file_name\`, \`file_url\`, \`file_path\`, \`mime_type\`, \`file_size\`, \`uploaded_by\`, \`uploaded_at\`)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          [up.id, id, up.fileName, up.fileUrl, up.filePath, up.mimeType, up.fileSize, up.uploadedBy, up.uploadedAt]
+        );
+        mergedAttachments.push({
+          id: up.id,
+          expenseId: id,
+          fileName: up.fileName,
+          fileUrl: up.fileUrl,
+          mimeType: up.mimeType,
+          fileSize: up.fileSize,
+          uploadedAt: up.uploadedAt,
+          uploadedBy: up.uploadedBy
+        });
+      }
+
+      const history = existing ? this.parseJsonArraySafe(existing.approval_history_json) : [];
+      history.push(
+        this.buildHistoryEntry(
+          existing ? (String(existing.status || '').toUpperCase() === 'REJECTED' ? 'RESUBMITTED' : 'UPDATED') : 'SUBMITTED',
+          actor,
+          notes || description
+        )
+      );
+
+      // Resubmitting or editing always transitions back to PENDING_APPROVAL unless privileged explicitly keeps APPROVED without journal changes
+      const nextStatus = 'PENDING_APPROVAL';
+      if (existing?.approval_journal_entry_id) {
+        // If an admin edited an approved claim before settlement, clean up stale accrual so re-approval posts updated amount
+        await this.assertNotLockedDate(conn, toSqlDate(existing.expense_date) || expDate);
+        await conn.query('DELETE FROM `solar_acc_journal_lines` WHERE `journal_id` = ?', [existing.approval_journal_entry_id]);
+        await conn.query('DELETE FROM `solar_acc_journal_entries` WHERE `id` = ?', [existing.approval_journal_entry_id]);
+        await this.recalculateAccountBalances(conn);
+      }
+
+      const firstReceiptUrl = mergedAttachments[0]?.fileUrl || String(data.receiptUrl || existing?.receipt_url || '');
+
+      await conn.query(
+        `INSERT INTO \`solar_expenses\` (
+           \`id\`, \`expense_number\`, \`project_id\`, \`project_code\`,
+           \`vendor_id\`, \`vendor_name\`, \`creditor_id\`, \`creditor_name\`,
+           \`category\`, \`amount\`, \`tds_percentage\`, \`tds_amount\`, \`net_payable\`,
+           \`expense_date\`, \`payroll_month\`, \`payment_mode\`, \`reference_no\`,
+           \`description\`, \`notes\`, \`receipt_url\`, \`attachments_json\`,
+           \`expense_type\`, \`is_employee_claim\`, \`status\`,
+           \`employee_id\`, \`employee_name\`,
+           \`gst_amount\`, \`itc_eligible\`, \`bank_account_id\`, \`expense_account_id\`,
+           \`journal_entry_id\`, \`approval_journal_entry_id\`,
+           \`submitted_by\`, \`submitted_at\`, \`approved_by\`, \`approved_at\`,
+           \`reviewed_by\`, \`reviewed_at\`, \`rejection_reason\`, \`approval_history_json\`,
+           \`settlement_method\`, \`payslip_id\`, \`payslip_number\`, \`tally_sync_status\`
+         ) VALUES (?, ?, ?, ?, '', ?, '', '', ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'REIMBURSEMENT', 1, ?, ?, ?, 0, 0, '', ?, '', '', ?, ?, '', NULL, '', NULL, '', ?, 'NONE', '', '', 'NOT SYNCED')
+         ON DUPLICATE KEY UPDATE
+           \`project_id\` = VALUES(\`project_id\`),
+           \`project_code\` = VALUES(\`project_code\`),
+           \`vendor_name\` = VALUES(\`vendor_name\`),
+           \`category\` = VALUES(\`category\`),
+           \`amount\` = VALUES(\`amount\`),
+           \`net_payable\` = VALUES(\`net_payable\`),
+           \`expense_date\` = VALUES(\`expense_date\`),
+           \`payroll_month\` = VALUES(\`payroll_month\`),
+           \`payment_mode\` = VALUES(\`payment_mode\`),
+           \`reference_no\` = VALUES(\`reference_no\`),
+           \`description\` = VALUES(\`description\`),
+           \`notes\` = VALUES(\`notes\`),
+           \`receipt_url\` = VALUES(\`receipt_url\`),
+           \`attachments_json\` = VALUES(\`attachments_json\`),
+           \`expense_type\` = 'REIMBURSEMENT',
+           \`is_employee_claim\` = 1,
+           \`status\` = VALUES(\`status\`),
+           \`employee_id\` = VALUES(\`employee_id\`),
+           \`employee_name\` = VALUES(\`employee_name\`),
+           \`expense_account_id\` = VALUES(\`expense_account_id\`),
+           \`approval_journal_entry_id\` = '',
+           \`approved_by\` = '',
+           \`approved_at\` = NULL,
+           \`rejection_reason\` = '',
+           \`approval_history_json\` = VALUES(\`approval_history_json\`)`,
+        [
+          id,
+          expNo,
+          projectId,
+          projectCode,
+          targetEmp.employeeName,
+          category,
+          amount,
+          amount,
+          expDate,
+          payrollMonth,
+          paymentMode,
+          referenceNo,
+          description,
+          notes,
+          firstReceiptUrl,
+          JSON.stringify(mergedAttachments),
+          nextStatus,
+          targetEmp.employeeId,
+          targetEmp.employeeName,
+          expAccId,
+          actorName,
+          existing?.submitted_at || nowIso,
+          JSON.stringify(history)
+        ]
+      );
+
+      await this.logAudit(
+        conn,
+        actor,
+        'EXPENSES',
+        existing ? 'UPDATE_EXPENSE_CLAIM' : 'SUBMIT_EXPENSE_CLAIM',
+        id,
+        expNo,
+        `${existing ? 'Resubmitted/updated' : 'Submitted'} employee expense claim ${expNo} by ${targetEmp.employeeName} for ₹${amount.toFixed(2)} (${category})`
+      );
+      await conn.commit();
+
+      const [savedRows]: any = await pool.query('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1', [id]);
+      const attMap = new Map<string, any[]>([[id, mergedAttachments]]);
+      return this.mapExpenseClaimRow(savedRows[0], attMap);
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  public async assertCanAccessExpenseClaim(pool: mysql.Pool, expenseId: string, actor: any, requireEdit = false): Promise<any> {
+    await this.ensureAccountingSchema(pool);
+    const [rows]: any = await pool.query('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1', [expenseId]);
+    const exp = rows?.[0];
+    if (!exp) {
+      throw createHttpError('Expense claim not found.', 404);
+    }
+    const roleUpper = String(actor?.role || '').trim().toUpperCase();
+    const isPrivileged = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'].includes(roleUpper);
+    if (isPrivileged) {
+      if (requireEdit && (String(exp.status || '').toUpperCase() === 'PAID' || String(exp.settlement_method || '').toUpperCase() === 'PAYROLL')) {
+        throw createHttpError('Settled or paid expense claims cannot be modified.', 400);
+      }
+      return exp;
+    }
+
+    const caller = await this.resolveEmployeeProfileForClaim(pool, actor);
+    const ownerMatch =
+      (caller.employeeId && String(exp.employee_id || '') === caller.employeeId) ||
+      (caller.employeeCode && String(exp.employee_id || '') === caller.employeeCode) ||
+      (actor?.id && String(exp.employee_id || '') === String(actor.id));
+    if (!ownerMatch) {
+      throw createHttpError('Forbidden: You do not have permission to access this expense claim.', 403);
+    }
+    if (requireEdit && !['PENDING_APPROVAL', 'REJECTED', 'DRAFT'].includes(String(exp.status || '').toUpperCase())) {
+      throw createHttpError('Attachments on approved or paid claims cannot be modified.', 400);
+    }
+    return exp;
+  }
+
+  public async addAttachmentToExpenseClaim(
+    pool: mysql.Pool,
+    expenseId: string,
+    attachment: {
+      id: string;
+      fileName: string;
+      fileUrl: string;
+      filePath: string;
+      mimeType: string;
+      fileSize: number;
+      uploadedAt: string;
+      uploadedBy: string;
+    },
+    actor: any
+  ) {
+    await this.assertCanAccessExpenseClaim(pool, expenseId, actor, true);
+    await pool.query(
+      `INSERT INTO \`solar_expense_attachments\`
+       (\`id\`, \`expense_id\`, \`file_name\`, \`file_url\`, \`file_path\`, \`mime_type\`, \`file_size\`, \`uploaded_by\`, \`uploaded_at\`)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        attachment.id,
+        expenseId,
+        attachment.fileName,
+        attachment.fileUrl,
+        attachment.filePath,
+        attachment.mimeType,
+        attachment.fileSize,
+        attachment.uploadedBy,
+        attachment.uploadedAt
+      ]
+    );
+    const [attRows]: any = await pool.query(
+      'SELECT * FROM `solar_expense_attachments` WHERE `expense_id` = ? ORDER BY `uploaded_at` ASC',
+      [expenseId]
+    );
+    const mapped = (attRows || []).map((a: any) => ({
+      id: a.id,
+      expenseId: a.expense_id,
+      fileName: a.file_name,
+      fileUrl: a.file_url,
+      mimeType: a.mime_type,
+      fileSize: Number(a.file_size || 0),
+      uploadedAt: a.uploaded_at || '',
+      uploadedBy: a.uploaded_by || ''
+    }));
+    await pool.query(
+      'UPDATE `solar_expenses` SET `attachments_json` = ?, `receipt_url` = COALESCE(NULLIF(`receipt_url`, ""), ?) WHERE `id` = ?',
+      [JSON.stringify(mapped), mapped[0]?.fileUrl || '', expenseId]
+    );
+    return mapped;
+  }
+
+  public async removeAttachmentFromExpenseClaim(pool: mysql.Pool, expenseId: string, attId: string, actor: any) {
+    await this.assertCanAccessExpenseClaim(pool, expenseId, actor, true);
+    const [attRows]: any = await pool.query(
+      'SELECT * FROM `solar_expense_attachments` WHERE `id` = ? AND `expense_id` = ? LIMIT 1',
+      [attId, expenseId]
+    );
+    const removed = attRows?.[0] || null;
+    await pool.query('DELETE FROM `solar_expense_attachments` WHERE `id` = ? AND `expense_id` = ?', [attId, expenseId]);
+    const [remRows]: any = await pool.query(
+      'SELECT * FROM `solar_expense_attachments` WHERE `expense_id` = ? ORDER BY `uploaded_at` ASC',
+      [expenseId]
+    );
+    const mapped = (remRows || []).map((a: any) => ({
+      id: a.id,
+      expenseId: a.expense_id,
+      fileName: a.file_name,
+      fileUrl: a.file_url,
+      mimeType: a.mime_type,
+      fileSize: Number(a.file_size || 0),
+      uploadedAt: a.uploaded_at || '',
+      uploadedBy: a.uploaded_by || ''
+    }));
+    await pool.query(
+      'UPDATE `solar_expenses` SET `attachments_json` = ?, `receipt_url` = ? WHERE `id` = ?',
+      [JSON.stringify(mapped), mapped[0]?.fileUrl || '', expenseId]
+    );
+    return { removed, attachments: mapped };
   }
 }
 

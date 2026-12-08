@@ -659,6 +659,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       case 'attendance':
       case 'payroll':
         return (
+          Boolean(currentUser && !isCustomer) ||
           hasPermission('hrms.view') ||
           hasPermission('hrms.manage') ||
           hasPermission('hrms.payroll') ||

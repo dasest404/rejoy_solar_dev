@@ -298,7 +298,9 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
             $pdo->query("SELECT 1 FROM `solar_acc_master_options` LIMIT 1");
             $pdo->query("SELECT 1 FROM `solar_acc_creditors` LIMIT 1");
             $pdo->query("SELECT 1 FROM `solar_acc_suspense_entries` LIMIT 1");
-            $pdo->query("SELECT `vendor_id`, `creditor_id`, `creditor_name`, `tds_percentage`, `tds_amount`, `net_payable` FROM `solar_expenses` LIMIT 1");
+            $pdo->query("SELECT 1 FROM `solar_expense_attachments` LIMIT 1");
+            $pdo->query("SELECT `vendor_id`, `creditor_id`, `creditor_name`, `tds_percentage`, `tds_amount`, `net_payable`, `is_employee_claim`, `approval_journal_entry_id`, `settlement_method` FROM `solar_expenses` LIMIT 1");
+            $pdo->query("SELECT `allowances_amount`, `tds_amount`, `expense_reimbursement_total`, `bank_account_id`, `journal_entry_id` FROM `solar_payslips` LIMIT 1");
             $accReady = true;
             return;
         } catch (Exception $e) {
@@ -685,10 +687,14 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
         'journal_entry_id' => "VARCHAR(64) DEFAULT ''"
     ]);
     accEnsureTableColumnsPhp($pdo, 'solar_expenses', [
-        'expense_type' => "VARCHAR(32) DEFAULT 'DIRECT_EXPENSE'",
+        'expense_type' => "VARCHAR(64) DEFAULT 'DIRECT_EXPENSE'",
+        'is_employee_claim' => 'TINYINT(1) NOT NULL DEFAULT 0',
         'status' => "VARCHAR(32) DEFAULT 'PAID'",
         'employee_id' => "VARCHAR(64) DEFAULT ''",
         'employee_name' => "VARCHAR(255) DEFAULT ''",
+        'payroll_month' => "VARCHAR(16) DEFAULT ''",
+        'description' => 'TEXT',
+        'attachments_json' => 'LONGTEXT DEFAULT NULL',
         'vendor_id' => "VARCHAR(64) DEFAULT ''",
         'creditor_id' => "VARCHAR(64) DEFAULT ''",
         'creditor_name' => "VARCHAR(255) DEFAULT ''",
@@ -700,11 +706,41 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
         'bank_account_id' => "VARCHAR(64) DEFAULT ''",
         'expense_account_id' => "VARCHAR(64) DEFAULT ''",
         'journal_entry_id' => "VARCHAR(64) DEFAULT ''",
+        'approval_journal_entry_id' => "VARCHAR(64) DEFAULT ''",
+        'submitted_by' => "VARCHAR(255) DEFAULT ''",
+        'submitted_at' => "VARCHAR(64) DEFAULT NULL",
+        'reviewed_by' => "VARCHAR(255) DEFAULT ''",
+        'reviewed_at' => "VARCHAR(64) DEFAULT NULL",
         'approved_at' => "VARCHAR(64) DEFAULT NULL",
         'rejection_reason' => "TEXT",
+        'approval_history_json' => 'LONGTEXT DEFAULT NULL',
+        'settlement_method' => "VARCHAR(32) DEFAULT 'NONE'",
+        'payslip_id' => "VARCHAR(64) DEFAULT ''",
+        'payslip_number' => "VARCHAR(64) DEFAULT ''",
+        'reimbursed_in_payroll_at' => "VARCHAR(64) DEFAULT NULL",
         'paid_at' => "VARCHAR(64) DEFAULT NULL",
         'paid_by' => "VARCHAR(255) DEFAULT ''"
     ]);
+    accEnsureTableColumnsPhp($pdo, 'solar_payslips', [
+        'allowances_amount' => 'DECIMAL(14,2) NOT NULL DEFAULT 0.00',
+        'tds_amount' => 'DECIMAL(14,2) NOT NULL DEFAULT 0.00',
+        'expense_reimbursements_json' => 'LONGTEXT DEFAULT NULL',
+        'expense_reimbursement_total' => 'DECIMAL(14,2) NOT NULL DEFAULT 0.00',
+        'bank_account_id' => "VARCHAR(64) DEFAULT ''",
+        'journal_entry_id' => "VARCHAR(64) DEFAULT ''"
+    ]);
+    $pdo->exec("CREATE TABLE IF NOT EXISTS `solar_expense_attachments` (
+        `id` VARCHAR(64) PRIMARY KEY,
+        `expense_id` VARCHAR(64) NOT NULL,
+        `file_name` VARCHAR(255) NOT NULL,
+        `file_url` TEXT NOT NULL,
+        `file_path` VARCHAR(512) NOT NULL,
+        `mime_type` VARCHAR(128) NOT NULL,
+        `file_size` BIGINT NOT NULL DEFAULT 0,
+        `uploaded_by` VARCHAR(255) DEFAULT '',
+        `uploaded_at` VARCHAR(64) DEFAULT NULL,
+        INDEX `idx_exp_att_expense` (`expense_id`)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
     accEnsureTableColumnsPhp($pdo, 'solar_sales_invoices', [
         'cgst_amount' => "DECIMAL(14,2) DEFAULT 0.00",
         'sgst_amount' => "DECIMAL(14,2) DEFAULT 0.00",
@@ -4285,6 +4321,1393 @@ function accTransferSuspenseToBankPhp($pdo, $suspenseId, $data, $actor) {
     }
 }
 
+function accResolveEmployeeExpenseCoaIdPhp($category, $explicitId = '') {
+    $exp = trim((string)$explicitId);
+    if ($exp !== '') return $exp;
+    $c = strtolower(trim((string)$category));
+    if (str_contains($c, 'travel') || str_contains($c, 'fuel') || str_contains($c, 'food') || str_contains($c, 'lodging') || str_contains($c, 'conveyance') || str_contains($c, 'transport') || str_contains($c, 'field')) {
+        return 'acc-5040';
+    }
+    if (str_contains($c, 'office') || str_contains($c, 'admin') || str_contains($c, 'internet') || str_contains($c, 'telecom') || str_contains($c, 'stationery') || str_contains($c, 'rent') || str_contains($c, 'utility')) {
+        return 'acc-5050';
+    }
+    if (str_contains($c, 'tool') || str_contains($c, 'site') || str_contains($c, 'material') || str_contains($c, 'safety')) {
+        return 'acc-5020';
+    }
+    return 'acc-5040';
+}
+
+function accParseJsonArrayPhp($raw) {
+    if (empty($raw)) return [];
+    if (is_array($raw)) return array_values($raw);
+    $parsed = json_decode((string)$raw, true);
+    return is_array($parsed) ? array_values($parsed) : [];
+}
+
+function accBuildHistoryEntryPhp($action, $actor, $remarks = '', $extra = []) {
+    return array_merge([
+        'action' => (string)$action,
+        'actorId' => trim((string)($actor['id'] ?? 'system')),
+        'actorName' => trim((string)($actor['name'] ?? ($actor['email'] ?? 'System'))),
+        'actorRole' => trim((string)($actor['role'] ?? 'Staff')),
+        'timestamp' => gmdate('c'),
+        'remarks' => trim((string)$remarks)
+    ], is_array($extra) ? $extra : []);
+}
+
+function accResolveEmployeeProfileForClaimPhp($pdo, $actor, $requestedEmployeeId = '') {
+    $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+    $isPrivileged = in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'], true);
+    $reqEmpId = trim((string)$requestedEmployeeId);
+
+    $empTbl = 'solar_employee';
+    try {
+        $chk = $pdo->query("SHOW TABLES LIKE 'solar_employee'")->fetchAll(PDO::FETCH_NUM);
+        if (empty($chk)) $empTbl = 'solar_employees';
+    } catch (Exception $e) {}
+
+    if ($reqEmpId !== '' && $isPrivileged) {
+        $stmt = $pdo->prepare("SELECT * FROM `{$empTbl}` WHERE `id` = ? OR `employee_code` = ? LIMIT 1");
+        $stmt->execute([$reqEmpId, $reqEmpId]);
+        $e = $stmt->fetch(PDO::FETCH_ASSOC);
+        if ($e) {
+            return [
+                'employeeId' => $e['id'],
+                'employeeCode' => $e['employee_code'] ?: $e['id'],
+                'employeeName' => $e['name'],
+                'department' => $e['department'] ?: 'Operations',
+                'designation' => $e['designation'] ?: '',
+                'email' => $e['email'] ?: ''
+            ];
+        }
+        throw new Exception('Selected employee record was not found.', 400);
+    }
+
+    if ($reqEmpId !== '' && !$isPrivileged) {
+        $caller = accResolveEmployeeProfileForClaimPhp($pdo, $actor, '');
+        if ($reqEmpId !== $caller['employeeId'] && $reqEmpId !== $caller['employeeCode'] && $reqEmpId !== trim((string)($actor['id'] ?? ''))) {
+            throw new Exception('Forbidden: You can only submit expense claims for your own account.', 403);
+        }
+        return $caller;
+    }
+
+    $actorId = trim((string)($actor['id'] ?? ''));
+    $actorEmpId = trim((string)($actor['employeeId'] ?? ''));
+    $actorEmail = strtolower(trim((string)($actor['email'] ?? '')));
+    $stmt = $pdo->prepare("SELECT * FROM `{$empTbl}` WHERE `id` = ? OR `auth_uid` = ? OR (`employee_code` != '' AND `employee_code` = ?) OR (`email` != '' AND LOWER(`email`) = ?) LIMIT 1");
+    $stmt->execute([$actorId, $actorId, $actorEmpId, $actorEmail]);
+    $e = $stmt->fetch(PDO::FETCH_ASSOC);
+    if ($e) {
+        return [
+            'employeeId' => $e['id'],
+            'employeeCode' => $e['employee_code'] ?: $e['id'],
+            'employeeName' => $e['name'],
+            'department' => $e['department'] ?: 'Operations',
+            'designation' => $e['designation'] ?: '',
+            'email' => $e['email'] ?: ''
+        ];
+    }
+
+    return [
+        'employeeId' => $actorEmpId !== '' ? $actorEmpId : $actorId,
+        'employeeCode' => $actorEmpId !== '' ? $actorEmpId : ('EMP-' . strtoupper(substr($actorId, -4))),
+        'employeeName' => trim((string)($actor['name'] ?? ($actor['email'] ?? 'Employee'))),
+        'department' => trim((string)($actor['department'] ?? 'Operations')),
+        'designation' => trim((string)($actor['designation'] ?? ($actor['role'] ?? ''))),
+        'email' => $actorEmail
+    ];
+}
+
+function accApproveOrRejectExpensePhp($pdo, $id, $decision, $reason, $actor) {
+    ensureAccountingTablesPhp($pdo);
+    $startedTx = !$pdo->inTransaction();
+    if ($startedTx) $pdo->beginTransaction();
+    try {
+        $settings = accGetSettingsRowPhp($pdo);
+        $es = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1 FOR UPDATE');
+        $es->execute([$id]);
+        $exp = $es->fetch(PDO::FETCH_ASSOC);
+        if (!$exp) throw new Exception('Expense record not found.', 404);
+        if (strtoupper((string)($exp['status'] ?? '')) === 'PAID') {
+            throw new Exception('Paid expenses cannot be modified or rejected.', 400);
+        }
+        if (strtoupper((string)($exp['settlement_method'] ?? '')) === 'PAYROLL' || trim((string)($exp['payslip_id'] ?? '')) !== '') {
+            $psLbl = !empty($exp['payslip_number']) ? $exp['payslip_number'] : $exp['payslip_id'];
+            throw new Exception("Expense claim is already linked to Payslip {$psLbl}.", 400);
+        }
+
+        $cleanReason = trim((string)$reason);
+        if ($decision === 'REJECTED' && strlen($cleanReason) < 3) {
+            throw new Exception('Rejection remarks are mandatory (minimum 3 characters).', 400);
+        }
+
+        $expDate = accToSqlDate($exp['expense_date'] ?? '') ?: accTodaySql();
+        $actorName = trim((string)($actor['name'] ?? ($actor['email'] ?? 'Admin')));
+        $nowIso = gmdate('c');
+        $history = accParseJsonArrayPhp($exp['approval_history_json'] ?? '');
+        $isEmployeeReimbursement = !empty($exp['is_employee_claim'])
+            || strtoupper((string)($exp['expense_type'] ?? '')) === 'REIMBURSEMENT'
+            || trim((string)($exp['employee_id'] ?? '')) !== '';
+
+        if ($decision === 'REJECTED') {
+            if (!empty($exp['approval_journal_entry_id'])) {
+                $accStmt = $pdo->prepare("SELECT * FROM `solar_acc_journal_entries` WHERE `id` = ? OR (`reference_type` = 'EXPENSE_ACCRUAL' AND `reference_id` = ?) FOR UPDATE");
+                $accStmt->execute([$exp['approval_journal_entry_id'], $id]);
+                $removed = false;
+                foreach ($accStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $je) {
+                    accAssertNotLockedPhp($pdo, accToSqlDate($je['entry_date'] ?? '') ?: $expDate);
+                    $pdo->prepare('DELETE FROM `solar_acc_journal_lines` WHERE `journal_id` = ?')->execute([$je['id']]);
+                    $pdo->prepare('DELETE FROM `solar_acc_journal_entries` WHERE `id` = ?')->execute([$je['id']]);
+                    $removed = true;
+                }
+                if ($removed) accRecalcBalancesPhp($pdo);
+            }
+            $history[] = accBuildHistoryEntryPhp('REJECTED', $actor, $cleanReason);
+            $pdo->prepare("UPDATE `solar_expenses` SET `status`='REJECTED',`reviewed_by`=?,`reviewed_at`=?,`approved_by`='',`approved_at`=NULL,`approval_journal_entry_id`='',`rejection_reason`=?,`approval_history_json`=? WHERE `id`=?")
+                ->execute([$actorName, $nowIso, $cleanReason, json_encode($history), $id]);
+            accLogAuditPhp($pdo, $actor, 'EXPENSES', 'REJECT_EXPENSE', $id, $exp['expense_number'] ?? $id, "Rejected expense " . ($exp['expense_number'] ?? $id) . ": {$cleanReason}");
+            if ($startedTx) $pdo->commit();
+            return ['id' => $id, 'expenseNumber' => $exp['expense_number'] ?? $id, 'status' => 'REJECTED', 'rejectionReason' => $cleanReason];
+        }
+
+        accAssertNotLockedPhp($pdo, $expDate);
+        $approvalJournalEntryId = trim((string)($exp['approval_journal_entry_id'] ?? ''));
+        $amt = accRound2(floatval($exp['amount'] ?? 0));
+        $tdsAmt = accRound2(max(0.0, min($amt, floatval($exp['tds_amount'] ?? 0))));
+        $netPayable = accRound2(max(0.0, $amt - $tdsAmt));
+        $gst = accRound2(floatval($exp['gst_amount'] ?? 0));
+        $itc = !empty($exp['itc_eligible']) && $gst > 0 && $gst < $amt;
+        $netExp = $itc ? accRound2($amt - $gst) : $amt;
+        $expAccId = accResolveEmployeeExpenseCoaIdPhp($exp['category'] ?? '', $exp['expense_account_id'] ?? '');
+
+        if ($isEmployeeReimbursement && $amt > 0) {
+            if ($approvalJournalEntryId === '') {
+                $chkAcc = $pdo->prepare("SELECT `id` FROM `solar_acc_journal_entries` WHERE `reference_type` = 'EXPENSE_ACCRUAL' AND `reference_id` = ? LIMIT 1 FOR UPDATE");
+                $chkAcc->execute([$id]);
+                $exAccId = $chkAcc->fetchColumn();
+                if ($exAccId) $approvalJournalEntryId = trim((string)$exAccId);
+            }
+            if ($approvalJournalEntryId === '') {
+                $partyId = trim((string)($exp['employee_id'] ?? ''));
+                $partyName = trim((string)($exp['employee_name'] ?? ($exp['vendor_name'] ?? 'Employee')));
+                $descTail = !empty($exp['description']) ? (' (' . substr((string)$exp['description'], 0, 80) . ')') : '';
+                $jLines = [[
+                    'accountId' => $expAccId,
+                    'description' => ($exp['category'] ?? 'Expense') . " - {$partyName}{$descTail}",
+                    'projectId' => $exp['project_id'] ?? '',
+                    'partyType' => 'EMPLOYEE',
+                    'partyId' => $partyId,
+                    'partyName' => $partyName,
+                    'debit' => $netExp,
+                    'credit' => 0
+                ]];
+                if ($itc) {
+                    $jLines[] = [
+                        'accountId' => $settings['default_input_gst_account_id'] ?? 'acc-1150',
+                        'description' => "Input GST Credit - " . ($exp['expense_number'] ?? $id),
+                        'projectId' => $exp['project_id'] ?? '',
+                        'debit' => $gst,
+                        'credit' => 0
+                    ];
+                }
+                if ($netPayable > 0) {
+                    $jLines[] = [
+                        'accountId' => 'acc-2200',
+                        'description' => "Employee Reimbursement Payable - {$partyName} (" . ($exp['expense_number'] ?? $id) . ")",
+                        'projectId' => $exp['project_id'] ?? '',
+                        'partyType' => 'EMPLOYEE',
+                        'partyId' => $partyId,
+                        'partyName' => $partyName,
+                        'debit' => 0,
+                        'credit' => $netPayable
+                    ];
+                }
+                if ($tdsAmt > 0) {
+                    $jLines[] = [
+                        'accountId' => $settings['default_tds_account_id'] ?? 'acc-2150',
+                        'description' => "TDS Payable - " . ($exp['expense_number'] ?? $id),
+                        'projectId' => $exp['project_id'] ?? '',
+                        'partyType' => 'EMPLOYEE',
+                        'partyId' => $partyId,
+                        'partyName' => $partyName,
+                        'debit' => 0,
+                        'credit' => $tdsAmt
+                    ];
+                }
+                $approvalJournalEntryId = accInsertJournalTxPhp($pdo, [
+                    'entryDate' => $expDate,
+                    'referenceType' => 'EXPENSE_ACCRUAL',
+                    'referenceId' => $exp['id'],
+                    'referenceNumber' => $exp['expense_number'] ?? $exp['id'],
+                    'narration' => "Approved employee expense claim " . ($exp['expense_number'] ?? $exp['id']) . " ({$partyName} · " . ($exp['category'] ?? '') . ")",
+                    'status' => 'POSTED',
+                    'lines' => $jLines
+                ], $actor);
+            }
+        }
+
+        if (strtoupper((string)($exp['status'] ?? '')) !== 'APPROVED') {
+            $history[] = accBuildHistoryEntryPhp('APPROVED', $actor, $cleanReason !== '' ? $cleanReason : 'Verified and approved for reimbursement', [
+                'journalEntryId' => $approvalJournalEntryId !== '' ? $approvalJournalEntryId : null
+            ]);
+        }
+
+        $pdo->prepare("UPDATE `solar_expenses` SET `status`='APPROVED',`expense_account_id`=?,`approval_journal_entry_id`=?,`approved_by`=?,`approved_at`=?,`reviewed_by`=?,`reviewed_at`=?,`rejection_reason`='',`approval_history_json`=? WHERE `id`=?")
+            ->execute([$expAccId, $approvalJournalEntryId, $actorName, $nowIso, $actorName, $nowIso, json_encode($history), $id]);
+
+        accLogAuditPhp($pdo, $actor, 'EXPENSES', 'APPROVE_EXPENSE', $id, $exp['expense_number'] ?? $id, "Approved expense " . ($exp['expense_number'] ?? $id) . " (₹" . number_format($amt, 2, '.', '') . ")" . ($approvalJournalEntryId !== '' ? " · Posted accrual journal {$approvalJournalEntryId}" : ''));
+        if ($startedTx) $pdo->commit();
+        return [
+            'id' => $id,
+            'expenseNumber' => $exp['expense_number'] ?? $id,
+            'status' => 'APPROVED',
+            'approvalJournalEntryId' => $approvalJournalEntryId !== '' ? $approvalJournalEntryId : null
+        ];
+    } catch (Exception $e) {
+        if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+}
+
+function accPayExpensePhp($pdo, $id, $payload, $actor) {
+    ensureAccountingTablesPhp($pdo);
+    $startedTx = !$pdo->inTransaction();
+    if ($startedTx) $pdo->beginTransaction();
+    try {
+        $settings = accGetSettingsRowPhp($pdo);
+        $es = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1 FOR UPDATE');
+        $es->execute([$id]);
+        $exp = $es->fetch(PDO::FETCH_ASSOC);
+        if (!$exp) throw new Exception('Expense record not found.', 404);
+        if (strtoupper((string)($exp['settlement_method'] ?? '')) === 'PAYROLL' || trim((string)($exp['payslip_id'] ?? '')) !== '') {
+            $psLbl = !empty($exp['payslip_number']) ? $exp['payslip_number'] : $exp['payslip_id'];
+            throw new Exception("This expense claim is already included in Payslip {$psLbl} and cannot be reimbursed separately.", 400);
+        }
+        if (strtoupper((string)($exp['status'] ?? '')) === 'PAID' && !empty($exp['journal_entry_id'])) {
+            throw new Exception('This expense has already been paid and posted to the ledger.', 400);
+        }
+        if (strtoupper((string)($exp['status'] ?? '')) === 'REJECTED') {
+            throw new Exception('Rejected expenses cannot be disbursed.', 400);
+        }
+        if ((!empty($exp['is_employee_claim']) || strtoupper((string)($exp['expense_type'] ?? '')) === 'REIMBURSEMENT')
+            && strtoupper((string)($exp['status'] ?? '')) === 'PENDING_APPROVAL') {
+            throw new Exception('Employee expense claim must be approved before reimbursement payment.', 400);
+        }
+
+        $payDate = accToSqlDate($payload['paidDate'] ?? '') ?: (accToSqlDate($exp['expense_date'] ?? '') ?: accTodaySql());
+        accAssertNotLockedPhp($pdo, $payDate);
+
+        $bankId = !empty($payload['bankAccountId']) ? $payload['bankAccountId'] : (!empty($exp['bank_account_id']) ? $exp['bank_account_id'] : 'bank-main-current');
+        $bs = $pdo->prepare('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1');
+        $bs->execute([$bankId]);
+        $bank = $bs->fetch(PDO::FETCH_ASSOC);
+        if (!$bank) {
+            $bank = $pdo->query('SELECT * FROM `solar_acc_bank_accounts` WHERE `is_active` = 1 ORDER BY `is_primary` DESC, `id` ASC LIMIT 1')->fetch(PDO::FETCH_ASSOC);
+        }
+        if (!$bank) throw new Exception('Valid payment Cash/Bank account is required.', 400);
+
+        $amt = accRound2(floatval($exp['amount'] ?? 0));
+        $tdsAmount = accRound2(max(0.0, min($amt, floatval($exp['tds_amount'] ?? 0))));
+        $netPayable = accRound2(max(0.0, $amt - $tdsAmount));
+        $tdsPercentage = accRound2(floatval($exp['tds_percentage'] ?? 0));
+
+        $gst = accRound2(floatval($exp['gst_amount'] ?? 0));
+        $itc = !empty($exp['itc_eligible']) && $gst > 0 && $gst < $amt;
+        $netExp = $itc ? accRound2($amt - $gst) : $amt;
+        $expAccId = !empty($exp['expense_account_id']) ? $exp['expense_account_id'] : accResolveEmployeeExpenseCoaIdPhp($exp['category'] ?? '', $settings['default_cogs_account_id'] ?? 'acc-5040');
+        $bankCoa = $bank['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $bank['account_type'] ?? 'BANK') === 'CASH' ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($settings['default_bank_account_id'] ?? 'acc-1020'));
+
+        $partyType = 'VENDOR';
+        $partyId = trim((string)($exp['vendor_id'] ?? ''));
+        $partyName = trim((string)($exp['vendor_name'] ?? ($exp['creditor_name'] ?? 'General Expense')));
+        if (!empty($exp['employee_id'])) {
+            $partyType = 'EMPLOYEE';
+            $partyId = trim((string)$exp['employee_id']);
+            $partyName = trim((string)($exp['employee_name'] ?? ($exp['vendor_name'] ?? 'Employee')));
+        } elseif (!empty($exp['creditor_id']) && empty($exp['vendor_id'])) {
+            $partyType = 'CREDITOR';
+            $partyId = trim((string)$exp['creditor_id']);
+            $partyName = trim((string)($exp['creditor_name'] ?? ($exp['vendor_name'] ?? 'Creditor')));
+        } elseif (!empty($exp['creditor_id']) && !empty($exp['creditor_name'])) {
+            $partyType = 'CREDITOR';
+            $partyId = trim((string)$exp['creditor_id']);
+            $partyName = trim((string)$exp['creditor_name']);
+        }
+
+        $hasAccrualJournal = trim((string)($exp['approval_journal_entry_id'] ?? '')) !== '';
+        $lines = [];
+        if ($hasAccrualJournal) {
+            if ($netPayable > 0) {
+                $lines[] = [
+                    'accountId' => 'acc-2200',
+                    'description' => "Reimbursement Payable Cleared - {$partyName} (" . ($exp['expense_number'] ?? $id) . ")",
+                    'projectId' => $exp['project_id'] ?? '',
+                    'partyType' => $partyType,
+                    'partyId' => $partyId,
+                    'partyName' => $partyName,
+                    'debit' => $netPayable,
+                    'credit' => 0
+                ];
+                $lines[] = [
+                    'accountId' => $bankCoa,
+                    'description' => "Reimbursed via {$bank['account_name']}",
+                    'projectId' => $exp['project_id'] ?? '',
+                    'partyType' => $partyType,
+                    'partyId' => $partyId,
+                    'partyName' => $partyName,
+                    'bankAccountId' => $bank['id'],
+                    'debit' => 0,
+                    'credit' => $netPayable
+                ];
+            }
+        } else {
+            $lines[] = [
+                'accountId' => $expAccId,
+                'description' => ($exp['category'] ?? 'Expense') . " - {$partyName}",
+                'projectId' => $exp['project_id'] ?? '',
+                'partyType' => $partyType,
+                'partyId' => $partyId,
+                'partyName' => $partyName,
+                'debit' => $netExp,
+                'credit' => 0
+            ];
+            if ($itc) {
+                $lines[] = [
+                    'accountId' => $settings['default_input_gst_account_id'] ?? 'acc-1150',
+                    'description' => "Input GST Credit - " . ($exp['expense_number'] ?? $id),
+                    'projectId' => $exp['project_id'] ?? '',
+                    'debit' => $gst,
+                    'credit' => 0
+                ];
+            }
+            if ($netPayable > 0) {
+                $lines[] = [
+                    'accountId' => $bankCoa,
+                    'description' => "Disbursed via {$bank['account_name']}",
+                    'projectId' => $exp['project_id'] ?? '',
+                    'bankAccountId' => $bank['id'],
+                    'debit' => 0,
+                    'credit' => $netPayable
+                ];
+            }
+            if ($tdsAmount > 0) {
+                $lines[] = [
+                    'accountId' => $settings['default_tds_account_id'] ?? 'acc-2150',
+                    'description' => 'TDS Deducted' . ($tdsPercentage > 0 ? " ({$tdsPercentage}%)" : '') . ' - ' . ($exp['expense_number'] ?? $id),
+                    'projectId' => $exp['project_id'] ?? '',
+                    'partyType' => $partyType,
+                    'partyId' => $partyId,
+                    'partyName' => $partyName,
+                    'debit' => 0,
+                    'credit' => $tdsAmount
+                ];
+            }
+        }
+
+        $tdsNarr = $tdsAmount > 0 ? ' | Net ₹' . number_format($netPayable, 2, '.', '') . ', TDS ₹' . number_format($tdsAmount, 2, '.', '') : '';
+        $jeId = count($lines) >= 2 ? accInsertJournalTxPhp($pdo, [
+            'entryDate' => $payDate,
+            'referenceType' => 'EXPENSE_PAYMENT',
+            'referenceId' => $exp['id'],
+            'referenceNumber' => $exp['expense_number'] ?? $exp['id'],
+            'narration' => ($hasAccrualJournal ? 'Employee reimbursement payout ' : 'Expense disbursement ') . ($exp['expense_number'] ?? $id) . " ({$exp['category']}){$tdsNarr}",
+            'status' => 'POSTED',
+            'lines' => $lines
+        ], $actor) : '';
+
+        if ($netPayable > 0) {
+            $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?')->execute([$netPayable, $bank['id']]);
+        }
+
+        $actorName = trim((string)($actor['name'] ?? 'Admin'));
+        $history = accParseJsonArrayPhp($exp['approval_history_json'] ?? '');
+        $refNoPayload = trim((string)($payload['referenceNo'] ?? ''));
+        $history[] = accBuildHistoryEntryPhp('PAID', $actor, "Reimbursed via {$bank['account_name']}" . ($refNoPayload !== '' ? " (Ref: {$refNoPayload})" : ''), [
+            'settlementMethod' => 'SEPARATE_PAYMENT',
+            'journalEntryId' => $jeId !== '' ? $jeId : null
+        ]);
+
+        $pdo->prepare("UPDATE `solar_expenses` SET `status`='PAID',`settlement_method`='SEPARATE_PAYMENT',`net_payable`=?,`bank_account_id`=?,`payment_mode`=?,`reference_no`=COALESCE(NULLIF(?,''),`reference_no`),`journal_entry_id`=?,`paid_at`=?,`paid_by`=?,`approved_by`=COALESCE(NULLIF(`approved_by`,''),?),`approval_history_json`=? WHERE `id`=?")
+            ->execute([
+                $netPayable,
+                $bank['id'],
+                trim((string)($payload['paymentMode'] ?? ($bank['account_name'] ?? ($exp['payment_mode'] ?? 'Bank Payment')))),
+                $refNoPayload,
+                $jeId,
+                gmdate('c'),
+                $actorName,
+                $actorName,
+                json_encode($history),
+                $id
+            ]);
+
+        if ($tdsAmount > 0 && !$hasAccrualJournal) {
+            $pan = '';
+            if (!empty($exp['creditor_id'])) {
+                $cPanStmt = $pdo->prepare('SELECT `pan_number` FROM `solar_acc_creditors` WHERE `id` = ? LIMIT 1');
+                $cPanStmt->execute([$exp['creditor_id']]);
+                $pan = (string)($cPanStmt->fetchColumn() ?: '');
+            }
+            if ($pan === '' && !empty($exp['vendor_id'])) {
+                $vPanStmt = $pdo->prepare('SELECT `pan_number` FROM `solar_vendors` WHERE `id` = ? LIMIT 1');
+                $vPanStmt->execute([$exp['vendor_id']]);
+                $pan = (string)($vPanStmt->fetchColumn() ?: '');
+            }
+            $effectiveRate = $tdsPercentage > 0 ? $tdsPercentage : accRound2(($tdsAmount / max(1.0, $amt)) * 100.0);
+            $tdsId = 'tds-' . round(microtime(true) * 1000) . '-' . accRandHex(3);
+            $pdo->prepare("INSERT INTO `solar_acc_tds_entries` (`id`, `section`, `party_type`, `party_id`, `party_name`, `pan_number`, `source_type`, `source_id`, `source_number`, `deduction_date`, `gross_amount`, `tds_rate`, `tds_amount`, `status`) VALUES (?, 'TDS-EXP', ?, ?, ?, ?, 'EXPENSE', ?, ?, ?, ?, ?, ?, 'DEDUCTED')")
+                ->execute([$tdsId, $partyType, $partyId, $partyName, $pan, $exp['id'], $exp['expense_number'] ?? $exp['id'], $payDate, $amt, $effectiveRate, $tdsAmount]);
+        }
+
+        accLogAuditPhp($pdo, $actor, 'EXPENSES', 'PAY_EXPENSE', $id, $exp['expense_number'] ?? $id, 'Disbursed ₹' . number_format($netPayable, 2, '.', '') . ($tdsAmount > 0 ? ' (TDS ₹' . number_format($tdsAmount, 2, '.', '') . ')' : '') . ' for ' . ($exp['expense_number'] ?? $id) . " via {$bank['account_name']}");
+        if ($startedTx) $pdo->commit();
+        return ['id' => $id, 'status' => 'PAID', 'netPayable' => $netPayable, 'tdsAmount' => $tdsAmount, 'journalEntryId' => $jeId];
+    } catch (Exception $e) {
+        if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+}
+
+function accDeleteExpensePhp($pdo, $id, $actor) {
+    ensureAccountingTablesPhp($pdo);
+    $startedTx = !$pdo->inTransaction();
+    if ($startedTx) $pdo->beginTransaction();
+    $filesToCleanup = [];
+    try {
+        $es = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1 FOR UPDATE');
+        $es->execute([$id]);
+        $exp = $es->fetch(PDO::FETCH_ASSOC);
+        if (!$exp) throw new Exception('Expense record not found.', 404);
+
+        if (strtoupper((string)($exp['settlement_method'] ?? '')) === 'PAYROLL' || trim((string)($exp['payslip_id'] ?? '')) !== '') {
+            $psLbl = !empty($exp['payslip_number']) ? $exp['payslip_number'] : $exp['payslip_id'];
+            throw new Exception("Cannot delete expense claim because it is linked to Payslip {$psLbl}. Delete or update the payslip first.", 400);
+        }
+
+        $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+        $isPrivileged = in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'], true);
+        if (!$isPrivileged) {
+            $actorId = trim((string)($actor['id'] ?? ''));
+            $actorEmpId = trim((string)($actor['employeeId'] ?? ''));
+            $resolvedEmp = accResolveEmployeeProfileForClaimPhp($pdo, $actor);
+            $expEmpId = trim((string)($exp['employee_id'] ?? ''));
+            $owns = ($expEmpId !== '' && in_array($expEmpId, array_filter([$actorId, $actorEmpId, $resolvedEmp['employeeId'] ?? '', $resolvedEmp['employeeCode'] ?? '']), true));
+            if (!$owns) {
+                throw new Exception('Forbidden: You can only delete your own pending expense claims.', 403);
+            }
+            if (!in_array(strtoupper((string)($exp['status'] ?? '')), ['PENDING_APPROVAL', 'REJECTED', 'DRAFT'], true)) {
+                throw new Exception('Approved or paid expense claims cannot be deleted.', 400);
+            }
+        }
+
+        $expDate = accToSqlDate($exp['expense_date'] ?? '') ?: accTodaySql();
+        accAssertNotLockedPhp($pdo, $expDate);
+
+        $tdsChk = $pdo->prepare("SELECT * FROM `solar_acc_tds_entries` WHERE `source_type` = 'EXPENSE' AND `source_id` = ? FOR UPDATE");
+        $tdsChk->execute([$id]);
+        foreach ($tdsChk->fetchAll(PDO::FETCH_ASSOC) ?: [] as $t) {
+            if (strtoupper((string)($t['status'] ?? '')) === 'DEPOSITED') {
+                $ch = !empty($t['challan_no']) ? ' (' . $t['challan_no'] . ')' : '';
+                throw new Exception("Cannot delete expense because deducted TDS has already been deposited via challan{$ch}.", 400);
+            }
+        }
+        $pdo->prepare("DELETE FROM `solar_acc_tds_entries` WHERE `source_type` = 'EXPENSE' AND `source_id` = ?")->execute([$id]);
+
+        $jeStmt = $pdo->prepare("SELECT * FROM `solar_acc_journal_entries` WHERE (`id` = ? OR `id` = ? OR (`reference_type` IN ('EXPENSE_PAYMENT', 'EXPENSE_ACCRUAL') AND `reference_id` = ?)) FOR UPDATE");
+        $jeStmt->execute([$exp['journal_entry_id'] ?? '', $exp['approval_journal_entry_id'] ?? '', $id]);
+        $removedJournal = false;
+        foreach ($jeStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $je) {
+            accAssertNotLockedPhp($pdo, accToSqlDate($je['entry_date'] ?? '') ?: $expDate);
+            if (($je['status'] ?? '') === 'POSTED') {
+                $jlStmt = $pdo->prepare('SELECT * FROM `solar_acc_journal_lines` WHERE `journal_id` = ? FOR UPDATE');
+                $jlStmt->execute([$je['id']]);
+                $restoredFromLines = false;
+                foreach ($jlStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $line) {
+                    $lineBankId = trim((string)($line['bank_account_id'] ?? ''));
+                    if ($lineBankId !== '') {
+                        $restoreDelta = accRound2(floatval($line['credit'] ?? 0) - floatval($line['debit'] ?? 0));
+                        if (abs($restoreDelta) > 0.001) {
+                            $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?')->execute([$restoreDelta, $lineBankId]);
+                        }
+                        $restoredFromLines = true;
+                    }
+                }
+                if (!$restoredFromLines && !empty($exp['bank_account_id']) && $je['id'] === ($exp['journal_entry_id'] ?? '')) {
+                    $prevNet = isset($exp['net_payable']) && $exp['net_payable'] !== null
+                        ? accRound2(floatval($exp['net_payable']))
+                        : accRound2(max(0.0, floatval($exp['amount'] ?? 0) - floatval($exp['tds_amount'] ?? 0)));
+                    if ($prevNet > 0) {
+                        $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?')->execute([$prevNet, $exp['bank_account_id']]);
+                    }
+                }
+            }
+            $pdo->prepare('DELETE FROM `solar_acc_journal_lines` WHERE `journal_id` = ?')->execute([$je['id']]);
+            $pdo->prepare('DELETE FROM `solar_acc_journal_entries` WHERE `id` = ?')->execute([$je['id']]);
+            $removedJournal = true;
+        }
+
+        if ($removedJournal) {
+            accRecalcBalancesPhp($pdo);
+        }
+
+        try {
+            $attRows = $pdo->prepare('SELECT `file_path` FROM `solar_expense_attachments` WHERE `expense_id` = ?');
+            $attRows->execute([$id]);
+            foreach ($attRows->fetchAll(PDO::FETCH_ASSOC) ?: [] as $ar) {
+                if (!empty($ar['file_path'])) $filesToCleanup[] = (string)$ar['file_path'];
+            }
+            $pdo->prepare('DELETE FROM `solar_expense_attachments` WHERE `expense_id` = ?')->execute([$id]);
+        } catch (Exception $e) {}
+
+        $pdo->prepare('DELETE FROM `solar_expenses` WHERE `id` = ?')->execute([$id]);
+        accLogAuditPhp($pdo, $actor, 'EXPENSES', 'DELETE_EXPENSE', $id, $exp['expense_number'] ?? $id, ($removedJournal ? 'Deleted expense & reversed ledger entries for ' : 'Deleted expense ') . ($exp['expense_number'] ?? $id) . ' (₹' . number_format(floatval($exp['amount'] ?? 0), 2, '.', '') . ')');
+        if ($startedTx) $pdo->commit();
+
+        if (!empty($filesToCleanup) && function_exists('resolveUploadFilePathPhp')) {
+            foreach ($filesToCleanup as $relPath) {
+                $fp = resolveUploadFilePathPhp($relPath);
+                if ($fp && file_exists($fp)) @unlink($fp);
+            }
+        }
+    } catch (Exception $e) {
+        if ($startedTx && $pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+}
+
+function accPostPayrollJournalTxPhp($pdo, $ps, $settings = null, $psCols = null, $actor = null) {
+    if (empty($ps) || empty($ps['id'])) return '';
+    if (!empty($ps['journal_entry_id'])) return (string)$ps['journal_entry_id'];
+
+    $exJe = $pdo->prepare("SELECT `id` FROM `solar_acc_journal_entries` WHERE `reference_type` = 'PAYROLL' AND `reference_id` = ? LIMIT 1");
+    $exJe->execute([$ps['id']]);
+    $exJeId = $exJe->fetchColumn();
+    if ($exJeId) {
+        $cols = $psCols ?: accGetTableColumnsPhp($pdo, 'solar_payslips');
+        if (isset($cols['journal_entry_id'])) {
+            $pdo->prepare('UPDATE `solar_payslips` SET `journal_entry_id` = ? WHERE `id` = ?')->execute([(string)$exJeId, $ps['id']]);
+        }
+        return (string)$exJeId;
+    }
+
+    $net = accRound2(floatval($ps['net_salary'] ?? ($ps['netPay'] ?? 0)));
+    $tdsAmt = accRound2(max(0.0, floatval($ps['tds_amount'] ?? ($ps['tdsAmount'] ?? 0))));
+    if ($net <= 0 && $tdsAmt <= 0) return '';
+
+    $settings = $settings ?: accGetSettingsRowPhp($pdo);
+    $entryDate = accToSqlDate($ps['payment_date'] ?? ($ps['paymentDate'] ?? ($ps['created_at'] ?? ''))) ?: accTodaySql();
+    accAssertNotLockedPhp($pdo, $entryDate);
+
+    $lcStmt = $pdo->prepare('SELECT `id`, `expense_number`, `amount`, `tds_amount`, `net_payable`, `approval_journal_entry_id`, `expense_account_id`, `category` FROM `solar_expenses` WHERE `payslip_id` = ? FOR UPDATE');
+    $lcStmt->execute([$ps['id']]);
+    $linkedClaims = $lcStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+    $accruedClaimsTotal = 0.0;
+    $unaccruedClaimsTotal = 0.0;
+    foreach ($linkedClaims as $c) {
+        $claimNet = (isset($c['net_payable']) && floatval($c['net_payable']) > 0)
+            ? accRound2(floatval($c['net_payable']))
+            : accRound2(max(0.0, floatval($c['amount'] ?? 0) - floatval($c['tds_amount'] ?? 0)));
+        if ($claimNet <= 0) continue;
+        if (trim((string)($c['approval_journal_entry_id'] ?? '')) !== '') {
+            $accruedClaimsTotal = accRound2($accruedClaimsTotal + $claimNet);
+        } else {
+            $unaccruedClaimsTotal = accRound2($unaccruedClaimsTotal + $claimNet);
+        }
+    }
+
+    $embeddedClaimsTotal = accRound2(floatval($ps['expense_reimbursement_total'] ?? ($ps['totalExpenseReimbursements'] ?? 0)));
+    if ($accruedClaimsTotal == 0.0 && $unaccruedClaimsTotal == 0.0 && $embeddedClaimsTotal > 0) {
+        $unaccruedClaimsTotal = $embeddedClaimsTotal;
+    }
+
+    $totalDebitsNeeded = accRound2($net + $tdsAmt);
+    $accruedPortion = accRound2(min($totalDebitsNeeded, $accruedClaimsTotal));
+    $unaccruedPortion = accRound2(min(max(0.0, $totalDebitsNeeded - $accruedPortion), $unaccruedClaimsTotal));
+    $salaryPart = accRound2(max(0.0, $totalDebitsNeeded - $accruedPortion - $unaccruedPortion));
+
+    $bankId = trim((string)($ps['bank_account_id'] ?? ($ps['bankAccountId'] ?? '')));
+    $payCoa = '';
+    $resolvedBankId = '';
+    if ($bankId !== '') {
+        $bs = $pdo->prepare('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1');
+        $bs->execute([$bankId]);
+        $bank = $bs->fetch(PDO::FETCH_ASSOC);
+        if ($bank) {
+            $resolvedBankId = (string)$bank['id'];
+            $isCashB = accGetRegisterBaseBehaviorPhp($pdo, $bank['account_type'] ?? 'BANK') === 'CASH';
+            $payCoa = $bank['coa_account_id'] ?: ($isCashB ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($settings['default_bank_account_id'] ?? 'acc-1020'));
+        }
+    }
+    if ($payCoa === '') {
+        $isCash = stripos((string)($ps['payment_mode'] ?? ($ps['paymentMode'] ?? '')), 'cash') !== false;
+        $payCoa = $isCash ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($settings['default_bank_account_id'] ?? 'acc-1020');
+    }
+
+    $empIdVal = $ps['employee_id'] ?? ($ps['employeeId'] ?? '');
+    $empNameVal = $ps['employee_name'] ?? ($ps['employeeName'] ?? '');
+    $lines = [];
+    if ($salaryPart > 0) {
+        $lines[] = [
+            'accountId' => $settings['default_payroll_account_id'] ?? 'acc-5030',
+            'description' => "Salary & Allowances - {$empNameVal}",
+            'partyType' => 'EMPLOYEE',
+            'partyId' => $empIdVal,
+            'partyName' => $empNameVal,
+            'debit' => $salaryPart,
+            'credit' => 0
+        ];
+    }
+    if ($accruedPortion > 0) {
+        $lines[] = [
+            'accountId' => 'acc-2200',
+            'description' => 'Employee Expense Reimbursements Cleared (' . count($linkedClaims) . ' claims)',
+            'partyType' => 'EMPLOYEE',
+            'partyId' => $empIdVal,
+            'partyName' => $empNameVal,
+            'debit' => $accruedPortion,
+            'credit' => 0
+        ];
+    }
+    if ($unaccruedPortion > 0) {
+        $lines[] = [
+            'accountId' => 'acc-5040',
+            'description' => "Employee Expense Reimbursements - {$empNameVal}",
+            'partyType' => 'EMPLOYEE',
+            'partyId' => $empIdVal,
+            'partyName' => $empNameVal,
+            'debit' => $unaccruedPortion,
+            'credit' => 0
+        ];
+    }
+    if ($net > 0) {
+        $lines[] = [
+            'accountId' => $payCoa,
+            'description' => "Payroll Paid - {$empNameVal}",
+            'partyType' => 'EMPLOYEE',
+            'partyId' => $empIdVal,
+            'partyName' => $empNameVal,
+            'bankAccountId' => $resolvedBankId,
+            'debit' => 0,
+            'credit' => $net
+        ];
+    }
+    if ($tdsAmt > 0) {
+        $lines[] = [
+            'accountId' => $settings['default_tds_account_id'] ?? 'acc-2150',
+            'description' => "Payroll TDS Deducted - {$empNameVal}",
+            'partyType' => 'EMPLOYEE',
+            'partyId' => $empIdVal,
+            'partyName' => $empNameVal,
+            'debit' => 0,
+            'credit' => $tdsAmt
+        ];
+    }
+
+    if (count($lines) < 2) return '';
+
+    $jeId = accInsertJournalTxPhp($pdo, [
+        'entryDate' => $entryDate,
+        'referenceType' => 'PAYROLL',
+        'referenceId' => $ps['id'],
+        'referenceNumber' => trim((string)($ps['month'] ?? '') . '-' . (string)($ps['year'] ?? ''), '-'),
+        'narration' => "Payroll disbursement for {$empNameVal} (" . ($ps['month'] ?? '') . ' ' . ($ps['year'] ?? '') . ')' . ($accruedPortion > 0 ? ' · Reimbursements ₹' . number_format($accruedPortion, 2, '.', '') : ''),
+        'status' => 'POSTED',
+        'lines' => $lines
+    ], $actor ?: ['id' => 'system', 'name' => 'Payroll System', 'role' => 'Admin']);
+
+    if ($resolvedBankId !== '' && $net > 0) {
+        $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?')->execute([$net, $resolvedBankId]);
+    }
+
+    $cols = $psCols ?: accGetTableColumnsPhp($pdo, 'solar_payslips');
+    if (isset($cols['journal_entry_id'])) {
+        $pdo->prepare('UPDATE `solar_payslips` SET `journal_entry_id` = ? WHERE `id` = ?')->execute([$jeId, $ps['id']]);
+    }
+    if (count($linkedClaims) > 0) {
+        $pdo->prepare("UPDATE `solar_expenses` SET `status`='PAID',`settlement_method`='PAYROLL',`journal_entry_id`=?,`paid_at`=COALESCE(NULLIF(`paid_at`,''),?),`paid_by`=COALESCE(NULLIF(`paid_by`,''),?) WHERE `payslip_id`=?")
+            ->execute([$jeId, gmdate('c'), trim((string)($actor['name'] ?? 'Payroll')), $ps['id']]);
+    }
+    return $jeId;
+}
+
+function accLinkAndFinalizePayslipExpensesTxPhp($pdo, $ps, $actor) {
+    $rawIds = [];
+    if (isset($ps['expenseClaimIds']) && is_array($ps['expenseClaimIds'])) {
+        foreach ($ps['expenseClaimIds'] as $x) {
+            $s = trim((string)$x);
+            if ($s !== '') $rawIds[] = $s;
+        }
+    } elseif (isset($ps['expenseReimbursements']) && is_array($ps['expenseReimbursements'])) {
+        foreach ($ps['expenseReimbursements'] as $x) {
+            $s = trim((string)($x['claimId'] ?? ($x['id'] ?? '')));
+            if ($s !== '') $rawIds[] = $s;
+        }
+    }
+    $requestedIds = array_values(array_unique($rawIds));
+    $isPaid = strtoupper((string)($ps['status'] ?? '')) === 'PAID';
+    $nowIso = gmdate('c');
+    $actorName = trim((string)($actor['name'] ?? 'Payroll Admin'));
+    $payslipNumber = (string)($ps['payslipNumber'] ?? $ps['id']);
+
+    $prevStmt = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `payslip_id` = ? FOR UPDATE');
+    $prevStmt->execute([$ps['id']]);
+    $reqSet = array_flip($requestedIds);
+    foreach ($prevStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $prev) {
+        if (!isset($reqSet[$prev['id']])) {
+            if (strtoupper((string)($prev['status'] ?? '')) === 'PAID' && $isPaid) {
+                throw new Exception("Cannot remove already-paid claim {$prev['expense_number']} from a paid payslip.", 400);
+            }
+            $prevHist = accParseJsonArrayPhp($prev['approval_history_json'] ?? '');
+            $prevHist[] = accBuildHistoryEntryPhp('UNLINKED_PAYROLL', $actor, "Removed from Payslip {$payslipNumber}");
+            $pdo->prepare("UPDATE `solar_expenses` SET `payslip_id`='',`payslip_number`='',`settlement_method`='NONE',`reimbursed_in_payroll_at`=NULL,`approval_history_json`=? WHERE `id`=?")
+                ->execute([json_encode($prevHist), $prev['id']]);
+        }
+    }
+
+    $validatedItems = [];
+    $totalReimbursement = 0.0;
+
+    if (!empty($requestedIds)) {
+        $ph = implode(',', array_fill(0, count($requestedIds), '?'));
+        $cStmt = $pdo->prepare("SELECT * FROM `solar_expenses` WHERE `id` IN ({$ph}) FOR UPDATE");
+        $cStmt->execute($requestedIds);
+        $claimMap = [];
+        foreach ($cStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $r) {
+            $claimMap[(string)$r['id']] = $r;
+        }
+        foreach ($requestedIds as $cid) {
+            if (!isset($claimMap[$cid])) {
+                throw new Exception("Referenced expense claim ({$cid}) was not found.", 400);
+            }
+            $c = $claimMap[$cid];
+            $st = strtoupper((string)($c['status'] ?? ''));
+            $sm = strtoupper((string)($c['settlement_method'] ?? 'NONE'));
+            $exPsId = trim((string)($c['payslip_id'] ?? ''));
+            if ($sm === 'SEPARATE_PAYMENT') {
+                throw new Exception("Expense claim {$c['expense_number']} has already been reimbursed separately.", 400);
+            }
+            if ($exPsId !== '' && $exPsId !== $ps['id']) {
+                $lbl = !empty($c['payslip_number']) ? $c['payslip_number'] : $exPsId;
+                throw new Exception("Expense claim {$c['expense_number']} is already included in Payslip {$lbl}.", 400);
+            }
+            if (in_array($st, ['PENDING_APPROVAL', 'REJECTED', 'DRAFT'], true)) {
+                throw new Exception("Expense claim {$c['expense_number']} ({$st}) must be approved before payroll inclusion.", 400);
+            }
+            if ($st === 'PAID' && $exPsId !== $ps['id']) {
+                throw new Exception("Expense claim {$c['expense_number']} has already been paid.", 400);
+            }
+            if (trim((string)($c['employee_id'] ?? '')) !== '' && !empty($ps['employeeId']) && trim((string)$c['employee_id']) !== trim((string)$ps['employeeId'])) {
+                throw new Exception("Expense claim {$c['expense_number']} belongs to a different employee.", 400);
+            }
+
+            $claimNet = (isset($c['net_payable']) && floatval($c['net_payable']) > 0)
+                ? accRound2(floatval($c['net_payable']))
+                : accRound2(max(0.0, floatval($c['amount'] ?? 0) - floatval($c['tds_amount'] ?? 0)));
+            $atts = accParseJsonArrayPhp($c['attachments_json'] ?? '');
+            $totalReimbursement = accRound2($totalReimbursement + $claimNet);
+            $validatedItems[] = [
+                'claimId' => $c['id'],
+                'expenseNumber' => $c['expense_number'],
+                'expenseDate' => accToSqlDate($c['expense_date'] ?? '') ?: '',
+                'category' => $c['category'] ?: 'Expense',
+                'description' => $c['description'] ?: ($c['notes'] ?: ($c['category'] ?: 'Expense Reimbursement')),
+                'amount' => $claimNet,
+                'attachmentCount' => !empty($atts) ? count($atts) : (!empty($c['receipt_url']) ? 1 : 0),
+                'approvalJournalEntryId' => $c['approval_journal_entry_id'] ?? ''
+            ];
+
+            $hist = accParseJsonArrayPhp($c['approval_history_json'] ?? '');
+            if ($exPsId !== $ps['id']) {
+                $hist[] = accBuildHistoryEntryPhp('LINKED_PAYROLL', $actor, "Included in Payslip {$payslipNumber} ({$ps['month']})", ['settlementMethod' => 'PAYROLL']);
+            }
+            if ($isPaid && $st !== 'PAID') {
+                $hist[] = accBuildHistoryEntryPhp('PAID', $actor, "Reimbursed via Payroll ({$payslipNumber})", ['settlementMethod' => 'PAYROLL']);
+            }
+
+            $pdo->prepare("UPDATE `solar_expenses` SET `payslip_id`=?,`payslip_number`=?,`settlement_method`='PAYROLL',`reimbursed_in_payroll_at`=COALESCE(`reimbursed_in_payroll_at`,?),`status`=?,`payment_mode`=?,`bank_account_id`=COALESCE(NULLIF(?,''),`bank_account_id`),`paid_at`=?,`paid_by`=?,`approval_history_json`=? WHERE `id`=?")
+                ->execute([
+                    $ps['id'],
+                    $payslipNumber,
+                    $nowIso,
+                    $isPaid ? 'PAID' : 'APPROVED',
+                    $isPaid ? ($ps['paymentMode'] ?: 'Payroll Transfer') : ($c['payment_mode'] ?: 'Payroll Transfer'),
+                    $isPaid ? trim((string)($ps['bankAccountId'] ?? '')) : '',
+                    $isPaid ? ($c['paid_at'] ?: $nowIso) : ($c['paid_at'] ?? null),
+                    $isPaid ? ($c['paid_by'] ?: $actorName) : ($c['paid_by'] ?? ''),
+                    json_encode($hist),
+                    $c['id']
+                ]);
+        }
+    }
+
+    $journalEntryId = '';
+    if ($isPaid && trim((string)($ps['bankAccountId'] ?? '')) !== '') {
+        $psStmt = $pdo->prepare('SELECT * FROM `solar_payslips` WHERE `id` = ? LIMIT 1 FOR UPDATE');
+        $psStmt->execute([$ps['id']]);
+        $psRow = $psStmt->fetch(PDO::FETCH_ASSOC);
+        if ($psRow && trim((string)($psRow['journal_entry_id'] ?? '')) === '') {
+            $psRow['bank_account_id'] = $ps['bankAccountId'];
+            $postedId = accPostPayrollJournalTxPhp($pdo, $psRow, null, null, $actor);
+            if ($postedId !== '') $journalEntryId = $postedId;
+        } elseif (!empty($psRow['journal_entry_id'])) {
+            $journalEntryId = (string)$psRow['journal_entry_id'];
+        }
+    }
+
+    return [
+        'expenseReimbursements' => $validatedItems,
+        'totalExpenseReimbursements' => $totalReimbursement,
+        'journalEntryId' => $journalEntryId
+    ];
+}
+
+function accMapExpenseClaimRowPhp($r, $attachmentsMap = []) {
+    $expDate = accToSqlDate($r['expense_date'] ?? '') ?: '';
+    $amt = accRound2(floatval($r['amount'] ?? 0));
+    $tdsPct = accRound2(floatval($r['tds_percentage'] ?? 0));
+    $tdsAmt = accRound2(floatval($r['tds_amount'] ?? 0));
+    $netPay = (isset($r['net_payable']) && floatval($r['net_payable']) > 0)
+        ? accRound2(floatval($r['net_payable']))
+        : accRound2(max(0.0, $amt - $tdsAmt));
+    $fromTable = $attachmentsMap[$r['id']] ?? [];
+    $fromJson = accParseJsonArrayPhp($r['attachments_json'] ?? '');
+    $attachments = !empty($fromTable) ? $fromTable : $fromJson;
+
+    return [
+        'id' => $r['id'],
+        'expenseNumber' => $r['expense_number'],
+        'projectId' => $r['project_id'] ?? '',
+        'projectCode' => $r['project_code'] ?? '',
+        'vendorId' => $r['vendor_id'] ?? '',
+        'vendorName' => $r['vendor_name'] ?? ($r['employee_name'] ?? ''),
+        'creditorId' => $r['creditor_id'] ?? '',
+        'creditorName' => $r['creditor_name'] ?? '',
+        'category' => $r['category'] ?? 'Travel & Food',
+        'amount' => $amt,
+        'tdsPercentage' => $tdsPct,
+        'tdsAmount' => $tdsAmt,
+        'netPayable' => $netPay,
+        'expenseDate' => $expDate,
+        'date' => $expDate,
+        'payrollMonth' => $r['payroll_month'] ?: ($expDate !== '' ? substr($expDate, 0, 7) : ''),
+        'paymentMode' => $r['payment_mode'] ?? 'Bank Transfer',
+        'referenceNo' => $r['reference_no'] ?? '',
+        'description' => $r['description'] ?: ($r['notes'] ?? ''),
+        'notes' => $r['notes'] ?? '',
+        'receiptUrl' => $r['receipt_url'] ?: ($attachments[0]['fileUrl'] ?? ''),
+        'attachments' => $attachments,
+        'approvedBy' => $r['approved_by'] ?? '',
+        'expenseType' => $r['expense_type'] ?? 'REIMBURSEMENT',
+        'isEmployeeClaim' => !empty($r['is_employee_claim']) || strtoupper((string)($r['expense_type'] ?? '')) === 'REIMBURSEMENT',
+        'status' => $r['status'] ?? 'PENDING_APPROVAL',
+        'employeeId' => $r['employee_id'] ?? '',
+        'employeeName' => $r['employee_name'] ?? '',
+        'gstAmount' => floatval($r['gst_amount'] ?? 0),
+        'itcEligible' => !empty($r['itc_eligible']),
+        'bankAccountId' => $r['bank_account_id'] ?? '',
+        'expenseAccountId' => $r['expense_account_id'] ?? '',
+        'journalEntryId' => $r['journal_entry_id'] ?? '',
+        'approvalJournalEntryId' => $r['approval_journal_entry_id'] ?? '',
+        'submittedBy' => $r['submitted_by'] ?? ($r['employee_name'] ?? ''),
+        'submittedAt' => $r['submitted_at'] ?? ($r['created_at'] ?? ''),
+        'reviewedBy' => $r['reviewed_by'] ?? ($r['approved_by'] ?? ''),
+        'reviewedAt' => $r['reviewed_at'] ?? ($r['approved_at'] ?? ''),
+        'approvedAt' => $r['approved_at'] ?? '',
+        'rejectionReason' => $r['rejection_reason'] ?? '',
+        'approvalHistory' => accParseJsonArrayPhp($r['approval_history_json'] ?? ''),
+        'settlementMethod' => $r['settlement_method'] ?? 'NONE',
+        'payslipId' => $r['payslip_id'] ?? '',
+        'payslipNumber' => $r['payslip_number'] ?? '',
+        'reimbursedInPayrollAt' => $r['reimbursed_in_payroll_at'] ?? '',
+        'paidAt' => $r['paid_at'] ?? '',
+        'paidBy' => $r['paid_by'] ?? '',
+        'tallySyncStatus' => $r['tally_sync_status'] ?? 'NOT SYNCED',
+        'createdAt' => $r['created_at'] ?? null
+    ];
+}
+
+function accFetchExpenseAttachmentsMapPhp($pdo, $expIds) {
+    $map = [];
+    if (empty($expIds)) return $map;
+    try {
+        $ph = implode(',', array_fill(0, count($expIds), '?'));
+        $st = $pdo->prepare("SELECT * FROM `solar_expense_attachments` WHERE `expense_id` IN ({$ph}) ORDER BY `uploaded_at` ASC");
+        $st->execute(array_values($expIds));
+        foreach ($st->fetchAll(PDO::FETCH_ASSOC) ?: [] as $a) {
+            $eid = (string)$a['expense_id'];
+            if (!isset($map[$eid])) $map[$eid] = [];
+            $map[$eid][] = [
+                'id' => $a['id'],
+                'expenseId' => $eid,
+                'fileName' => $a['file_name'],
+                'fileUrl' => $a['file_url'],
+                'mimeType' => $a['mime_type'],
+                'fileSize' => intval($a['file_size'] ?? 0),
+                'uploadedAt' => $a['uploaded_at'] ?? '',
+                'uploadedBy' => $a['uploaded_by'] ?? ''
+            ];
+        }
+    } catch (Exception $e) {}
+    return $map;
+}
+
+function accGetEmployeeExpenseClaimsPhp($pdo, $actor) {
+    ensureAccountingTablesPhp($pdo);
+    $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+    $canReview = in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'], true);
+    $myEmployee = accResolveEmployeeProfileForClaimPhp($pdo, $actor);
+    $myIdVariants = array_values(array_unique(array_filter([
+        $myEmployee['employeeId'] ?? '',
+        $myEmployee['employeeCode'] ?? '',
+        trim((string)($actor['id'] ?? '')),
+        trim((string)($actor['employeeId'] ?? ''))
+    ])));
+
+    $rows = [];
+    if ($canReview) {
+        $rows = $pdo->query("SELECT * FROM `solar_expenses` WHERE `is_employee_claim` = 1 OR `expense_type` = 'REIMBURSEMENT' OR (`employee_id` IS NOT NULL AND `employee_id` != '') ORDER BY FIELD(`status`, 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'PAID'), `expense_date` DESC, `created_at` DESC")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    } elseif (!empty($myIdVariants)) {
+        $ph = implode(',', array_fill(0, count($myIdVariants), '?'));
+        $st = $pdo->prepare("SELECT * FROM `solar_expenses` WHERE `employee_id` IN ({$ph}) ORDER BY FIELD(`status`, 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'PAID'), `expense_date` DESC, `created_at` DESC");
+        $st->execute($myIdVariants);
+        $rows = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    }
+
+    $attMap = accFetchExpenseAttachmentsMapPhp($pdo, array_map(fn($r) => $r['id'], $rows));
+    $claims = array_map(fn($r) => accMapExpenseClaimRowPhp($r, $attMap), $rows);
+
+    $ledgerByEmp = [];
+    $summary = [
+        'totalCount' => count($claims),
+        'pendingCount' => 0, 'pendingAmount' => 0.0,
+        'approvedUnpaidCount' => 0, 'approvedUnpaidAmount' => 0.0,
+        'paidPayrollCount' => 0, 'paidPayrollAmount' => 0.0,
+        'paidSeparateCount' => 0, 'paidSeparateAmount' => 0.0,
+        'rejectedCount' => 0, 'rejectedAmount' => 0.0
+    ];
+
+    foreach ($claims as $c) {
+        $st = strtoupper((string)($c['status'] ?? ''));
+        $sm = strtoupper((string)($c['settlementMethod'] ?? 'NONE'));
+        $val = accRound2(floatval($c['netPayable'] ?? ($c['amount'] ?? 0)));
+        $empKey = $c['employeeId'] ?: ($c['employeeName'] ?: 'unknown');
+        if (!isset($ledgerByEmp[$empKey])) {
+            $ledgerByEmp[$empKey] = [
+                'employeeId' => $c['employeeId'] ?: $empKey,
+                'employeeName' => $c['employeeName'] ?: 'Employee',
+                'totalSubmitted' => 0.0,
+                'pendingAmount' => 0.0,
+                'approvedLiabilityAmount' => 0.0,
+                'paidPayrollAmount' => 0.0,
+                'paidSeparateAmount' => 0.0,
+                'rejectedAmount' => 0.0,
+                'claimCount' => 0
+            ];
+        }
+        $ledgerByEmp[$empKey]['claimCount']++;
+        if ($st === 'PENDING_APPROVAL') {
+            $summary['pendingCount']++;
+            $summary['pendingAmount'] = accRound2($summary['pendingAmount'] + $val);
+            $ledgerByEmp[$empKey]['pendingAmount'] = accRound2($ledgerByEmp[$empKey]['pendingAmount'] + $val);
+            $ledgerByEmp[$empKey]['totalSubmitted'] = accRound2($ledgerByEmp[$empKey]['totalSubmitted'] + $val);
+        } elseif ($st === 'APPROVED') {
+            $summary['approvedUnpaidCount']++;
+            $summary['approvedUnpaidAmount'] = accRound2($summary['approvedUnpaidAmount'] + $val);
+            $ledgerByEmp[$empKey]['approvedLiabilityAmount'] = accRound2($ledgerByEmp[$empKey]['approvedLiabilityAmount'] + $val);
+            $ledgerByEmp[$empKey]['totalSubmitted'] = accRound2($ledgerByEmp[$empKey]['totalSubmitted'] + $val);
+        } elseif ($st === 'PAID') {
+            $ledgerByEmp[$empKey]['totalSubmitted'] = accRound2($ledgerByEmp[$empKey]['totalSubmitted'] + $val);
+            if ($sm === 'PAYROLL') {
+                $summary['paidPayrollCount']++;
+                $summary['paidPayrollAmount'] = accRound2($summary['paidPayrollAmount'] + $val);
+                $ledgerByEmp[$empKey]['paidPayrollAmount'] = accRound2($ledgerByEmp[$empKey]['paidPayrollAmount'] + $val);
+            } else {
+                $summary['paidSeparateCount']++;
+                $summary['paidSeparateAmount'] = accRound2($summary['paidSeparateAmount'] + $val);
+                $ledgerByEmp[$empKey]['paidSeparateAmount'] = accRound2($ledgerByEmp[$empKey]['paidSeparateAmount'] + $val);
+            }
+        } elseif ($st === 'REJECTED') {
+            $summary['rejectedCount']++;
+            $summary['rejectedAmount'] = accRound2($summary['rejectedAmount'] + $val);
+            $ledgerByEmp[$empKey]['rejectedAmount'] = accRound2($ledgerByEmp[$empKey]['rejectedAmount'] + $val);
+        }
+    }
+
+    $ledgerList = array_values($ledgerByEmp);
+    usort($ledgerList, fn($a, $b) => $b['approvedLiabilityAmount'] <=> $a['approvedLiabilityAmount']);
+
+    return [
+        'canReview' => $canReview,
+        'canPay' => in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'], true),
+        'myEmployee' => $myEmployee,
+        'claims' => $claims,
+        'summary' => $summary,
+        'employeeLedger' => $ledgerList
+    ];
+}
+
+function accAssertCanAccessExpenseClaimPhp($pdo, $expenseId, $actor, $requireEdit = false) {
+    ensureAccountingTablesPhp($pdo);
+    $st = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1');
+    $st->execute([$expenseId]);
+    $exp = $st->fetch(PDO::FETCH_ASSOC);
+    if (!$exp) throw new Exception('Expense claim not found.', 404);
+
+    $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+    $isPrivileged = in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'], true);
+    if ($isPrivileged) {
+        if ($requireEdit && (strtoupper((string)($exp['status'] ?? '')) === 'PAID' || strtoupper((string)($exp['settlement_method'] ?? '')) === 'PAYROLL')) {
+            throw new Exception('Settled or paid expense claims cannot be modified.', 400);
+        }
+        return $exp;
+    }
+
+    $caller = accResolveEmployeeProfileForClaimPhp($pdo, $actor);
+    $expEmp = trim((string)($exp['employee_id'] ?? ''));
+    $ownerMatch = ($expEmp !== '' && in_array($expEmp, array_filter([$caller['employeeId'] ?? '', $caller['employeeCode'] ?? '', trim((string)($actor['id'] ?? ''))]), true));
+    if (!$ownerMatch) {
+        throw new Exception('Forbidden: You do not have permission to access this expense claim.', 403);
+    }
+    if ($requireEdit && !in_array(strtoupper((string)($exp['status'] ?? '')), ['PENDING_APPROVAL', 'REJECTED', 'DRAFT'], true)) {
+        throw new Exception('Attachments on approved or paid claims cannot be modified.', 400);
+    }
+    return $exp;
+}
+
+function accSaveEmployeeExpenseClaimPhp($pdo, $data, $actor, $uploadedAttachmentRecords = []) {
+    ensureAccountingTablesPhp($pdo);
+    $amount = accRound2(floatval($data['amount'] ?? 0));
+    if (!is_finite($amount) || $amount <= 0) {
+        throw new Exception('Claim amount must be greater than zero.', 400);
+    }
+    $expDate = accToSqlDate($data['expenseDate'] ?? ($data['date'] ?? ''));
+    if (!$expDate) {
+        throw new Exception('Valid expense date (YYYY-MM-DD) is required.', 400);
+    }
+    $category = trim((string)($data['category'] ?? ''));
+    if ($category === '') {
+        throw new Exception('Expense category is required.', 400);
+    }
+    $description = trim((string)($data['description'] ?? ($data['notes'] ?? '')));
+    if (strlen($description) < 3) {
+        throw new Exception('Please provide a clear description (minimum 3 characters).', 400);
+    }
+
+    $pdo->beginTransaction();
+    try {
+        $targetEmp = accResolveEmployeeProfileForClaimPhp($pdo, $actor, (string)($data['employeeId'] ?? ''));
+        $id = trim((string)($data['id'] ?? '')) ?: ('exp-' . round(microtime(true) * 1000) . '-' . accRandHex(3));
+
+        $exStmt = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1 FOR UPDATE');
+        $exStmt->execute([$id]);
+        $existing = $exStmt->fetch(PDO::FETCH_ASSOC);
+        $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+        $isPrivileged = in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'], true);
+
+        if ($existing) {
+            if (!$isPrivileged && trim((string)($existing['employee_id'] ?? '')) !== $targetEmp['employeeId'] && trim((string)($existing['employee_id'] ?? '')) !== trim((string)($actor['id'] ?? ''))) {
+                throw new Exception('Forbidden: You can only edit your own expense claims.', 403);
+            }
+            $curStatus = strtoupper((string)($existing['status'] ?? ''));
+            if ($curStatus === 'PAID' || strtoupper((string)($existing['settlement_method'] ?? '')) === 'PAYROLL') {
+                throw new Exception('Paid or payroll-settled expense claims cannot be edited.', 400);
+            }
+            if (!$isPrivileged && !in_array($curStatus, ['PENDING_APPROVAL', 'REJECTED', 'DRAFT'], true)) {
+                throw new Exception('Approved expense claims cannot be edited by employees.', 400);
+            }
+        }
+
+        $projectId = trim((string)($data['projectId'] ?? ''));
+        $projectCode = trim((string)($data['projectCode'] ?? ''));
+        if ($projectId !== '') {
+            $pStmt = $pdo->prepare('SELECT `project_code` FROM `solar_projects` WHERE `id` = ? LIMIT 1');
+            $pStmt->execute([$projectId]);
+            $pCode = $pStmt->fetchColumn();
+            if ($pCode) $projectCode = (string)$pCode;
+        }
+
+        $expNo = !empty($existing['expense_number']) ? (string)$existing['expense_number'] : (trim((string)($data['expenseNumber'] ?? '')) ?: ('CLM-' . substr($expDate, 0, 4) . '-' . accRandDigits(4)));
+        $payrollMonth = substr($expDate, 0, 7);
+        $expAccId = accResolveEmployeeExpenseCoaIdPhp($category, $data['expenseAccountId'] ?? ($existing['expense_account_id'] ?? ''));
+        $paymentMode = trim((string)($data['paymentMode'] ?? 'Self Paid (To Reimburse)'));
+        $referenceNo = trim((string)($data['referenceNo'] ?? ''));
+        $notes = trim((string)($data['notes'] ?? ''));
+        $nowIso = gmdate('c');
+        $actorName = trim((string)($actor['name'] ?? ($actor['email'] ?? $targetEmp['employeeName'])));
+
+        $attStmt = $pdo->prepare('SELECT * FROM `solar_expense_attachments` WHERE `expense_id` = ? ORDER BY `uploaded_at` ASC');
+        $attStmt->execute([$id]);
+        $mergedAtts = [];
+        foreach ($attStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $a) {
+            $mergedAtts[] = [
+                'id' => $a['id'],
+                'expenseId' => $a['expense_id'],
+                'fileName' => $a['file_name'],
+                'fileUrl' => $a['file_url'],
+                'mimeType' => $a['mime_type'],
+                'fileSize' => intval($a['file_size'] ?? 0),
+                'uploadedAt' => $a['uploaded_at'] ?? '',
+                'uploadedBy' => $a['uploaded_by'] ?? ''
+            ];
+        }
+        foreach ($uploadedAttachmentRecords as $up) {
+            $pdo->prepare("INSERT INTO `solar_expense_attachments` (`id`, `expense_id`, `file_name`, `file_url`, `file_path`, `mime_type`, `file_size`, `uploaded_by`, `uploaded_at`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+                ->execute([$up['id'], $id, $up['fileName'], $up['fileUrl'], $up['filePath'], $up['mimeType'], $up['fileSize'], $up['uploadedBy'], $up['uploadedAt']]);
+            $mergedAtts[] = [
+                'id' => $up['id'],
+                'expenseId' => $id,
+                'fileName' => $up['fileName'],
+                'fileUrl' => $up['fileUrl'],
+                'mimeType' => $up['mimeType'],
+                'fileSize' => $up['fileSize'],
+                'uploadedAt' => $up['uploadedAt'],
+                'uploadedBy' => $up['uploadedBy']
+            ];
+        }
+
+        $history = $existing ? accParseJsonArrayPhp($existing['approval_history_json'] ?? '') : [];
+        $actLabel = $existing ? (strtoupper((string)($existing['status'] ?? '')) === 'REJECTED' ? 'RESUBMITTED' : 'UPDATED') : 'SUBMITTED';
+        $history[] = accBuildHistoryEntryPhp($actLabel, $actor, $notes !== '' ? $notes : $description);
+
+        if (!empty($existing['approval_journal_entry_id'])) {
+            accAssertNotLockedPhp($pdo, accToSqlDate($existing['expense_date'] ?? '') ?: $expDate);
+            $pdo->prepare('DELETE FROM `solar_acc_journal_lines` WHERE `journal_id` = ?')->execute([$existing['approval_journal_entry_id']]);
+            $pdo->prepare('DELETE FROM `solar_acc_journal_entries` WHERE `id` = ?')->execute([$existing['approval_journal_entry_id']]);
+            accRecalcBalancesPhp($pdo);
+        }
+
+        $firstUrl = $mergedAtts[0]['fileUrl'] ?? trim((string)($data['receiptUrl'] ?? ($existing['receipt_url'] ?? '')));
+
+        $pdo->prepare("INSERT INTO `solar_expenses` (`id`,`expense_number`,`project_id`,`project_code`,`vendor_id`,`vendor_name`,`creditor_id`,`creditor_name`,`category`,`amount`,`tds_percentage`,`tds_amount`,`net_payable`,`expense_date`,`payroll_month`,`payment_mode`,`reference_no`,`description`,`notes`,`receipt_url`,`attachments_json`,`expense_type`,`is_employee_claim`,`status`,`employee_id`,`employee_name`,`gst_amount`,`itc_eligible`,`bank_account_id`,`expense_account_id`,`journal_entry_id`,`approval_journal_entry_id`,`submitted_by`,`submitted_at`,`approved_by`,`approved_at`,`reviewed_by`,`reviewed_at`,`rejection_reason`,`approval_history_json`,`settlement_method`,`payslip_id`,`payslip_number`,`tally_sync_status`) VALUES (?, ?, ?, ?, '', ?, '', '', ?, ?, 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'REIMBURSEMENT', 1, 'PENDING_APPROVAL', ?, ?, 0, 0, '', ?, '', '', ?, ?, '', NULL, '', NULL, '', ?, 'NONE', '', '', 'NOT SYNCED') ON DUPLICATE KEY UPDATE `project_id`=VALUES(`project_id`),`project_code`=VALUES(`project_code`),`vendor_name`=VALUES(`vendor_name`),`category`=VALUES(`category`),`amount`=VALUES(`amount`),`net_payable`=VALUES(`net_payable`),`expense_date`=VALUES(`expense_date`),`payroll_month`=VALUES(`payroll_month`),`payment_mode`=VALUES(`payment_mode`),`reference_no`=VALUES(`reference_no`),`description`=VALUES(`description`),`notes`=VALUES(`notes`),`receipt_url`=VALUES(`receipt_url`),`attachments_json`=VALUES(`attachments_json`),`expense_type`='REIMBURSEMENT',`is_employee_claim`=1,`status`='PENDING_APPROVAL',`employee_id`=VALUES(`employee_id`),`employee_name`=VALUES(`employee_name`),`expense_account_id`=VALUES(`expense_account_id`),`approval_journal_entry_id`='',`approved_by`='',`approved_at`=NULL,`rejection_reason`='',`approval_history_json`=VALUES(`approval_history_json`)")
+            ->execute([
+                $id, $expNo, $projectId, $projectCode, $targetEmp['employeeName'], $category,
+                $amount, $amount, $expDate, $payrollMonth, $paymentMode, $referenceNo,
+                $description, $notes, $firstUrl, json_encode($mergedAtts),
+                $targetEmp['employeeId'], $targetEmp['employeeName'], $expAccId,
+                $actorName, $existing['submitted_at'] ?? $nowIso, json_encode($history)
+            ]);
+
+        accLogAuditPhp($pdo, $actor, 'EXPENSES', $existing ? 'UPDATE_EXPENSE_CLAIM' : 'SUBMIT_EXPENSE_CLAIM', $id, $expNo, ($existing ? 'Resubmitted/updated' : 'Submitted') . " employee expense claim {$expNo} by {$targetEmp['employeeName']} for ₹" . number_format($amount, 2, '.', '') . " ({$category})");
+        $pdo->commit();
+
+        $savedStmt = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1');
+        $savedStmt->execute([$id]);
+        $savedRow = $savedStmt->fetch(PDO::FETCH_ASSOC);
+        return accMapExpenseClaimRowPhp($savedRow, [$id => $mergedAtts]);
+    } catch (Exception $e) {
+        if ($pdo->inTransaction()) $pdo->rollBack();
+        throw $e;
+    }
+}
+
+function accAddAttachmentToExpenseClaimPhp($pdo, $expenseId, $attachment, $actor) {
+    accAssertCanAccessExpenseClaimPhp($pdo, $expenseId, $actor, true);
+    $pdo->prepare("INSERT INTO `solar_expense_attachments` (`id`,`expense_id`,`file_name`,`file_url`,`file_path`,`mime_type`,`file_size`,`uploaded_by`,`uploaded_at`) VALUES (?,?,?,?,?,?,?,?,?)")
+        ->execute([$attachment['id'], $expenseId, $attachment['fileName'], $attachment['fileUrl'], $attachment['filePath'], $attachment['mimeType'], $attachment['fileSize'], $attachment['uploadedBy'], $attachment['uploadedAt']]);
+    $attMap = accFetchExpenseAttachmentsMapPhp($pdo, [$expenseId]);
+    $mapped = $attMap[$expenseId] ?? [];
+    $pdo->prepare("UPDATE `solar_expenses` SET `attachments_json`=?, `receipt_url`=COALESCE(NULLIF(`receipt_url`,''),?) WHERE `id`=?")
+        ->execute([json_encode($mapped), $mapped[0]['fileUrl'] ?? '', $expenseId]);
+    return $mapped;
+}
+
+function accRemoveAttachmentFromExpenseClaimPhp($pdo, $expenseId, $attId, $actor) {
+    accAssertCanAccessExpenseClaimPhp($pdo, $expenseId, $actor, true);
+    $st = $pdo->prepare('SELECT * FROM `solar_expense_attachments` WHERE `id` = ? AND `expense_id` = ? LIMIT 1');
+    $st->execute([$attId, $expenseId]);
+    $removed = $st->fetch(PDO::FETCH_ASSOC) ?: null;
+    $pdo->prepare('DELETE FROM `solar_expense_attachments` WHERE `id` = ? AND `expense_id` = ?')->execute([$attId, $expenseId]);
+    $attMap = accFetchExpenseAttachmentsMapPhp($pdo, [$expenseId]);
+    $mapped = $attMap[$expenseId] ?? [];
+    $pdo->prepare('UPDATE `solar_expenses` SET `attachments_json`=?, `receipt_url`=? WHERE `id`=?')
+        ->execute([json_encode($mapped), $mapped[0]['fileUrl'] ?? '', $expenseId]);
+    return ['removed' => $removed, 'attachments' => $mapped];
+}
+
+function accHandleEmployeeExpenseClaimsRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
+    ensureAccountingTablesPhp($pdo);
+    $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
+    if (strtoupper(trim((string)($actor['accountType'] ?? ''))) === 'CUSTOMER' || $roleUpper === 'CUSTOMER') {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Access denied: Customer accounts cannot access employee expense claims.']);
+        exit;
+    }
+
+    $saveUploadedFiles = function ($claimId, $rawAttachments) use ($actor) {
+        if (!is_array($rawAttachments) || empty($rawAttachments)) return [];
+        if (count($rawAttachments) > 10) {
+            throw new Exception('Maximum 10 bill attachments per request.', 400);
+        }
+        $safeClaimId = preg_replace('/[^a-zA-Z0-9_-]/', '_', basename((string)$claimId));
+        $uploadsRoot = resolveUploadsRootPhp();
+        $claimDir = $uploadsRoot . '/expense-claims/' . $safeClaimId;
+        $written = [];
+        try {
+            foreach ($rawAttachments as $item) {
+                if (!is_array($item) || empty($item['fileData'])) continue;
+                $decoded = validateAndDecodeUploadedPayloadPhp(
+                    (string)($item['fileName'] ?? 'receipt.pdf'),
+                    (string)($item['fileData'] ?? ''),
+                    'bill'
+                );
+                if (!is_dir($claimDir)) @mkdir($claimDir, 0755, true);
+                if (!is_dir($claimDir) || !is_writable($claimDir)) {
+                    throw new Exception('Expense claim attachment directory is not writable on server.', 500);
+                }
+                $attId = 'att-' . round(microtime(true) * 1000) . '-' . accRandHex(3);
+                $diskFileName = $attId . '.' . $decoded['ext'];
+                $fullPath = $claimDir . '/' . $diskFileName;
+                if (@file_put_contents($fullPath, $decoded['buffer']) === false) {
+                    throw new Exception('Failed to save bill attachment on server.', 500);
+                }
+                $written[] = [
+                    'fullPath' => $fullPath,
+                    'record' => [
+                        'id' => $attId,
+                        'fileName' => $decoded['safeFileName'],
+                        'fileUrl' => '/api/uploads/expense-claims/' . rawurlencode($safeClaimId) . '/' . rawurlencode($diskFileName),
+                        'filePath' => 'expense-claims/' . $safeClaimId . '/' . $diskFileName,
+                        'mimeType' => $decoded['mimeType'],
+                        'fileSize' => $decoded['fileSize'],
+                        'uploadedAt' => gmdate('c'),
+                        'uploadedBy' => (string)($actor['name'] ?? ($actor['email'] ?? 'Employee'))
+                    ]
+                ];
+            }
+            return $written;
+        } catch (Exception $e) {
+            foreach ($written as $w) {
+                if (!empty($w['fullPath']) && file_exists($w['fullPath'])) @unlink($w['fullPath']);
+            }
+            throw $e;
+        }
+    };
+
+    try {
+        if ($cleanPath === '/expense-claims' && $method === 'GET') {
+            $data = accGetEmployeeExpenseClaimsPhp($pdo, $actor);
+            echo json_encode(['success' => true, 'data' => $data, 'count' => count($data['claims'])]);
+            exit;
+        }
+
+        if ($cleanPath === '/expense-claims' && $method === 'POST') {
+            $claimId = trim((string)($body['id'] ?? '')) ?: ('exp-' . round(microtime(true) * 1000) . '-' . accRandHex(3));
+            $uploaded = $saveUploadedFiles($claimId, $body['attachments'] ?? []);
+            try {
+                $body['id'] = $claimId;
+                $saved = accSaveEmployeeExpenseClaimPhp($pdo, is_array($body) ? $body : [], $actor, array_map(fn($u) => $u['record'], $uploaded));
+                http_response_code(201);
+                echo json_encode(['success' => true, 'data' => $saved]);
+            } catch (Exception $e) {
+                foreach ($uploaded as $u) {
+                    if (!empty($u['fullPath']) && file_exists($u['fullPath'])) @unlink($u['fullPath']);
+                }
+                throw $e;
+            }
+            exit;
+        }
+
+        if (preg_match('#^/expense-claims/([^/]+)$#', $cleanPath, $m) && ($method === 'PUT' || $method === 'POST')) {
+            $claimId = urldecode($m[1]);
+            accAssertCanAccessExpenseClaimPhp($pdo, $claimId, $actor, true);
+            $rawFiles = is_array($body['newAttachments'] ?? null)
+                ? $body['newAttachments']
+                : (is_array($body['attachments'] ?? null) ? array_values(array_filter($body['attachments'], fn($a) => !empty($a['fileData']))) : []);
+            $uploaded = $saveUploadedFiles($claimId, $rawFiles);
+            try {
+                $body['id'] = $claimId;
+                $saved = accSaveEmployeeExpenseClaimPhp($pdo, is_array($body) ? $body : [], $actor, array_map(fn($u) => $u['record'], $uploaded));
+                echo json_encode(['success' => true, 'data' => $saved]);
+            } catch (Exception $e) {
+                foreach ($uploaded as $u) {
+                    if (!empty($u['fullPath']) && file_exists($u['fullPath'])) @unlink($u['fullPath']);
+                }
+                throw $e;
+            }
+            exit;
+        }
+
+        if (preg_match('#^/expense-claims/([^/]+)/attachments$#', $cleanPath, $m) && $method === 'POST') {
+            $claimId = urldecode($m[1]);
+            accAssertCanAccessExpenseClaimPhp($pdo, $claimId, $actor, true);
+            $rawList = is_array($body['files'] ?? null)
+                ? $body['files']
+                : (!empty($body['fileData']) ? [['fileName' => $body['fileName'] ?? 'bill.pdf', 'fileData' => $body['fileData']]] : []);
+            if (empty($rawList)) {
+                throw new Exception('At least one bill attachment file is required.', 400);
+            }
+            $uploaded = $saveUploadedFiles($claimId, $rawList);
+            $atts = [];
+            try {
+                foreach ($uploaded as $u) {
+                    $atts = accAddAttachmentToExpenseClaimPhp($pdo, $claimId, $u['record'], $actor);
+                }
+                http_response_code(201);
+                echo json_encode(['success' => true, 'attachments' => $atts, 'data' => $atts]);
+            } catch (Exception $e) {
+                foreach ($uploaded as $u) {
+                    if (!empty($u['fullPath']) && file_exists($u['fullPath'])) @unlink($u['fullPath']);
+                }
+                throw $e;
+            }
+            exit;
+        }
+
+        if (preg_match('#^/expense-claims/([^/]+)/attachments/([^/]+)$#', $cleanPath, $m) && $method === 'DELETE') {
+            $res = accRemoveAttachmentFromExpenseClaimPhp($pdo, urldecode($m[1]), urldecode($m[2]), $actor);
+            if (!empty($res['removed']['file_path']) && function_exists('resolveUploadFilePathPhp')) {
+                $fp = resolveUploadFilePathPhp($res['removed']['file_path']);
+                if ($fp && file_exists($fp)) @unlink($fp);
+            }
+            echo json_encode(['success' => true, 'attachments' => $res['attachments']]);
+            exit;
+        }
+
+        if (preg_match('#^/expense-claims/([^/]+)/approve$#', $cleanPath, $m) && $method === 'POST') {
+            if (!in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'], true)) {
+                throw new Exception('Access denied: Admin, HR Manager, or Accountant authorization required.', 403);
+            }
+            $remarks = trim((string)($body['remarks'] ?? ($body['reason'] ?? '')));
+            $res = accApproveOrRejectExpensePhp($pdo, urldecode($m[1]), 'APPROVED', $remarks, $actor);
+            echo json_encode(['success' => true, 'data' => $res]);
+            exit;
+        }
+
+        if (preg_match('#^/expense-claims/([^/]+)/reject$#', $cleanPath, $m) && $method === 'POST') {
+            if (!in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'], true)) {
+                throw new Exception('Access denied: Admin, HR Manager, or Accountant authorization required.', 403);
+            }
+            $reason = trim((string)($body['reason'] ?? ($body['remarks'] ?? '')));
+            $res = accApproveOrRejectExpensePhp($pdo, urldecode($m[1]), 'REJECTED', $reason, $actor);
+            echo json_encode(['success' => true, 'data' => $res]);
+            exit;
+        }
+
+        if (preg_match('#^/expense-claims/([^/]+)/pay$#', $cleanPath, $m) && $method === 'POST') {
+            accRequireManagerPhp($actor);
+            $res = accPayExpensePhp($pdo, urldecode($m[1]), is_array($body) ? $body : [], $actor);
+            echo json_encode(['success' => true, 'data' => $res]);
+            exit;
+        }
+
+        if (preg_match('#^/expense-claims/([^/]+)$#', $cleanPath, $m) && $method === 'DELETE') {
+            accDeleteExpensePhp($pdo, urldecode($m[1]), $actor);
+            echo json_encode(['success' => true, 'message' => 'Expense claim deleted.']);
+            exit;
+        }
+
+        http_response_code(404);
+        echo json_encode(['success' => false, 'message' => 'Expense claims endpoint not found.']);
+        exit;
+    } catch (Exception $e) {
+        $errCode = intval($e->getCode());
+        http_response_code(($errCode >= 400 && $errCode <= 599) ? $errCode : 400);
+        echo json_encode(['success' => false, 'message' => $e->getMessage(), 'error' => $e->getMessage()]);
+        exit;
+    }
+}
+
 function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
     ensureAccountingTablesPhp($pdo);
 
@@ -4400,50 +5823,8 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
 
         if ($cleanPath === '/accounting/expenses' && $method === 'GET') {
             $rows = $pdo->query('SELECT * FROM `solar_expenses` ORDER BY `created_at` DESC')->fetchAll(PDO::FETCH_ASSOC) ?: [];
-            $items = array_map(function ($r) {
-                $amt = floatval($r['amount'] ?? 0);
-                $tdsAmt = floatval($r['tds_amount'] ?? 0);
-                $netPay = isset($r['net_payable']) && floatval($r['net_payable']) > 0
-                    ? floatval($r['net_payable'])
-                    : max(0.0, accRound2($amt - $tdsAmt));
-                return [
-                    'id' => $r['id'],
-                    'expenseNumber' => $r['expense_number'],
-                    'projectId' => $r['project_id'] ?? '',
-                    'projectCode' => $r['project_code'] ?? '',
-                    'vendorId' => $r['vendor_id'] ?? '',
-                    'vendorName' => $r['vendor_name'] ?? '',
-                    'creditorId' => $r['creditor_id'] ?? '',
-                    'creditorName' => $r['creditor_name'] ?? '',
-                    'category' => $r['category'] ?? '',
-                    'amount' => $amt,
-                    'tdsPercentage' => floatval($r['tds_percentage'] ?? 0),
-                    'tdsAmount' => $tdsAmt,
-                    'netPayable' => $netPay,
-                    'expenseDate' => accToSqlDate($r['expense_date'] ?? '') ?: '',
-                    'date' => accToSqlDate($r['expense_date'] ?? '') ?: '',
-                    'paymentMode' => $r['payment_mode'] ?? 'Bank Payment',
-                    'referenceNo' => $r['reference_no'] ?? '',
-                    'notes' => $r['notes'] ?? '',
-                    'receiptUrl' => $r['receipt_url'] ?? '',
-                    'approvedBy' => $r['approved_by'] ?? '',
-                    'expenseType' => $r['expense_type'] ?? 'DIRECT_EXPENSE',
-                    'status' => $r['status'] ?? 'PAID',
-                    'employeeId' => $r['employee_id'] ?? '',
-                    'employeeName' => $r['employee_name'] ?? '',
-                    'gstAmount' => floatval($r['gst_amount'] ?? 0),
-                    'itcEligible' => !empty($r['itc_eligible']),
-                    'bankAccountId' => $r['bank_account_id'] ?? '',
-                    'expenseAccountId' => $r['expense_account_id'] ?? '',
-                    'journalEntryId' => $r['journal_entry_id'] ?? '',
-                    'approvedAt' => $r['approved_at'] ?? '',
-                    'rejectionReason' => $r['rejection_reason'] ?? '',
-                    'paidAt' => $r['paid_at'] ?? '',
-                    'paidBy' => $r['paid_by'] ?? '',
-                    'tallySyncStatus' => $r['tally_sync_status'] ?? 'NOT SYNCED',
-                    'createdAt' => $r['created_at'] ?? null
-                ];
-            }, $rows);
+            $attMap = accFetchExpenseAttachmentsMapPhp($pdo, array_map(fn($r) => $r['id'], $rows));
+            $items = array_map(fn($r) => accMapExpenseClaimRowPhp($r, $attMap), $rows);
             echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
             exit;
         }
@@ -5580,220 +6961,21 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
 
         // Expense delete / approve / pay
         if (preg_match('#^/accounting/expenses/([^/]+)$#', $cleanPath, $m) && $method === 'DELETE') {
-            $id = urldecode($m[1]);
-            $pdo->beginTransaction();
-            try {
-                $es = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1 FOR UPDATE');
-                $es->execute([$id]);
-                $exp = $es->fetch(PDO::FETCH_ASSOC);
-                if (!$exp) throw new Exception('Expense record not found.', 404);
-                $expDate = accToSqlDate($exp['expense_date'] ?? '') ?: accTodaySql();
-                accAssertNotLockedPhp($pdo, $expDate);
-
-                $tdsChk = $pdo->prepare("SELECT * FROM `solar_acc_tds_entries` WHERE `source_type` = 'EXPENSE' AND `source_id` = ? FOR UPDATE");
-                $tdsChk->execute([$id]);
-                foreach ($tdsChk->fetchAll(PDO::FETCH_ASSOC) ?: [] as $t) {
-                    if (strtoupper((string)($t['status'] ?? '')) === 'DEPOSITED') {
-                        $ch = !empty($t['challan_no']) ? ' (' . $t['challan_no'] . ')' : '';
-                        throw new Exception("Cannot delete expense because deducted TDS has already been deposited via challan{$ch}.", 400);
-                    }
-                }
-                $pdo->prepare("DELETE FROM `solar_acc_tds_entries` WHERE `source_type` = 'EXPENSE' AND `source_id` = ?")->execute([$id]);
-
-                $jeStmt = $pdo->prepare("SELECT * FROM `solar_acc_journal_entries` WHERE (`id` = ? OR (`reference_type` = 'EXPENSE_PAYMENT' AND `reference_id` = ?)) FOR UPDATE");
-                $jeStmt->execute([$exp['journal_entry_id'] ?? '', $id]);
-                $removedJournal = false;
-                foreach ($jeStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $je) {
-                    accAssertNotLockedPhp($pdo, accToSqlDate($je['entry_date'] ?? '') ?: $expDate);
-                    if (($je['status'] ?? '') === 'POSTED') {
-                        $jlStmt = $pdo->prepare('SELECT * FROM `solar_acc_journal_lines` WHERE `journal_id` = ? FOR UPDATE');
-                        $jlStmt->execute([$je['id']]);
-                        $restoredFromLines = false;
-                        foreach ($jlStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $line) {
-                            $lineBankId = trim((string)($line['bank_account_id'] ?? ''));
-                            if ($lineBankId !== '') {
-                                $restoreDelta = accRound2(floatval($line['credit'] ?? 0) - floatval($line['debit'] ?? 0));
-                                if (abs($restoreDelta) > 0.001) {
-                                    $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?')->execute([$restoreDelta, $lineBankId]);
-                                }
-                                $restoredFromLines = true;
-                            }
-                        }
-                        if (!$restoredFromLines && !empty($exp['bank_account_id']) && $je['id'] === ($exp['journal_entry_id'] ?? '')) {
-                            $prevNet = isset($exp['net_payable']) && $exp['net_payable'] !== null
-                                ? accRound2(floatval($exp['net_payable']))
-                                : accRound2(max(0.0, floatval($exp['amount'] ?? 0) - floatval($exp['tds_amount'] ?? 0)));
-                            if ($prevNet > 0) {
-                                $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?')->execute([$prevNet, $exp['bank_account_id']]);
-                            }
-                        }
-                    }
-                    $pdo->prepare('DELETE FROM `solar_acc_journal_lines` WHERE `journal_id` = ?')->execute([$je['id']]);
-                    $pdo->prepare('DELETE FROM `solar_acc_journal_entries` WHERE `id` = ?')->execute([$je['id']]);
-                    $removedJournal = true;
-                }
-
-                if ($removedJournal) {
-                    accRecalcBalancesPhp($pdo);
-                }
-
-                $pdo->prepare('DELETE FROM `solar_expenses` WHERE `id` = ?')->execute([$id]);
-                accLogAuditPhp($pdo, $actor, 'EXPENSES', 'DELETE_EXPENSE', $id, $exp['expense_number'] ?? $id, ($removedJournal ? 'Deleted disbursed expense & reversed ledger entries for ' : 'Deleted expense ') . ($exp['expense_number'] ?? $id) . ' (₹' . number_format(floatval($exp['amount'] ?? 0), 2, '.', '') . ')');
-                $pdo->commit();
-                echo json_encode(['success' => true, 'message' => 'Expense deleted.']);
-            } catch (Exception $e) {
-                if ($pdo->inTransaction()) $pdo->rollBack();
-                throw $e;
-            }
+            accDeleteExpensePhp($pdo, urldecode($m[1]), $actor);
+            echo json_encode(['success' => true, 'message' => 'Expense deleted.']);
             exit;
         }
 
         if (preg_match('#^/accounting/expenses/([^/]+)/approve$#', $cleanPath, $m) && $method === 'POST') {
-            $id = urldecode($m[1]);
-            $es = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1');
-            $es->execute([$id]);
-            $exp = $es->fetch(PDO::FETCH_ASSOC);
-            if (!$exp) throw new Exception('Expense record not found.');
-            if ($exp['status'] === 'PAID') throw new Exception('Paid expenses cannot be rejected.');
             $dec = (($body['decision'] ?? '') === 'REJECTED') ? 'REJECTED' : 'APPROVED';
-            $pdo->prepare('UPDATE `solar_expenses` SET `status`=?,`approved_by`=?,`approved_at`=?,`rejection_reason`=? WHERE `id`=?')
-                ->execute([$dec, $actor['name'] ?? 'Admin', gmdate('c'), $dec === 'REJECTED' ? ($body['reason'] ?? 'Rejected by Finance') : '', $id]);
-            accLogAuditPhp($pdo, $actor, 'EXPENSES', $dec === 'APPROVED' ? 'APPROVE_EXPENSE' : 'REJECT_EXPENSE', $id, $exp['expense_number'], "{$dec} expense {$exp['expense_number']}");
-            echo json_encode(['success' => true, 'data' => ['id' => $id, 'status' => $dec]]);
+            $res = accApproveOrRejectExpensePhp($pdo, urldecode($m[1]), $dec, (string)($body['reason'] ?? ($body['remarks'] ?? '')), $actor);
+            echo json_encode(['success' => true, 'data' => $res]);
             exit;
         }
 
         if (preg_match('#^/accounting/expenses/([^/]+)/pay$#', $cleanPath, $m) && $method === 'POST') {
-            $id = urldecode($m[1]);
-            $pdo->beginTransaction();
-            try {
-                $settings = accGetSettingsRowPhp($pdo);
-                $es = $pdo->prepare('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1');
-                $es->execute([$id]);
-                $exp = $es->fetch(PDO::FETCH_ASSOC);
-                if (!$exp) throw new Exception('Expense not found.', 404);
-                if ($exp['status'] === 'PAID' && !empty($exp['journal_entry_id'])) throw new Exception('Expense already paid.', 400);
-                if ($exp['status'] === 'REJECTED') throw new Exception('Rejected expenses cannot be disbursed.', 400);
-                $payDate = accToSqlDate($body['paidDate'] ?? '') ?: (accToSqlDate($exp['expense_date']) ?: accTodaySql());
-                accAssertNotLockedPhp($pdo, $payDate);
-                $bankId = $body['bankAccountId'] ?: ($exp['bank_account_id'] ?: 'bank-main-current');
-                $bs = $pdo->prepare('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1');
-                $bs->execute([$bankId]);
-                $bank = $bs->fetch(PDO::FETCH_ASSOC);
-                if (!$bank) throw new Exception('Valid bank/cash account required.', 400);
-
-                $amt = accRound2(floatval($exp['amount']));
-                $tdsAmount = accRound2(max(0.0, min($amt, floatval($exp['tds_amount'] ?? 0))));
-                $netPayable = accRound2(max(0.0, $amt - $tdsAmount));
-                $tdsPercentage = accRound2(floatval($exp['tds_percentage'] ?? 0));
-
-                $gst = accRound2(floatval($exp['gst_amount'] ?? 0));
-                $itc = !empty($exp['itc_eligible']) && $gst > 0 && $gst < $amt;
-                $netExp = $itc ? accRound2($amt - $gst) : $amt;
-                $bankCoa = $bank['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $bank['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
-
-                $partyType = 'VENDOR';
-                $partyId = trim((string)($exp['vendor_id'] ?? ''));
-                $partyName = trim((string)($exp['vendor_name'] ?? ($exp['creditor_name'] ?? 'General Expense')));
-                if (!empty($exp['employee_id'])) {
-                    $partyType = 'EMPLOYEE';
-                    $partyId = trim((string)$exp['employee_id']);
-                    $partyName = trim((string)($exp['employee_name'] ?? ($exp['vendor_name'] ?? 'Employee')));
-                } elseif (!empty($exp['creditor_id']) && empty($exp['vendor_id'])) {
-                    $partyType = 'CREDITOR';
-                    $partyId = trim((string)$exp['creditor_id']);
-                    $partyName = trim((string)($exp['creditor_name'] ?? ($exp['vendor_name'] ?? 'Creditor')));
-                } elseif (!empty($exp['creditor_id']) && !empty($exp['creditor_name'])) {
-                    $partyType = 'CREDITOR';
-                    $partyId = trim((string)$exp['creditor_id']);
-                    $partyName = trim((string)$exp['creditor_name']);
-                }
-
-                $lines = [[
-                    'accountId' => $exp['expense_account_id'] ?: ($settings['default_cogs_account_id'] ?? 'acc-5040'),
-                    'description' => ($exp['category'] ?? 'Expense') . " - {$partyName}",
-                    'projectId' => $exp['project_id'] ?? '',
-                    'partyType' => $partyType,
-                    'partyId' => $partyId,
-                    'partyName' => $partyName,
-                    'debit' => $netExp,
-                    'credit' => 0
-                ]];
-                if ($itc) {
-                    $lines[] = [
-                        'accountId' => $settings['default_input_gst_account_id'] ?? 'acc-1150',
-                        'description' => "Input GST Credit - {$exp['expense_number']}",
-                        'projectId' => $exp['project_id'] ?? '',
-                        'debit' => $gst,
-                        'credit' => 0
-                    ];
-                }
-                if ($netPayable > 0) {
-                    $lines[] = [
-                        'accountId' => $bankCoa,
-                        'description' => "Disbursed via {$bank['account_name']}",
-                        'projectId' => $exp['project_id'] ?? '',
-                        'bankAccountId' => $bank['id'],
-                        'debit' => 0,
-                        'credit' => $netPayable
-                    ];
-                }
-                if ($tdsAmount > 0) {
-                    $lines[] = [
-                        'accountId' => $settings['default_tds_account_id'] ?? 'acc-2150',
-                        'description' => 'TDS Deducted' . ($tdsPercentage > 0 ? " ({$tdsPercentage}%)" : '') . " - {$exp['expense_number']}",
-                        'projectId' => $exp['project_id'] ?? '',
-                        'partyType' => $partyType,
-                        'partyId' => $partyId,
-                        'partyName' => $partyName,
-                        'debit' => 0,
-                        'credit' => $tdsAmount
-                    ];
-                }
-
-                $tdsNarr = $tdsAmount > 0 ? ' | Net ₹' . number_format($netPayable, 2, '.', '') . ', TDS ₹' . number_format($tdsAmount, 2, '.', '') : '';
-                $jeId = accInsertJournalTxPhp($pdo, [
-                    'entryDate' => $payDate,
-                    'referenceType' => 'EXPENSE_PAYMENT',
-                    'referenceId' => $exp['id'],
-                    'referenceNumber' => $exp['expense_number'],
-                    'narration' => "Expense disbursement {$exp['expense_number']} ({$exp['category']}){$tdsNarr}",
-                    'status' => 'POSTED',
-                    'lines' => $lines
-                ], $actor);
-
-                if ($netPayable > 0) {
-                    $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?')->execute([$netPayable, $bank['id']]);
-                }
-                $actorName = $actor['name'] ?? 'Admin';
-                $pdo->prepare('UPDATE `solar_expenses` SET `status`=?,`net_payable`=?,`bank_account_id`=?,`journal_entry_id`=?,`paid_at`=?,`paid_by`=?,`approved_by`=COALESCE(NULLIF(`approved_by`,""),?) WHERE `id`=?')
-                    ->execute(['PAID', $netPayable, $bank['id'], $jeId, gmdate('c'), $actorName, $actorName, $id]);
-
-                if ($tdsAmount > 0) {
-                    $pan = '';
-                    if (!empty($exp['creditor_id'])) {
-                        $cPanStmt = $pdo->prepare('SELECT `pan_number` FROM `solar_acc_creditors` WHERE `id` = ? LIMIT 1');
-                        $cPanStmt->execute([$exp['creditor_id']]);
-                        $pan = (string)($cPanStmt->fetchColumn() ?: '');
-                    }
-                    if ($pan === '' && !empty($exp['vendor_id'])) {
-                        $vPanStmt = $pdo->prepare('SELECT `pan_number` FROM `solar_vendors` WHERE `id` = ? LIMIT 1');
-                        $vPanStmt->execute([$exp['vendor_id']]);
-                        $pan = (string)($vPanStmt->fetchColumn() ?: '');
-                    }
-                    $effectiveRate = $tdsPercentage > 0 ? $tdsPercentage : accRound2(($tdsAmount / max(1.0, $amt)) * 100.0);
-                    $tdsId = 'tds-' . round(microtime(true) * 1000) . '-' . accRandHex(3);
-                    $pdo->prepare("INSERT INTO `solar_acc_tds_entries` (`id`, `section`, `party_type`, `party_id`, `party_name`, `pan_number`, `source_type`, `source_id`, `source_number`, `deduction_date`, `gross_amount`, `tds_rate`, `tds_amount`, `status`) VALUES (?, 'TDS-EXP', ?, ?, ?, ?, 'EXPENSE', ?, ?, ?, ?, ?, ?, 'DEDUCTED')")
-                        ->execute([$tdsId, $partyType, $partyId, $partyName, $pan, $exp['id'], $exp['expense_number'], $payDate, $amt, $effectiveRate, $tdsAmount]);
-                }
-
-                accLogAuditPhp($pdo, $actor, 'EXPENSES', 'PAY_EXPENSE', $id, $exp['expense_number'], "Disbursed ₹" . number_format($netPayable, 2, '.', '') . ($tdsAmount > 0 ? " (TDS ₹" . number_format($tdsAmount, 2, '.', '') . ")" : "") . " for {$exp['expense_number']} via {$bank['account_name']}");
-                $pdo->commit();
-                echo json_encode(['success' => true, 'data' => ['id' => $id, 'status' => 'PAID', 'netPayable' => $netPayable, 'tdsAmount' => $tdsAmount, 'journalEntryId' => $jeId]]);
-            } catch (Exception $e) {
-                if ($pdo->inTransaction()) $pdo->rollBack();
-                throw $e;
-            }
+            $res = accPayExpensePhp($pdo, urldecode($m[1]), is_array($body) ? $body : [], $actor);
+            echo json_encode(['success' => true, 'data' => $res]);
             exit;
         }
 
@@ -6178,7 +7360,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                     }
                 }
 
-                // 5. Legacy / PAID Expenses without journal_entry_id
+                // 5. Legacy / PAID Expenses without journal_entry_id (skip payroll-settled claims)
                 $expCols = accGetTableColumnsPhp($pdo, 'solar_expenses');
                 if ($expCols) {
                     $expConds = [];
@@ -6187,6 +7369,12 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                     }
                     if (isset($expCols['journal_entry_id'])) {
                         $expConds[] = "(`journal_entry_id` IS NULL OR `journal_entry_id`='')";
+                    }
+                    if (isset($expCols['settlement_method'])) {
+                        $expConds[] = "(`settlement_method` IS NULL OR `settlement_method` != 'PAYROLL')";
+                    }
+                    if (isset($expCols['payslip_id'])) {
+                        $expConds[] = "(`payslip_id` IS NULL OR `payslip_id` = '')";
                     }
                     $expWhere = count($expConds) > 0 ? ('WHERE ' . implode(' AND ', $expConds)) : '';
                     $exps = $pdo->query("SELECT * FROM `solar_expenses` {$expWhere}")->fetchAll(PDO::FETCH_ASSOC) ?: [];
@@ -6202,10 +7390,11 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                         $pType = !empty($ex['employee_id']) ? 'EMPLOYEE' : ((!empty($ex['creditor_id']) && empty($ex['vendor_id'])) ? 'CREDITOR' : 'VENDOR');
                         $pId = $ex['employee_id'] ?: ($ex['creditor_id'] ?: ($ex['vendor_id'] ?? ''));
                         $pName = $ex['employee_name'] ?: ($ex['creditor_name'] ?: ($ex['vendor_name'] ?? ''));
+                        $hasAccrual = trim((string)($ex['approval_journal_entry_id'] ?? '')) !== '';
                         $syncLines = [[
-                            'accountId' => !empty($ex['expense_account_id']) ? $ex['expense_account_id'] : ($settings['default_cogs_account_id'] ?? 'acc-5040'),
-                            'description' => $ex['category'] ?? 'Expense',
-                            'debit' => $amt,
+                            'accountId' => $hasAccrual ? 'acc-2200' : (!empty($ex['expense_account_id']) ? $ex['expense_account_id'] : accResolveEmployeeExpenseCoaIdPhp($ex['category'] ?? '', $settings['default_cogs_account_id'] ?? 'acc-5040')),
+                            'description' => $hasAccrual ? ('Reimbursement Payable Cleared - ' . ($ex['expense_number'] ?? $ex['id'])) : ($ex['category'] ?? 'Expense'),
+                            'debit' => $hasAccrual ? $netPay : $amt,
                             'credit' => 0,
                             'projectId' => $ex['project_id'] ?? '',
                             'partyType' => $pType,
@@ -6222,7 +7411,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                                 'credit' => $netPay
                             ];
                         }
-                        if ($tdsAmt > 0) {
+                        if ($tdsAmt > 0 && !$hasAccrual) {
                             $syncLines[] = [
                                 'accountId' => $settings['default_tds_account_id'] ?? 'acc-2150',
                                 'description' => 'TDS Deducted - ' . ($ex['expense_number'] ?? $ex['id']),
@@ -6253,7 +7442,7 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                     }
                 }
 
-                // 6. Paid Payslips (schema uses payment_status; dynamically inspect status/payment_status & journal_entry_id)
+                // 6. Paid Payslips (handles accrued claim clearing + salary + TDS without double-debiting Expense)
                 $psCols = accGetTableColumnsPhp($pdo, 'solar_payslips');
                 if ($psCols) {
                     $psConds = [];
@@ -6271,17 +7460,11 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                     $pss = $pdo->query("SELECT * FROM `solar_payslips` {$psWhere}")->fetchAll(PDO::FETCH_ASSOC) ?: [];
                     foreach ($pss as $ps) {
                         if (isset($posted['PAYROLL:' . $ps['id']])) continue;
-                        $net = accRound2(floatval($ps['net_salary'] ?? 0));
-                        if ($net <= 0) continue;
-                        $payCoa = stripos($ps['payment_mode'] ?? '', 'cash') !== false
-                            ? ($settings['default_cash_account_id'] ?? 'acc-1010')
-                            : ($settings['default_bank_account_id'] ?? 'acc-1020');
-                        $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $safeD($ps['payment_date'] ?: ($ps['created_at'] ?? null)), 'referenceType' => 'PAYROLL', 'referenceId' => $ps['id'], 'referenceNumber' => ($ps['month'] ?? '') . '-' . ($ps['year'] ?? ''), 'narration' => "Payroll disbursement for " . ($ps['employee_name'] ?? 'Employee') . (!empty($ps['month']) ? " ({$ps['month']} {$ps['year']})" : ''), 'status' => 'POSTED', 'lines' => [['accountId' => $settings['default_payroll_account_id'] ?? 'acc-5030', 'description' => "Salary Expense - " . ($ps['employee_name'] ?? ''), 'partyType' => 'EMPLOYEE', 'partyId' => $ps['employee_id'] ?? '', 'partyName' => $ps['employee_name'] ?? '', 'debit' => $net, 'credit' => 0], ['accountId' => $payCoa, 'description' => "Salary Paid - " . ($ps['employee_name'] ?? ''), 'partyType' => 'EMPLOYEE', 'partyId' => $ps['employee_id'] ?? '', 'partyName' => $ps['employee_name'] ?? '', 'debit' => 0, 'credit' => $net]]], $actor);
-                        if (isset($psCols['journal_entry_id'])) {
-                            $pdo->prepare('UPDATE `solar_payslips` SET `journal_entry_id`=? WHERE `id`=?')->execute([$jeId, $ps['id']]);
+                        $jeId = accPostPayrollJournalTxPhp($pdo, $ps, $settings, $psCols, $actor);
+                        if ($jeId !== '') {
+                            $posted['PAYROLL:' . $ps['id']] = true;
+                            $bd['payslips']++;
                         }
-                        $posted['PAYROLL:' . $ps['id']] = true;
-                        $bd['payslips']++;
                     }
                 }
 

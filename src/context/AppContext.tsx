@@ -7,6 +7,8 @@ import type { EmailDispatchType } from '../components/common/EmailDispatchModal'
 
 export type SettingsTab = 'general' | 'tally' | 'whatsapp' | 'acl' | 'users' | 'email';
 
+export type HrmsTab = 'EMPLOYEES' | 'ATTENDANCE' | 'PAYROLL' | 'LEAVES' | 'EXPENSES';
+
 export type FinanceTab =
   | 'dashboard'
   | 'ledger'
@@ -109,6 +111,9 @@ interface AppContextType {
   activeFinanceTab: FinanceTab;
   setActiveFinanceTab: (tab: FinanceTab) => void;
   openFinanceTab: (tab: FinanceTab) => void;
+  activeHrmsTab: HrmsTab | null;
+  setActiveHrmsTab: (tab: HrmsTab) => void;
+  openHrmsTab: (tab: HrmsTab) => void;
   refreshTrigger: number;
   triggerRefresh: () => void;
   bootstrapStatus: 'idle' | 'loading' | 'ready' | 'error';
@@ -150,6 +155,7 @@ const getInitialViewFromPath = (): {
   filterKey: string | null;
   settingsTab?: SettingsTab;
   financeTab?: FinanceTab;
+  hrmsTab?: HrmsTab;
 } => {
   if (typeof window === 'undefined') {
     return { view: 'dashboard', filterKey: null, settingsTab: 'general', financeTab: 'dashboard' };
@@ -257,6 +263,18 @@ const getInitialViewFromPath = (): {
   if (path === '/finance' || path.endsWith('/finance') || path === '/accounts') {
     return { view: 'finance', filterKey: null };
   }
+  if (path === '/hrms/expenses' || path.endsWith('/hrms/expenses') || path === '/expense-claims' || path.endsWith('/expense-claims')) {
+    return { view: 'hrms', filterKey: null, hrmsTab: 'EXPENSES' };
+  }
+  if (path === '/hrms/payroll' || path.endsWith('/hrms/payroll')) {
+    return { view: 'hrms', filterKey: null, hrmsTab: 'PAYROLL' };
+  }
+  if (path === '/hrms/attendance' || path.endsWith('/hrms/attendance')) {
+    return { view: 'hrms', filterKey: null, hrmsTab: 'ATTENDANCE' };
+  }
+  if (path === '/hrms/leaves' || path.endsWith('/hrms/leaves')) {
+    return { view: 'hrms', filterKey: null, hrmsTab: 'LEAVES' };
+  }
   if (path === '/hrms' || path === '/hrm' || path.endsWith('/hrms') || path === '/employees') {
     return { view: 'hrms', filterKey: null };
   }
@@ -314,7 +332,8 @@ const getPathForView = (
   view: AppView,
   filterKey?: string | null,
   settingsTab?: SettingsTab,
-  financeTab?: FinanceTab
+  financeTab?: FinanceTab,
+  hrmsTab?: HrmsTab | null
 ): string => {
   const base = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '');
   let route = '/dashboard';
@@ -357,7 +376,11 @@ const getPathForView = (
       break;
     }
     case 'hrms':
-      route = '/hrms';
+      if (hrmsTab === 'EXPENSES') route = '/hrms/expenses';
+      else if (hrmsTab === 'PAYROLL') route = '/hrms/payroll';
+      else if (hrmsTab === 'ATTENDANCE') route = '/hrms/attendance';
+      else if (hrmsTab === 'LEAVES') route = '/hrms/leaves';
+      else route = '/hrms';
       break;
     case 'service':
       route = '/services';
@@ -427,6 +450,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [activeReportCategory, setActiveReportCategory] = useState<ReportCategory>('sales');
   const [activeSettingsTab, setActiveSettingsTabState] = useState<SettingsTab>(initialRoute.settingsTab || 'general');
   const [activeFinanceTab, setActiveFinanceTabState] = useState<FinanceTab>(initialRoute.financeTab || 'dashboard');
+  const [activeHrmsTab, setActiveHrmsTabState] = useState<HrmsTab | null>(initialRoute.hrmsTab || null);
 
   const openReport = (category: ReportCategory) => {
     setActiveReportCategory(category);
@@ -475,10 +499,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     }
   };
 
+  const setActiveHrmsTab = (tab: HrmsTab) => {
+    setActiveHrmsTabState(tab);
+    if (typeof window !== 'undefined' && activeView === 'hrms') {
+      const targetPath = getPathForView('hrms', null, activeSettingsTab, activeFinanceTab, tab);
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({ view: 'hrms', hrmsTab: tab }, '', targetPath);
+      }
+    }
+  };
+
+  const openHrmsTab = (tab: HrmsTab) => {
+    setActiveHrmsTabState(tab);
+    setActiveViewState('hrms');
+    if (typeof window !== 'undefined') {
+      const targetPath = getPathForView('hrms', null, activeSettingsTab, activeFinanceTab, tab);
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({ view: 'hrms', hrmsTab: tab }, '', targetPath);
+      }
+    }
+  };
+
   const setActiveView = (view: AppView) => {
     setActiveViewState(view);
     if (typeof window !== 'undefined') {
-      const targetPath = getPathForView(view, stageFilterKey, activeSettingsTab, activeFinanceTab);
+      const targetPath = getPathForView(view, stageFilterKey, activeSettingsTab, activeFinanceTab, activeHrmsTab);
       if (window.location.pathname !== targetPath) {
         window.history.pushState({ view }, '', targetPath);
       }
@@ -506,6 +551,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       }
       if (current.financeTab) {
         setActiveFinanceTabState(current.financeTab);
+      }
+      if (current.hrmsTab) {
+        setActiveHrmsTabState(current.hrmsTab);
       }
     };
 
@@ -698,6 +746,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         activeFinanceTab,
         setActiveFinanceTab,
         openFinanceTab,
+        activeHrmsTab,
+        setActiveHrmsTab,
+        openHrmsTab,
         refreshTrigger,
         triggerRefresh,
         bootstrapStatus,

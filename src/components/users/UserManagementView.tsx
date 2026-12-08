@@ -21,7 +21,8 @@ import {
   Lock,
   Trash2,
   AlertTriangle,
-  Loader2
+  Loader2,
+  Receipt
 } from 'lucide-react';
 
 interface EmployeeFormData {
@@ -39,7 +40,7 @@ interface EmployeeFormData {
 }
 
 export const UserManagementView: React.FC = () => {
-  const { showToast, triggerRefresh, refreshTrigger } = useApp();
+  const { showToast, triggerRefresh, refreshTrigger, openHrmsTab } = useApp();
   const { currentUser, hasPermission, isAuthenticated, loading: authLoading } = useAuth();
   const canManageUsers = hasPermission('users.manage');
 
@@ -567,6 +568,15 @@ export const UserManagementView: React.FC = () => {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => openHrmsTab('EXPENSES')}
+            className="inline-flex items-center gap-2 px-3.5 py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl shadow-xs transition-all cursor-pointer"
+          >
+            <Receipt className="w-4 h-4 text-amber-400" />
+            <span>Expense Claims</span>
+          </button>
+
           <button
             onClick={reloadEmployees}
             className="p-2.5 text-slate-600 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl transition-colors shadow-2xs cursor-pointer"

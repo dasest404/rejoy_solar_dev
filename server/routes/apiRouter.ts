@@ -2357,7 +2357,7 @@ apiRouter.get('/payslips', async (req: Request, res: Response) => {
 apiRouter.post('/payslips', requireRole(['Admin', 'Super Admin', 'HR Manager', 'Accountant']), async (req: Request, res: Response) => {
   try {
     const ps = { ...req.body, id: req.body.id || `pay-${Date.now()}` };
-    const saved = await dbManager.savePayslip(ps);
+    const saved = await dbManager.savePayslip(ps, (req as any).user);
     res.status(201).json({ success: true, data: saved });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to save payslip');
@@ -2367,7 +2367,7 @@ apiRouter.post('/payslips', requireRole(['Admin', 'Super Admin', 'HR Manager', '
 apiRouter.put('/payslips/:id', requireRole(['Admin', 'Super Admin', 'HR Manager', 'Accountant']), async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
-    const saved = await dbManager.savePayslip({ ...req.body, id });
+    const saved = await dbManager.savePayslip({ ...req.body, id }, (req as any).user);
     res.json({ success: true, data: saved });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to update payslip');
@@ -2376,8 +2376,8 @@ apiRouter.put('/payslips/:id', requireRole(['Admin', 'Super Admin', 'HR Manager'
 
 apiRouter.delete('/payslips/:id', requireRole(['Admin', 'Super Admin', 'HR Manager', 'Accountant']), async (req: Request, res: Response) => {
   try {
-    await dbManager.deletePayslip(req.params.id);
-    res.json({ success: true, message: 'Payslip deleted from MySQL.' });
+    await dbManager.deletePayslip(req.params.id, (req as any).user);
+    res.json({ success: true, message: 'Payslip deleted and linked claims/journals reversed in MySQL.' });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to delete payslip');
   }
@@ -4987,6 +4987,274 @@ apiRouter.post('/accounting/sync-erp-vouchers', requireFinanceManager, async (re
     res.json({ success: true, data: result });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to sync ERP vouchers into ledger');
+  }
+});
+
+// ==========================================================
+// EMPLOYEE EXPENSE CLAIMS, APPROVALS & BILL ATTACHMENTS
+// ==========================================================
+const saveUploadedBillFilesForClaim = (
+  claimId: string,
+  rawAttachments: any[],
+  actorName: string
+): Array<{
+  writtenFullPath: string;
+  record: {
+    id: string;
+    fileName: string;
+    fileUrl: string;
+    filePath: string;
+    mimeType: string;
+    fileSize: number;
+    uploadedAt: string;
+    uploadedBy: string;
+  };
+}> => {
+  if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) return [];
+  if (rawAttachments.length > 10) {
+    throw Object.assign(new Error('Maximum 10 bill attachments per request.'), { statusCode: 400 });
+  }
+  const safeClaimId = path.basename(claimId).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const uploadsBase = path.resolve(process.cwd(), 'uploads');
+  const claimDir = path.resolve(uploadsBase, 'expense-claims', safeClaimId);
+  if (!claimDir.startsWith(uploadsBase + path.sep)) {
+    throw Object.assign(new Error('Invalid attachment directory path.'), { statusCode: 400 });
+  }
+  const written: Array<any> = [];
+  try {
+    for (const item of rawAttachments) {
+      if (!item || !item.fileData) continue;
+      const decoded = validateAndDecodeUploadNode(
+        String(item.fileName || 'receipt.pdf'),
+        String(item.fileData || ''),
+        'bill'
+      );
+      fs.mkdirSync(claimDir, { recursive: true });
+      const attId = `att-${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
+      const diskFileName = `${attId}.${decoded.ext}`;
+      const fullPath = path.resolve(claimDir, diskFileName);
+      if (!fullPath.startsWith(claimDir + path.sep)) {
+        throw Object.assign(new Error('Invalid attachment filename path.'), { statusCode: 400 });
+      }
+      fs.writeFileSync(fullPath, decoded.buffer);
+      written.push({
+        writtenFullPath: fullPath,
+        record: {
+          id: attId,
+          fileName: decoded.safeFileName,
+          fileUrl: `/api/uploads/expense-claims/${encodeURIComponent(safeClaimId)}/${encodeURIComponent(diskFileName)}`,
+          filePath: `expense-claims/${safeClaimId}/${diskFileName}`,
+          mimeType: decoded.mimeType,
+          fileSize: decoded.fileSize,
+          uploadedAt: new Date().toISOString(),
+          uploadedBy: actorName
+        }
+      });
+    }
+    return written;
+  } catch (err) {
+    for (const w of written) {
+      try { if (fs.existsSync(w.writtenFullPath)) fs.unlinkSync(w.writtenFullPath); } catch {}
+    }
+    throw err;
+  }
+};
+
+apiRouter.get('/expense-claims', async (req: Request, res: Response) => {
+  try {
+    const actor = (req as any).user;
+    if (!actor) return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    if (isCustomerUser(actor)) {
+      return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot access employee expense claims.' });
+    }
+    const pool = getRequiredPool();
+    const data = await accountingService.getEmployeeExpenseClaims(pool, actor);
+    res.json({ success: true, data, count: data.claims.length });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to load employee expense claims');
+  }
+});
+
+apiRouter.post('/expense-claims', async (req: Request, res: Response) => {
+  const actor = (req as any).user;
+  if (!actor) return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+  if (isCustomerUser(actor)) {
+    return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot submit expense claims.' });
+  }
+  const claimId = String(req.body?.id || '').trim() || `exp-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`;
+  let uploaded: any[] = [];
+  try {
+    const pool = getRequiredPool();
+    const rawFiles = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    uploaded = saveUploadedBillFilesForClaim(claimId, rawFiles, String(actor?.name || actor?.email || 'Employee'));
+    const saved = await accountingService.saveEmployeeExpenseClaim(
+      pool,
+      { ...(req.body || {}), id: claimId },
+      actor,
+      uploaded.map(u => u.record)
+    );
+    res.status(201).json({ success: true, data: saved });
+  } catch (err: any) {
+    for (const u of uploaded) {
+      try { if (fs.existsSync(u.writtenFullPath)) fs.unlinkSync(u.writtenFullPath); } catch {}
+    }
+    sendApiError(res, err, 'Failed to submit employee expense claim');
+  }
+});
+
+apiRouter.put('/expense-claims/:id', async (req: Request, res: Response) => {
+  const actor = (req as any).user;
+  if (!actor) return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+  if (isCustomerUser(actor)) {
+    return res.status(403).json({ success: false, message: 'Access denied.' });
+  }
+  const claimId = req.params.id;
+  let uploaded: any[] = [];
+  try {
+    const pool = getRequiredPool();
+    await accountingService.assertCanAccessExpenseClaim(pool, claimId, actor, true);
+    const rawFiles = Array.isArray(req.body?.newAttachments)
+      ? req.body.newAttachments
+      : (Array.isArray(req.body?.attachments) ? req.body.attachments.filter((a: any) => a?.fileData) : []);
+    uploaded = saveUploadedBillFilesForClaim(claimId, rawFiles, String(actor?.name || actor?.email || 'Employee'));
+    const saved = await accountingService.saveEmployeeExpenseClaim(
+      pool,
+      { ...(req.body || {}), id: claimId },
+      actor,
+      uploaded.map(u => u.record)
+    );
+    res.json({ success: true, data: saved });
+  } catch (err: any) {
+    for (const u of uploaded) {
+      try { if (fs.existsSync(u.writtenFullPath)) fs.unlinkSync(u.writtenFullPath); } catch {}
+    }
+    sendApiError(res, err, 'Failed to update employee expense claim');
+  }
+});
+
+apiRouter.post('/expense-claims/:id/attachments', async (req: Request, res: Response) => {
+  const actor = (req as any).user;
+  if (!actor) return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+  if (isCustomerUser(actor)) {
+    return res.status(403).json({ success: false, message: 'Access denied.' });
+  }
+  const claimId = req.params.id;
+  let uploaded: any[] = [];
+  try {
+    const pool = getRequiredPool();
+    await accountingService.assertCanAccessExpenseClaim(pool, claimId, actor, true);
+    const rawList = Array.isArray(req.body?.files)
+      ? req.body.files
+      : (req.body?.fileData ? [{ fileName: req.body.fileName, fileData: req.body.fileData }] : []);
+    if (rawList.length === 0) {
+      return res.status(400).json({ success: false, message: 'At least one bill attachment file is required.' });
+    }
+    uploaded = saveUploadedBillFilesForClaim(claimId, rawList, String(actor?.name || actor?.email || 'Employee'));
+    let updatedAttachments: any[] = [];
+    for (const u of uploaded) {
+      updatedAttachments = await accountingService.addAttachmentToExpenseClaim(pool, claimId, u.record, actor);
+    }
+    res.status(201).json({ success: true, attachments: updatedAttachments, data: updatedAttachments });
+  } catch (err: any) {
+    for (const u of uploaded) {
+      try { if (fs.existsSync(u.writtenFullPath)) fs.unlinkSync(u.writtenFullPath); } catch {}
+    }
+    sendApiError(res, err, 'Failed to upload expense bill attachment');
+  }
+});
+
+apiRouter.delete('/expense-claims/:id/attachments/:attId', async (req: Request, res: Response) => {
+  try {
+    const actor = (req as any).user;
+    if (!actor) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    if (isCustomerUser(actor)) return res.status(403).json({ success: false, message: 'Access denied.' });
+    const pool = getRequiredPool();
+    const result = await accountingService.removeAttachmentFromExpenseClaim(pool, req.params.id, req.params.attId, actor);
+    if (result?.removed?.file_path) {
+      const uploadsBase = path.resolve(process.cwd(), 'uploads');
+      const fp = path.resolve(uploadsBase, result.removed.file_path);
+      if (fp.startsWith(uploadsBase + path.sep) && fs.existsSync(fp)) {
+        try { fs.unlinkSync(fp); } catch {}
+      }
+    }
+    res.json({ success: true, attachments: result.attachments });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to delete expense attachment');
+  }
+});
+
+apiRouter.post('/expense-claims/:id/approve', requireRole(['Admin', 'Super Admin', 'HR Manager', 'Accountant']), async (req: Request, res: Response) => {
+  try {
+    const pool = getRequiredPool();
+    const remarks = String(req.body?.remarks || req.body?.reason || '').trim();
+    const result = await accountingService.approveOrRejectExpense(pool, req.params.id, 'APPROVED', remarks, (req as any).user);
+    res.json({ success: true, data: result });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to approve expense claim');
+  }
+});
+
+apiRouter.post('/expense-claims/:id/reject', requireRole(['Admin', 'Super Admin', 'HR Manager', 'Accountant']), async (req: Request, res: Response) => {
+  try {
+    const pool = getRequiredPool();
+    const reason = String(req.body?.reason || req.body?.remarks || '').trim();
+    const result = await accountingService.approveOrRejectExpense(pool, req.params.id, 'REJECTED', reason, (req as any).user);
+    res.json({ success: true, data: result });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to reject expense claim');
+  }
+});
+
+apiRouter.post('/expense-claims/:id/pay', requireFinanceManager, async (req: Request, res: Response) => {
+  try {
+    const pool = getRequiredPool();
+    const result = await accountingService.payExpense(pool, req.params.id, req.body || {}, (req as any).user);
+    res.json({ success: true, data: result });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to disburse expense claim reimbursement');
+  }
+});
+
+apiRouter.delete('/expense-claims/:id', async (req: Request, res: Response) => {
+  try {
+    const actor = (req as any).user;
+    if (!actor) return res.status(401).json({ success: false, message: 'Authentication required.' });
+    if (isCustomerUser(actor)) return res.status(403).json({ success: false, message: 'Access denied.' });
+    const pool = getRequiredPool();
+    await accountingService.deleteExpense(pool, req.params.id, actor);
+    res.json({ success: true, message: 'Expense claim deleted.' });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to delete expense claim');
+  }
+});
+
+apiRouter.get('/uploads/expense-claims/:claimId/:filename', async (req: Request, res: Response) => {
+  try {
+    const actor = (req as any).user;
+    if (!actor) return res.status(401).json({ success: false, error: 'Authentication required.' });
+    if (isCustomerUser(actor)) {
+      return res.status(403).json({ success: false, error: 'Forbidden.' });
+    }
+    const { claimId, filename } = req.params;
+    if (!claimId || !filename || claimId.includes('..') || filename.includes('..')) {
+      return res.status(400).json({ success: false, error: 'Invalid file access path.' });
+    }
+    const pool = getRequiredPool();
+    await accountingService.assertCanAccessExpenseClaim(pool, claimId, actor, false);
+
+    const safeClaimId = path.basename(claimId).replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeName = path.basename(filename);
+    const uploadsBase = path.resolve(process.cwd(), 'uploads');
+    const fullPath = path.resolve(uploadsBase, 'expense-claims', safeClaimId, safeName);
+    if (!fullPath.startsWith(uploadsBase + path.sep) || !fs.existsSync(fullPath)) {
+      return res.status(404).json({ success: false, error: 'Expense attachment file not found.' });
+    }
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.sendFile(fullPath);
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to stream expense attachment');
   }
 });
 

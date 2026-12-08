@@ -1,6 +1,17 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Employee, Payslip, AdditionalExpenseItem, DeductionItem, AttendanceRecord } from '../../types/solar';
+import {
+  Employee,
+  Payslip,
+  AdditionalExpenseItem,
+  DeductionItem,
+  AttendanceRecord,
+  BankAccount,
+  ExpenseClaimAttachment,
+  ExpenseRecord,
+  PayslipExpenseReimbursementItem
+} from '../../types/solar';
 import { storageService } from '../../services/storage';
+import { apiClient } from '../../services/apiClient';
 import { attendanceBelongsToEmployee } from '../../utils/employeeMatching';
 import {
   X,
@@ -25,7 +36,12 @@ import {
   ChevronDown,
   ChevronUp,
   RotateCcw,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Paperclip,
+  Eye,
+  Download,
+  Landmark,
+  Loader2
 } from 'lucide-react';
 import {
   MONTH_NAMES,
@@ -123,6 +139,35 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
   const [overtimeRatePerHour, setOvertimeRatePerHour] = useState<number | string>(0);
   const [isOvertimeRateManuallyEdited, setIsOvertimeRateManuallyEdited] = useState<boolean>(false);
   const [directOvertimeAmount, setDirectOvertimeAmount] = useState<number | string>(0);
+  const [allowancesAmount, setAllowancesAmount] = useState<number | string>(0);
+  const [tdsAmount, setTdsAmount] = useState<number | string>(0);
+  const [bankAccountId, setBankAccountId] = useState<string>('');
+  const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
+
+  // Employee Expense Claims state (auto-fetched from MySQL)
+  const [allExpenseClaims, setAllExpenseClaims] = useState<ExpenseRecord[]>([]);
+  const [loadingClaims, setLoadingClaims] = useState(false);
+  const [selectedClaimIds, setSelectedClaimIds] = useState<string[]>([]);
+  const [claimPreviewState, setClaimPreviewState] = useState<{
+    isOpen: boolean;
+    claimNumber: string;
+    attachments: ExpenseClaimAttachment[];
+    activeIndex: number;
+    blobUrl: string | null;
+    mimeType: string;
+    loading: boolean;
+    error: string | null;
+  }>({
+    isOpen: false,
+    claimNumber: '',
+    attachments: [],
+    activeIndex: 0,
+    blobUrl: null,
+    mimeType: '',
+    loading: false,
+    error: null
+  });
+  const claimBlobRef = useRef<string | null>(null);
 
   // Additional expenses
   const [additionalExpenses, setAdditionalExpenses] = useState<EditableExpenseItem[]>([]);
@@ -144,6 +189,41 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
     window.addEventListener('solarpulse_storage_updated', handleStorageUpdate);
     return () => window.removeEventListener('solarpulse_storage_updated', handleStorageUpdate);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (claimBlobRef.current && claimBlobRef.current.startsWith('blob:')) {
+        URL.revokeObjectURL(claimBlobRef.current);
+        claimBlobRef.current = null;
+      }
+    };
+  }, []);
+
+  // Fetch approved expense claims & active bank accounts whenever modal opens
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    setLoadingClaims(true);
+    Promise.all([
+      apiClient.getEmployeeExpenseClaims({ scope: 'all' }).catch(() => []),
+      apiClient.getAccountingBankAccounts().catch(() => [])
+    ])
+      .then(([claimsData, banksData]) => {
+        if (!active) return;
+        setAllExpenseClaims(Array.isArray(claimsData) ? claimsData : []);
+        const activeBanks = Array.isArray(banksData)
+          ? banksData.filter((b: BankAccount) => b.isActive !== false)
+          : [];
+        setBankAccounts(activeBanks);
+        setBankAccountId(prev => prev || activeBanks[0]?.id || '');
+      })
+      .finally(() => {
+        if (active) setLoadingClaims(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen]);
 
   // Track modal open/session state to initialize form without resetting on user dropdown selection
   const prevSessionRef = useRef<{
@@ -335,6 +415,14 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
         setOvertimeRatePerHour(existingPayslip.overtimeRatePerHour ?? defaultRate);
         setIsOvertimeRateManuallyEdited(existingPayslip.overtimeRatePerHour !== undefined);
         setDirectOvertimeAmount(existingPayslip.overtimeAmount ?? 0);
+        setAllowancesAmount(existingPayslip.allowancesAmount ?? 0);
+        setTdsAmount(existingPayslip.tdsAmount ?? 0);
+        setBankAccountId(existingPayslip.bankAccountId || '');
+        setSelectedClaimIds(
+          Array.isArray(existingPayslip.expenseReimbursements)
+            ? existingPayslip.expenseReimbursements.map(r => r.claimId)
+            : []
+        );
 
         setAdditionalExpenses(
           existingPayslip.additionalExpenses && existingPayslip.additionalExpenses.length > 0
@@ -365,6 +453,9 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
         setOvertimeRatePerHour(defaultRate);
         setIsOvertimeRateManuallyEdited(false);
         setDirectOvertimeAmount(0);
+        setAllowancesAmount(0);
+        setTdsAmount(0);
+        setSelectedClaimIds([]);
 
         // Clean empty rows by default or 1 starter row
         setAdditionalExpenses([]);
@@ -437,12 +528,149 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
     currencySymbol
   ]);
 
+  // Employee Expense Claims classification for currentEmployee & parsedPeriod.prefix
+  const claimsPartition = useMemo(() => {
+    if (!currentEmployee) {
+      return {
+        eligible: [] as ExpenseRecord[],
+        currentMonthEligible: [] as ExpenseRecord[],
+        otherMonthEligible: [] as ExpenseRecord[],
+        blockedSettled: [] as ExpenseRecord[],
+        excludedPendingCount: 0,
+        excludedPendingAmt: 0,
+        excludedRejectedCount: 0,
+        excludedRejectedAmt: 0
+      };
+    }
+
+    const prefix = parsedPeriod.prefix;
+    const empClaims = allExpenseClaims.filter(c => {
+      if (!c) return false;
+      if (c.employeeId === currentEmployee.id) return true;
+      if (
+        c.employeeName &&
+        currentEmployee.name &&
+        c.employeeName.trim().toLowerCase() === currentEmployee.name.trim().toLowerCase()
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    const eligible: ExpenseRecord[] = [];
+    const currentMonthEligible: ExpenseRecord[] = [];
+    const otherMonthEligible: ExpenseRecord[] = [];
+    const blockedSettled: ExpenseRecord[] = [];
+    let excludedPendingCount = 0;
+    let excludedPendingAmt = 0;
+    let excludedRejectedCount = 0;
+    let excludedRejectedAmt = 0;
+
+    for (const c of empClaims) {
+      const st = String(c.status || 'PENDING_APPROVAL').toUpperCase();
+      const sm = String(c.settlementMethod || 'NONE').toUpperCase();
+      const claimMonth = c.payrollMonth || String(c.expenseDate || c.date || '').slice(0, 7);
+      const linkedHere = Boolean(existingPayslip?.id && c.payslipId === existingPayslip.id);
+      const linkedElsewhere = Boolean(c.payslipId && c.payslipId !== existingPayslip?.id);
+
+      if (linkedHere) {
+        eligible.push(c);
+        currentMonthEligible.push(c);
+        continue;
+      }
+
+      if (st === 'PENDING_APPROVAL') {
+        if (!prefix || claimMonth === prefix) {
+          excludedPendingCount += 1;
+          excludedPendingAmt += Number(c.amount || 0);
+        }
+        continue;
+      }
+
+      if (st === 'REJECTED') {
+        if (!prefix || claimMonth === prefix) {
+          excludedRejectedCount += 1;
+          excludedRejectedAmt += Number(c.amount || 0);
+        }
+        continue;
+      }
+
+      if (sm === 'SEPARATE_PAYMENT' || st === 'PAID' || linkedElsewhere) {
+        if (!prefix || claimMonth === prefix || linkedElsewhere) {
+          blockedSettled.push(c);
+        }
+        continue;
+      }
+
+      if (st === 'APPROVED') {
+        eligible.push(c);
+        if (!prefix || claimMonth === prefix) {
+          currentMonthEligible.push(c);
+        } else {
+          otherMonthEligible.push(c);
+        }
+      }
+    }
+
+    return {
+      eligible,
+      currentMonthEligible,
+      otherMonthEligible,
+      blockedSettled,
+      excludedPendingCount,
+      excludedPendingAmt,
+      excludedRejectedCount,
+      excludedRejectedAmt
+    };
+  }, [allExpenseClaims, currentEmployee, parsedPeriod.prefix, existingPayslip?.id]);
+
+  // Auto-select APPROVED unsettled claims matching the selected employee & payroll month in create mode
+  useEffect(() => {
+    if (!isOpen || !currentEmployee) return;
+    if (existingPayslip) {
+      const linked = claimsPartition.eligible
+        .filter(
+          c =>
+            c.payslipId === existingPayslip.id ||
+            (existingPayslip.expenseReimbursements || []).some(r => r.claimId === c.id)
+        )
+        .map(c => c.id);
+      if (linked.length > 0) {
+        setSelectedClaimIds(linked);
+      }
+    } else {
+      setSelectedClaimIds(claimsPartition.currentMonthEligible.map(c => c.id));
+    }
+  }, [
+    isOpen,
+    currentEmployee?.id,
+    parsedPeriod.prefix,
+    existingPayslip?.id,
+    claimsPartition.eligible.length,
+    claimsPartition.currentMonthEligible.length
+  ]);
+
+  const selectedExpenseClaims = useMemo(() => {
+    const idSet = new Set(selectedClaimIds);
+    return claimsPartition.eligible.filter(c => idSet.has(c.id));
+  }, [claimsPartition.eligible, selectedClaimIds]);
+
+  const totalExpenseReimbursements = useMemo(() => {
+    return (
+      Math.round(
+        selectedExpenseClaims.reduce((sum, c) => sum + (Number(c.amount) || 0), 0) * 100
+      ) / 100
+    );
+  }, [selectedExpenseClaims]);
+
   // Real-time calculations with support for exact float / decimal values
   const fixedBaseSalary = currentEmployee ? (Number(currentEmployee.salaryMonthly) || 0) : 0;
 
   const numOvertimeHours = parseFloat(String(overtimeHours)) || 0;
   const numOvertimeRate = parseFloat(String(overtimeRatePerHour)) || 0;
   const numDirectOvertime = parseFloat(String(directOvertimeAmount)) || 0;
+  const numAllowances = Math.max(0, Math.round((parseFloat(String(allowancesAmount)) || 0) * 100) / 100);
+  const numTds = Math.max(0, Math.round((parseFloat(String(tdsAmount)) || 0) * 100) / 100);
 
   const effectiveOvertimeSalary =
     overtimeType === 'CALCULATED'
@@ -456,17 +684,27 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
     ) * 100
   ) / 100;
 
-  const totalDeductions = Math.round(
+  const customDeductionsTotal = Math.round(
     deductions.reduce(
       (sum, item) => sum + (parseFloat(String(item.amount)) || 0),
       0
     ) * 100
   ) / 100;
 
+  const totalDeductions = Math.round((customDeductionsTotal + numTds) * 100) / 100;
+
   // Transparent calculation rules:
-  // Gross Earnings = Fixed Base Salary + Overtime Salary + Total Additional Expenses
-  // Net Pay = Gross Earnings - Total Deductions
-  const grossEarnings = Math.round((fixedBaseSalary + effectiveOvertimeSalary + totalAdditionalExpenses) * 100) / 100;
+  // Gross Earnings = Fixed Base Salary + Overtime Salary + Allowances + Total Additional Expenses + Approved Expense Claim Reimbursements
+  // Net Pay = Gross Earnings - Total Deductions (Custom Deductions + TDS)
+  const grossEarnings =
+    Math.round(
+      (fixedBaseSalary +
+        effectiveOvertimeSalary +
+        numAllowances +
+        totalAdditionalExpenses +
+        totalExpenseReimbursements) *
+        100
+    ) / 100;
   const netPay = Math.max(0, Math.round((grossEarnings - totalDeductions) * 100) / 100);
 
   const formatCurrency = (val: number | string | undefined | null) => {
@@ -599,8 +837,76 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
       }
     }
 
+    if (status === 'PAID' && bankAccounts.length > 0 && !bankAccountId) {
+      newErrors.bankAccountId = 'Select the Cash/Bank register used to disburse this paid salary.';
+    }
+
     setErrors(newErrors);
     return Object.keys(newErrors).length === 0;
+  };
+
+  const toggleClaimSelection = (claimId: string) => {
+    setSelectedClaimIds(prev =>
+      prev.includes(claimId) ? prev.filter(id => id !== claimId) : [...prev, claimId]
+    );
+  };
+
+  const loadClaimAttachmentPreview = async (att: ExpenseClaimAttachment) => {
+    if (claimBlobRef.current && claimBlobRef.current.startsWith('blob:')) {
+      URL.revokeObjectURL(claimBlobRef.current);
+      claimBlobRef.current = null;
+    }
+    setClaimPreviewState(prev => ({ ...prev, loading: true, error: null, blobUrl: null }));
+    try {
+      const { blobUrl, mimeType } = await apiClient.fetchAuthorizedBlobUrl(att.fileUrl);
+      claimBlobRef.current = blobUrl;
+      setClaimPreviewState(prev => ({
+        ...prev,
+        blobUrl,
+        mimeType: mimeType || att.mimeType || 'application/octet-stream',
+        loading: false,
+        error: null
+      }));
+    } catch (err: any) {
+      setClaimPreviewState(prev => ({
+        ...prev,
+        loading: false,
+        error: err?.message || 'Unable to load attachment preview.'
+      }));
+    }
+  };
+
+  const handleOpenClaimAttachments = async (claim: ExpenseRecord) => {
+    const atts = Array.isArray(claim.attachments) ? claim.attachments : [];
+    if (atts.length === 0) return;
+    setClaimPreviewState({
+      isOpen: true,
+      claimNumber: claim.expenseNumber || claim.id,
+      attachments: atts,
+      activeIndex: 0,
+      blobUrl: null,
+      mimeType: atts[0].mimeType || '',
+      loading: true,
+      error: null
+    });
+    await loadClaimAttachmentPreview(atts[0]);
+  };
+
+  const handleCloseClaimAttachments = () => {
+    if (claimBlobRef.current && claimBlobRef.current.startsWith('blob:')) {
+      URL.revokeObjectURL(claimBlobRef.current);
+      claimBlobRef.current = null;
+    }
+    setClaimPreviewState({
+      isOpen: false,
+      claimNumber: '',
+      attachments: [],
+      activeIndex: 0,
+      blobUrl: null,
+      mimeType: '',
+      loading: false,
+      error: null
+    });
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -634,7 +940,18 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
           amount: Math.round((parseFloat(String(d.amount)) || 0) * 100) / 100
         }));
 
-      const finalPayslip: Payslip = {
+      const cleanReimbursements: PayslipExpenseReimbursementItem[] = selectedExpenseClaims.map(c => ({
+        claimId: c.id,
+        expenseNumber: c.expenseNumber || c.id,
+        expenseDate: c.expenseDate || c.date || '',
+        category: c.category || 'Reimbursement',
+        description: c.description || c.notes || '',
+        amount: Math.round((Number(c.amount) || 0) * 100) / 100,
+        attachmentCount: Array.isArray(c.attachments) ? c.attachments.length : 0,
+        approvalJournalEntryId: c.approvalJournalEntryId
+      }));
+
+      const finalPayslip: Payslip & { expenseClaimIds?: string[] } = {
         id: payslipId,
         payslipNumber: payslipNum,
         employeeId: currentEmployee.id,
@@ -643,23 +960,29 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
         department: currentEmployee.department,
         designation: currentEmployee.designation,
         month: salaryMonth,
+        year: parsedPeriod.year,
         generatedDate: existingPayslip?.generatedDate || new Date().toISOString().slice(0, 10),
 
         // Fixed base salary from employee - strictly read-only, employee record remains untouched!
         baseSalary: fixedBaseSalary,
 
-        // Variable overtime
+        // Variable overtime & allowances
         overtimeType,
         overtimeHours: overtimeType === 'CALCULATED' ? numOvertimeHours : undefined,
         overtimeRatePerHour: overtimeType === 'CALCULATED' ? numOvertimeRate : undefined,
         overtimeAmount: effectiveOvertimeSalary,
+        allowancesAmount: numAllowances,
 
-        // Additional expenses
+        // Approved employee expense claims & manual additional expenses
+        expenseReimbursements: cleanReimbursements,
+        totalExpenseReimbursements,
+        expenseClaimIds: cleanReimbursements.map(r => r.claimId),
         additionalExpenses: cleanExpenses,
         totalAdditionalExpenses,
 
-        // Deductions
+        // Deductions & TDS
         deductions: cleanDeductions,
+        tdsAmount: numTds,
         totalDeductions,
 
         // Transparent calculations
@@ -667,9 +990,11 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
         netPay,
 
         status,
-        paymentDate: status === 'PAID' ? new Date().toISOString().slice(0, 10) : undefined,
+        paymentDate: status === 'PAID' ? existingPayslip?.paymentDate || new Date().toISOString().slice(0, 10) : undefined,
         paymentMode,
+        bankAccountId: status === 'PAID' ? bankAccountId || undefined : existingPayslip?.bankAccountId,
         bankReferenceNo: bankReferenceNo.trim() || undefined,
+        journalEntryId: existingPayslip?.journalEntryId,
         notes: notes.trim() || undefined
       };
 
@@ -1064,18 +1389,42 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
                 </div>
               </div>
             )}
+
+            {/* Special / Site Allowances Input */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  Special / Fixed Allowances ({currencySymbol})
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={allowancesAmount === 0 ? '' : allowancesAmount}
+                  onChange={e => setAllowancesAmount(e.target.value)}
+                  placeholder="0"
+                  className="w-full text-xs font-mono font-bold border border-slate-200 rounded-xl p-2.5 bg-white focus:ring-2 focus:ring-emerald-500"
+                />
+              </div>
+              <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs">
+                <span className="text-slate-600 font-medium">OT + Allowances Total</span>
+                <span className="font-mono font-bold text-emerald-700">
+                  +{currencySymbol}{formatCurrency(effectiveOvertimeSalary + numAllowances)}
+                </span>
+              </div>
+            </div>
           </div>
 
-          {/* Section 4: Variable Earnings — Additional Expenses / Reimbursements */}
+          {/* Section 4: Approved Employee Expense Claims & Reimbursements */}
           <div className="bg-white rounded-xl p-4 border border-slate-200/90 shadow-2xs space-y-3.5">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <span className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
                   <Receipt className="w-4 h-4 text-sky-600" />
-                  <span>Additional Expenses & Approved Reimbursements</span>
+                  <span>Approved Employee Expense Claims & Reimbursements</span>
                 </span>
                 <p className="text-[11px] text-slate-500">
-                  Multiple line items with reason and amount (travel, site allowance, fuel, food, tools, incentive). Supports decimal amounts.
+                  Admin/HR-approved claims for {currentEmployee.name} are auto-loaded below. Pending, rejected, or already-paid claims are excluded to prevent double reimbursement.
                 </p>
               </div>
 
@@ -1085,8 +1434,134 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
                 className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold text-sky-800 bg-sky-50 hover:bg-sky-100 border border-sky-200 rounded-xl transition-colors cursor-pointer self-start sm:self-auto"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Add Expense Line</span>
+                <span>Add Manual Line</span>
               </button>
+            </div>
+
+            {/* Approved Employee Expense Claims Auto-Loader */}
+            <div className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50/40 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-indigo-950">
+                    Submitted Expense Claims ({parsedPeriod.prefix})
+                  </span>
+                  {loadingClaims && <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />}
+                </div>
+                <span className="text-xs font-mono font-bold text-indigo-800">
+                  Selected: {selectedExpenseClaims.length} claim(s) · +{currencySymbol}{formatCurrency(totalExpenseReimbursements)}
+                </span>
+              </div>
+
+              {(claimsPartition.excludedPendingCount > 0 || claimsPartition.excludedRejectedCount > 0) && (
+                <div className="p-2 rounded-lg bg-white border border-slate-200 text-[11px] text-slate-700 flex items-center gap-2">
+                  <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>
+                    Excluded (not payable):{' '}
+                    {claimsPartition.excludedPendingCount > 0 && (
+                      <strong className="text-amber-800">
+                        {claimsPartition.excludedPendingCount} Pending ({currencySymbol}{formatCurrency(claimsPartition.excludedPendingAmt)})
+                      </strong>
+                    )}
+                    {claimsPartition.excludedPendingCount > 0 && claimsPartition.excludedRejectedCount > 0 && ' · '}
+                    {claimsPartition.excludedRejectedCount > 0 && (
+                      <strong className="text-rose-700">
+                        {claimsPartition.excludedRejectedCount} Rejected ({currencySymbol}{formatCurrency(claimsPartition.excludedRejectedAmt)})
+                      </strong>
+                    )}
+                  </span>
+                </div>
+              )}
+
+              {claimsPartition.blockedSettled.length > 0 && (
+                <div className="p-2 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900">
+                  <strong className="block">Already Reimbursed / Linked (Duplicate Prevention Active)</strong>
+                  <div className="mt-1 space-y-0.5">
+                    {claimsPartition.blockedSettled.map(c => (
+                      <div key={c.id} className="font-mono text-[10px]">
+                        {c.expenseNumber} · {currencySymbol}{formatCurrency(c.amount)} —{' '}
+                        {c.settlementMethod === 'SEPARATE_PAYMENT'
+                          ? 'Paid directly via Cash/Bank'
+                          : `Already linked to ${c.payslipNumber || c.payslipId}`}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {claimsPartition.eligible.length === 0 ? (
+                <div className="text-[11px] text-slate-500 italic py-1">
+                  No approved unsettled expense claims available for {currentEmployee.name}.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {claimsPartition.eligible.map(claim => {
+                    const isChecked = selectedClaimIds.includes(claim.id);
+                    const claimMonth = claim.payrollMonth || String(claim.expenseDate || claim.date || '').slice(0, 7);
+                    const isOtherMonth = Boolean(parsedPeriod.prefix && claimMonth && claimMonth !== parsedPeriod.prefix);
+                    const attCount = Array.isArray(claim.attachments) ? claim.attachments.length : 0;
+
+                    return (
+                      <label
+                        key={claim.id}
+                        className={`flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-lg border text-xs cursor-pointer transition-colors ${
+                          isChecked
+                            ? 'bg-white border-indigo-400 shadow-2xs'
+                            : 'bg-white/70 border-slate-200 hover:bg-white'
+                        }`}
+                      >
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => toggleClaimSelection(claim.id)}
+                            className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                          />
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono font-bold text-slate-900">{claim.expenseNumber}</span>
+                              <span className="px-1.5 py-0.2 rounded bg-sky-50 border border-sky-200 text-sky-800 text-[10px] font-bold">
+                                {claim.category}
+                              </span>
+                              <span className="text-[10px] font-mono text-slate-500">
+                                {claim.expenseDate || claim.date}
+                              </span>
+                              {isOtherMonth && (
+                                <span className="px-1.5 py-0.2 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">
+                                  Carry-forward ({claimMonth})
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-slate-600 truncate mt-0.5">
+                              {claim.description || claim.notes}
+                            </p>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {attCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={ev => {
+                                ev.preventDefault();
+                                ev.stopPropagation();
+                                void handleOpenClaimAttachments(claim);
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[10px] font-bold cursor-pointer"
+                              title="Preview attached bills"
+                            >
+                              <Paperclip className="w-3 h-3" />
+                              <span>{attCount} bill{attCount > 1 ? 's' : ''}</span>
+                            </button>
+                          )}
+                          <span className="font-mono font-black text-slate-900">
+                            +{currencySymbol}{formatCurrency(claim.amount)}
+                          </span>
+                        </div>
+                      </label>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {/* Attendance Fuel / Mileage Reimbursement Sync Card */}
@@ -1487,13 +1962,37 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
                 ))}
 
                 <div className="flex items-center justify-between p-2.5 bg-rose-50/50 rounded-xl border border-rose-100 text-xs">
-                  <span className="font-bold text-rose-900">Total Deductions:</span>
+                  <span className="font-bold text-rose-900">Custom Deductions Subtotal:</span>
                   <span className="font-black text-rose-900 text-sm">
-                    -{currencySymbol}{formatCurrency(totalDeductions)}
+                    -{currencySymbol}{formatCurrency(customDeductionsTotal)}
                   </span>
                 </div>
               </div>
             )}
+
+            {/* Statutory TDS Withholding Input */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                  TDS Tax Withholding ({currencySymbol}) — Credited to acc-2150
+                </label>
+                <input
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={tdsAmount === 0 ? '' : tdsAmount}
+                  onChange={e => setTdsAmount(e.target.value)}
+                  placeholder="0"
+                  className="w-full text-xs font-mono font-bold border border-slate-200 rounded-xl p-2.5 bg-white focus:ring-2 focus:ring-rose-500"
+                />
+              </div>
+              <div className="p-2.5 rounded-xl bg-rose-50/60 border border-rose-200 flex items-center justify-between text-xs">
+                <span className="text-rose-900 font-bold">Total Deductions (Lines + TDS)</span>
+                <span className="font-mono font-black text-rose-700">
+                  -{currencySymbol}{formatCurrency(totalDeductions)}
+                </span>
+              </div>
+            </div>
           </div>
 
           {/* Section 6: Transparent Salary Summary Card (Calculation Rules) */}
@@ -1511,31 +2010,39 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
             </div>
 
             {/* Formula Breakdown Cards */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
               <div className="bg-white/5 border border-white/10 rounded-xl p-3">
                 <span className="text-[10px] uppercase font-bold text-slate-400 block mb-0.5">Fixed Base Salary</span>
-                <span className="text-base font-bold text-white">{currencySymbol}{formatCurrency(fixedBaseSalary)}</span>
+                <span className="text-base font-bold font-mono text-white">{currencySymbol}{formatCurrency(fixedBaseSalary)}</span>
                 <span className="text-[10px] text-emerald-400 block mt-0.5">Master Fixed</span>
               </div>
 
               <div className="bg-white/5 border border-white/10 rounded-xl p-3">
-                <span className="text-[10px] uppercase font-bold text-slate-400 block mb-0.5">Overtime Earnings</span>
-                <span className="text-base font-bold text-emerald-400">+{currencySymbol}{formatCurrency(effectiveOvertimeSalary)}</span>
+                <span className="text-[10px] uppercase font-bold text-slate-400 block mb-0.5">OT & Allowances</span>
+                <span className="text-base font-bold font-mono text-emerald-400">
+                  +{currencySymbol}{formatCurrency(effectiveOvertimeSalary + numAllowances)}
+                </span>
                 <span className="text-[10px] text-slate-400 block mt-0.5">
-                  {overtimeType === 'CALCULATED' ? `${overtimeHours || 0} hrs @ ${currencySymbol}${overtimeRatePerHour || 0}/hr` : 'Direct input'}
+                  OT {currencySymbol}{formatCurrency(effectiveOvertimeSalary)} · Allow {currencySymbol}{formatCurrency(numAllowances)}
                 </span>
               </div>
 
               <div className="bg-white/5 border border-white/10 rounded-xl p-3">
-                <span className="text-[10px] uppercase font-bold text-slate-400 block mb-0.5">Additional Expenses</span>
-                <span className="text-base font-bold text-sky-400">+{currencySymbol}{formatCurrency(totalAdditionalExpenses)}</span>
-                <span className="text-[10px] text-slate-400 block mt-0.5">{additionalExpenses.length} approved item(s)</span>
+                <span className="text-[10px] uppercase font-bold text-slate-400 block mb-0.5">Expense Claims & Fuel</span>
+                <span className="text-base font-bold font-mono text-sky-400">
+                  +{currencySymbol}{formatCurrency(totalExpenseReimbursements + totalAdditionalExpenses)}
+                </span>
+                <span className="text-[10px] text-slate-400 block mt-0.5">
+                  {selectedExpenseClaims.length} claim(s) + {additionalExpenses.length} line(s)
+                </span>
               </div>
 
               <div className="bg-white/5 border border-white/10 rounded-xl p-3">
-                <span className="text-[10px] uppercase font-bold text-slate-400 block mb-0.5">Total Deductions</span>
-                <span className="text-base font-bold text-rose-400">-{currencySymbol}{formatCurrency(totalDeductions)}</span>
-                <span className="text-[10px] text-slate-400 block mt-0.5">{deductions.length} deduction(s)</span>
+                <span className="text-[10px] uppercase font-bold text-slate-400 block mb-0.5">Deductions & TDS</span>
+                <span className="text-base font-bold font-mono text-rose-400">-{currencySymbol}{formatCurrency(totalDeductions)}</span>
+                <span className="text-[10px] text-slate-400 block mt-0.5">
+                  Lines {currencySymbol}{formatCurrency(customDeductionsTotal)} · TDS {currencySymbol}{formatCurrency(numTds)}
+                </span>
               </div>
             </div>
 
@@ -1543,9 +2050,9 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-slate-700/60 bg-black/20 -mx-4 -mb-4 p-4 rounded-b-2xl">
               <div>
                 <span className="text-[11px] text-slate-300 block">
-                  Gross Earnings = Base ({currencySymbol}{formatCurrency(fixedBaseSalary)}) + Overtime ({currencySymbol}{formatCurrency(effectiveOvertimeSalary)}) + Expenses ({currencySymbol}{formatCurrency(totalAdditionalExpenses)})
+                  Gross = Base ({currencySymbol}{formatCurrency(fixedBaseSalary)}) + OT/Allow ({currencySymbol}{formatCurrency(effectiveOvertimeSalary + numAllowances)}) + Claims/Reimb ({currencySymbol}{formatCurrency(totalExpenseReimbursements + totalAdditionalExpenses)})
                 </span>
-                <span className="text-xs font-bold text-amber-200">
+                <span className="text-xs font-bold text-amber-200 font-mono">
                   Gross Earnings: {currencySymbol}{formatCurrency(grossEarnings)}
                 </span>
               </div>
@@ -1554,7 +2061,7 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
                 <span className="text-[10px] uppercase tracking-wider font-bold text-emerald-400 block">
                   Net Pay Payable (Gross - Deductions)
                 </span>
-                <span className="text-2xl font-black text-emerald-400 tracking-tight">
+                <span className="text-2xl font-black font-mono text-emerald-400 tracking-tight">
                   {currencySymbol}{formatCurrency(netPay)}
                 </span>
               </div>
@@ -1562,18 +2069,24 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
           </div>
 
           {/* Section 7: Payment Details & Status */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5 pt-1">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5 pt-1">
             <div>
               <label className="block text-[11px] font-bold text-slate-700 mb-1">
                 Payslip Status
               </label>
               <select
                 value={status}
-                onChange={e => setStatus(e.target.value as Payslip['status'])}
+                onChange={e => {
+                  const next = e.target.value as Payslip['status'];
+                  setStatus(next);
+                  if (next === 'PAID' && !bankAccountId && bankAccounts[0]?.id) {
+                    setBankAccountId(bankAccounts[0].id);
+                  }
+                }}
                 className="w-full text-xs font-semibold border border-slate-200 rounded-xl p-2.5 bg-white focus:ring-2 focus:ring-amber-500"
               >
                 <option value="GENERATED">GENERATED (Approved, Ready to Disburse)</option>
-                <option value="PAID">PAID (Disbursed via Bank Transfer)</option>
+                <option value="PAID">PAID (Disbursed & Post Ledger)</option>
                 <option value="DRAFT">DRAFT (Under Review)</option>
               </select>
             </div>
@@ -1591,6 +2104,25 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
                 <option value="UPI">UPI Direct Corporate</option>
                 <option value="Cheque">Company Account Payee Cheque</option>
                 <option value="Cash">Cash Voucher</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-bold text-slate-700 mb-1 flex items-center gap-1">
+                <Landmark className="w-3 h-3 text-slate-500" />
+                <span>Bank / Cash Account {status === 'PAID' ? '*' : '(If Paid)'}</span>
+              </label>
+              <select
+                value={bankAccountId}
+                onChange={e => setBankAccountId(e.target.value)}
+                className="w-full text-xs font-semibold border border-slate-200 rounded-xl p-2.5 bg-white focus:ring-2 focus:ring-amber-500"
+              >
+                <option value="">Select Bank / Cash Register</option>
+                {bankAccounts.map(b => (
+                  <option key={b.id} value={b.id}>
+                    {b.accountName} ({b.bankName})
+                  </option>
+                ))}
               </select>
             </div>
 
@@ -1666,6 +2198,80 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
               >
                 Close
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Expense Claim Bill Preview Modal */}
+      {claimPreviewState.isOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-60 flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-xs"
+        >
+          <div className="bg-white rounded-2xl max-w-2xl w-full overflow-hidden shadow-2xl border border-slate-200 flex flex-col max-h-[90vh]">
+            <div className="flex items-center justify-between px-4 py-3 border-b border-slate-200 bg-slate-50">
+              <div>
+                <h4 className="text-xs font-bold text-slate-900">
+                  Claim Bill Preview · {claimPreviewState.claimNumber}
+                </h4>
+                <p className="text-[11px] text-slate-500 font-mono">
+                  {claimPreviewState.attachments[claimPreviewState.activeIndex]?.fileName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleCloseClaimAttachments}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-200 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            {claimPreviewState.attachments.length > 1 && (
+              <div className="px-4 py-2 border-b border-slate-200 flex items-center gap-1.5 overflow-x-auto bg-slate-50">
+                {claimPreviewState.attachments.map((att, idx) => (
+                  <button
+                    key={att.id}
+                    type="button"
+                    onClick={() => {
+                      setClaimPreviewState(prev => ({ ...prev, activeIndex: idx }));
+                      void loadClaimAttachmentPreview(att);
+                    }}
+                    className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                      idx === claimPreviewState.activeIndex
+                        ? 'bg-amber-500 text-white'
+                        : 'bg-white border border-slate-200 text-slate-700'
+                    }`}
+                  >
+                    {att.fileName}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className="p-4 flex items-center justify-center bg-slate-100 flex-1 overflow-auto min-h-[300px]">
+              {claimPreviewState.loading ? (
+                <div className="flex items-center gap-2 text-xs text-slate-600">
+                  <Loader2 className="w-4 h-4 animate-spin text-amber-600" />
+                  <span>Loading bill...</span>
+                </div>
+              ) : claimPreviewState.error ? (
+                <p className="text-xs text-rose-700">{claimPreviewState.error}</p>
+              ) : claimPreviewState.blobUrl ? (
+                claimPreviewState.mimeType.toLowerCase().includes('pdf') ||
+                claimPreviewState.attachments[claimPreviewState.activeIndex]?.fileName?.toLowerCase().endsWith('.pdf') ? (
+                  <iframe
+                    src={claimPreviewState.blobUrl}
+                    title="Claim PDF"
+                    className="w-full h-[60vh] rounded border border-slate-200 bg-white"
+                  />
+                ) : (
+                  <img
+                    src={claimPreviewState.blobUrl}
+                    alt="Claim Bill"
+                    className="max-w-full max-h-[60vh] object-contain rounded border border-slate-200 bg-white"
+                  />
+                )
+              ) : null}
             </div>
           </div>
         </div>

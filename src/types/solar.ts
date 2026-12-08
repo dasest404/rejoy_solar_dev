@@ -442,6 +442,39 @@ export interface PaymentRecord {
   updatedAt?: string;
 }
 
+export interface ExpenseClaimAttachment {
+  id: string;
+  expenseId?: string;
+  fileName: string;
+  fileUrl: string;
+  mimeType: string;
+  fileSize: number;
+  uploadedAt: string;
+  uploadedBy?: string;
+}
+
+export interface ExpenseApprovalHistoryEntry {
+  action: 'SUBMITTED' | 'RESUBMITTED' | 'UPDATED' | 'APPROVED' | 'REJECTED' | 'PAID' | 'LINKED_PAYROLL' | 'UNLINKED_PAYROLL' | string;
+  actorId?: string;
+  actorName: string;
+  actorRole?: string;
+  timestamp: string;
+  remarks?: string;
+  settlementMethod?: string;
+  journalEntryId?: string;
+}
+
+export interface PayslipExpenseReimbursementItem {
+  claimId: string;
+  expenseNumber: string;
+  expenseDate: string;
+  category: string;
+  description: string;
+  amount: number;
+  attachmentCount?: number;
+  approvalJournalEntryId?: string;
+}
+
 export interface ExpenseRecord {
   id: string;
   expenseNumber: string;
@@ -458,12 +491,16 @@ export interface ExpenseRecord {
   netPayable?: number;
   date: string;
   expenseDate?: string;
+  payrollMonth?: string; // YYYY-MM normalized from expenseDate
   paymentMode: string;
   referenceNo: string;
+  description?: string;
   notes: string;
   receiptUrl?: string;
+  attachments?: ExpenseClaimAttachment[];
   approvedBy?: string;
   expenseType?: 'DIRECT_EXPENSE' | 'REIMBURSEMENT' | string;
+  isEmployeeClaim?: boolean;
   status?: 'DRAFT' | 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | 'PAID' | string;
   employeeId?: string;
   employeeName?: string;
@@ -472,8 +509,18 @@ export interface ExpenseRecord {
   bankAccountId?: string;
   expenseAccountId?: string;
   journalEntryId?: string;
+  approvalJournalEntryId?: string;
+  submittedBy?: string;
+  submittedAt?: string;
+  reviewedBy?: string;
+  reviewedAt?: string;
   approvedAt?: string;
   rejectionReason?: string;
+  approvalHistory?: ExpenseApprovalHistoryEntry[];
+  settlementMethod?: 'NONE' | 'PAYROLL' | 'SEPARATE_PAYMENT' | string;
+  payslipId?: string;
+  payslipNumber?: string;
+  reimbursedInPayrollAt?: string;
   paidAt?: string;
   paidBy?: string;
   tallySyncStatus: 'NOT SYNCED' | 'SYNCING' | 'SYNCED' | 'FAILED';
@@ -615,12 +662,15 @@ export interface AdditionalExpenseItem {
   id: string;
   description: string;
   amount: number;
+  claimId?: string;
+  expenseNumber?: string;
 }
 
 export interface DeductionItem {
   id: string;
   description: string;
   amount: number;
+  isTds?: boolean;
 }
 
 export interface Payslip {
@@ -632,32 +682,40 @@ export interface Payslip {
   department: string;
   designation: string;
   month: string; // e.g. "September 2026"
+  year?: number;
   generatedDate: string;
   
   // Fixed earnings (pre-filled from employee record, read-only)
   baseSalary: number;
   
-  // Variable earnings
+  // Variable earnings & allowances
   overtimeType: 'CALCULATED' | 'DIRECT';
   overtimeHours?: number;
   overtimeRatePerHour?: number;
   overtimeAmount: number;
+  allowancesAmount?: number;
   
+  // Approved employee expense reimbursements & manual additional expenses
+  expenseReimbursements?: PayslipExpenseReimbursementItem[];
+  totalExpenseReimbursements?: number;
   additionalExpenses: AdditionalExpenseItem[];
   totalAdditionalExpenses: number;
   
-  // Deductions
+  // Deductions & TDS
   deductions: DeductionItem[];
+  tdsAmount?: number;
   totalDeductions: number;
   
   // Calculations
-  grossEarnings: number; // baseSalary + overtimeAmount + totalAdditionalExpenses
+  grossEarnings: number; // baseSalary + overtimeAmount + allowancesAmount + totalAdditionalExpenses + totalExpenseReimbursements
   netPay: number; // grossEarnings - totalDeductions
   
   status: 'DRAFT' | 'GENERATED' | 'PAID';
   paymentDate?: string;
   paymentMode?: 'NEFT/RTGS Bank Transfer' | 'Cheque' | 'Cash' | 'UPI';
+  bankAccountId?: string;
   bankReferenceNo?: string;
+  journalEntryId?: string;
   notes?: string;
 }
 
