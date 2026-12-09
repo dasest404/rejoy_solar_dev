@@ -11399,10 +11399,89 @@ class MySqlDatabaseManager {
     };
   }
 
-  public async getAttendance(options?: { summaryOnly?: boolean }): Promise<any[]> {
-    if (!this.isConnected) return this.getFallbackItems('attendance');
+  public buildRestrictedAttendanceSql(
+    restrictedEmployee: {
+      employeeId: string;
+      aliasIds: string[];
+      employeeEmail?: string;
+    },
+    tableAlias = 'a',
+    joinedEmpAlias = 'e'
+  ): { sql: string; params: any[] } {
+    const ids = Array.from(
+      new Set(
+        [restrictedEmployee.employeeId, ...(restrictedEmployee.aliasIds || [])]
+          .map(v => String(v || '').trim())
+          .filter(Boolean)
+      )
+    );
+    const emailLower = String(restrictedEmployee.employeeEmail || '').trim().toLowerCase();
+    const parts: string[] = [];
+    const params: any[] = [];
+    if (ids.length > 0) {
+      const ph = ids.map(() => '?').join(', ');
+      parts.push(`${tableAlias}.\`employee_id\` IN (${ph})`);
+      params.push(...ids);
+      parts.push(`${tableAlias}.\`auth_uid\` IN (${ph})`);
+      params.push(...ids);
+      parts.push(`(${tableAlias}.\`employee_code\` != '' AND ${tableAlias}.\`employee_code\` IN (${ph}))`);
+      params.push(...ids);
+      if (joinedEmpAlias) {
+        parts.push(`(${joinedEmpAlias}.\`employee_code\` != '' AND ${joinedEmpAlias}.\`employee_code\` IN (${ph}))`);
+        params.push(...ids);
+      }
+    }
+    if (emailLower) {
+      parts.push(`(${tableAlias}.\`employee_email\` != '' AND LOWER(${tableAlias}.\`employee_email\`) = ?)`);
+      params.push(emailLower);
+      if (joinedEmpAlias) {
+        parts.push(`(${joinedEmpAlias}.\`email\` != '' AND LOWER(${joinedEmpAlias}.\`email\`) = ?)`);
+        params.push(emailLower);
+      }
+    }
+    if (parts.length === 0) {
+      return { sql: '1 = 0', params: [] };
+    }
+    return { sql: `(${parts.join(' OR ')})`, params };
+  }
+
+  public attendanceRecordMatchesCanonical(
+    record: any,
+    canonical: { employeeId: string; aliasIds: string[]; employeeEmail?: string }
+  ): boolean {
+    if (!record) return false;
+    const aliasSet = new Set(
+      [canonical.employeeId, ...(canonical.aliasIds || [])].map(v => String(v || '').trim()).filter(Boolean)
+    );
+    const recIds = [record.employeeId, record.employee_id, record.authUid, record.auth_uid, record.employeeCode, record.employee_code]
+      .map(v => String(v || '').trim())
+      .filter(Boolean);
+    if (recIds.some(id => aliasSet.has(id))) return true;
+    const canonEmail = String(canonical.employeeEmail || '').trim().toLowerCase();
+    const recEmail = String(record.employeeEmail || record.employee_email || '').trim().toLowerCase();
+    if (canonEmail && recEmail && canonEmail === recEmail) return true;
+    return false;
+  }
+
+  public async getAttendance(options?: {
+    summaryOnly?: boolean;
+    restrictedEmployee?: { employeeId: string; aliasIds: string[]; employeeEmail?: string };
+  }): Promise<any[]> {
+    if (!this.isConnected) {
+      const fb = this.getFallbackItems('attendance');
+      return options?.restrictedEmployee
+        ? fb.filter(r => this.attendanceRecordMatchesCanonical(r, options.restrictedEmployee!))
+        : fb;
+    }
     this.assertDbConnected();
     const empTbl = await this.getEmployeeTableName();
+    let whereSql = '';
+    let whereParams: any[] = [];
+    if (options?.restrictedEmployee) {
+      const cond = this.buildRestrictedAttendanceSql(options.restrictedEmployee, 'a', 'e');
+      whereSql = `WHERE ${cond.sql}`;
+      whereParams = cond.params;
+    }
     const [rows] = await this.pool!.query(
       `SELECT a.\`id\`, a.\`employee_id\`, a.\`employee_name\`, a.\`auth_uid\`, a.\`employee_code\`, a.\`employee_email\`,
               a.\`attendance_date\`, a.\`check_in_time\`, a.\`check_out_time\`,
@@ -11417,16 +11496,27 @@ class MySqlDatabaseManager {
               e.\`employee_code\` AS \`emp_code_master\`, e.\`phone\` AS \`emp_phone\`, e.\`is_field_worker\` AS \`emp_is_field_worker\`
        FROM \`solar_attendance\` a
        LEFT JOIN \`${empTbl}\` e ON e.\`id\` = a.\`employee_id\`
-       ORDER BY a.\`attendance_date\` DESC, a.\`check_in_time\` DESC`
+       ${whereSql}
+       ORDER BY a.\`attendance_date\` DESC, a.\`check_in_time\` DESC`,
+      whereParams
     );
     const mapped = (rows as any[]).map(r => this.mapAttendanceRow(r, options));
-    if (!options?.summaryOnly) {
+    if (!options?.summaryOnly && !options?.restrictedEmployee) {
       this.setFallbackItems('attendance', mapped);
     }
     return mapped;
   }
 
-  public async getAttendanceFilterOptions(): Promise<{
+  public async getAttendanceFilterOptions(restrictedEmployee?: {
+    employeeId: string;
+    authUid?: string;
+    employeeCode?: string;
+    employeeEmail?: string;
+    employeeName?: string;
+    department?: string;
+    designation?: string;
+    aliasIds: string[];
+  }): Promise<{
     employees: Array<{
       id: string;
       employeeCode: string;
@@ -11440,6 +11530,66 @@ class MySqlDatabaseManager {
   }> {
     this.assertDbConnected();
     const empTbl = await this.getEmployeeTableName();
+    if (restrictedEmployee) {
+      const ids = Array.from(
+        new Set(
+          [restrictedEmployee.employeeId, ...(restrictedEmployee.aliasIds || [])]
+            .map(v => String(v || '').trim())
+            .filter(Boolean)
+        )
+      );
+      const emailLower = String(restrictedEmployee.employeeEmail || '').trim().toLowerCase();
+      let found: any = null;
+      if (ids.length > 0 || emailLower) {
+        const ph = ids.length > 0 ? ids.map(() => '?').join(', ') : '';
+        const whereParts: string[] = [];
+        const params: any[] = [];
+        if (ph) {
+          whereParts.push(`\`id\` IN (${ph})`);
+          params.push(...ids);
+          whereParts.push(`(\`employee_code\` != '' AND \`employee_code\` IN (${ph}))`);
+          params.push(...ids);
+        }
+        if (emailLower) {
+          whereParts.push(`(\`email\` != '' AND LOWER(\`email\`) = ?)`);
+          params.push(emailLower);
+        }
+        try {
+          const [rows]: any = await this.pool!.query(
+            `SELECT \`id\`, \`employee_code\`, \`name\`, \`department\`, \`designation\`, \`current_site_location\`, \`is_field_worker\`
+             FROM \`${empTbl}\`
+             WHERE ${whereParts.join(' OR ')}
+             LIMIT 1`,
+            params
+          );
+          if (Array.isArray(rows) && rows.length > 0) found = rows[0];
+        } catch {}
+      }
+      const selfOption = found
+        ? {
+            id: String(found.id),
+            employeeCode: String(found.employee_code || found.id || ''),
+            name: String(found.name || restrictedEmployee.employeeName || 'Employee'),
+            department: String(found.department || restrictedEmployee.department || 'Operations'),
+            designation: String(found.designation || restrictedEmployee.designation || ''),
+            currentSiteLocation: String(found.current_site_location || ''),
+            isFieldWorker: Boolean(found.is_field_worker)
+          }
+        : {
+            id: String(restrictedEmployee.employeeId || ''),
+            employeeCode: String(restrictedEmployee.employeeCode || restrictedEmployee.employeeId || ''),
+            name: String(restrictedEmployee.employeeName || 'Employee'),
+            department: String(restrictedEmployee.department || 'Operations'),
+            designation: String(restrictedEmployee.designation || ''),
+            currentSiteLocation: '',
+            isFieldWorker: true
+          };
+      return {
+        employees: [selfOption],
+        departments: selfOption.department ? [selfOption.department] : []
+      };
+    }
+
     const [rows]: any = await this.pool!.query(
       `SELECT \`id\`, \`employee_code\`, \`name\`, \`department\`, \`designation\`, \`current_site_location\`, \`is_field_worker\`
        FROM \`${empTbl}\`
@@ -11502,6 +11652,12 @@ class MySqlDatabaseManager {
     sortDir?: string;
     page?: number;
     limit?: number;
+    restrictedEmployee?: {
+      employeeId: string;
+      aliasIds: string[];
+      employeeEmail?: string;
+      department?: string;
+    };
   } = {}): Promise<{
     items: any[];
     pagination: {
@@ -11550,8 +11706,9 @@ class MySqlDatabaseManager {
       ? String(query.dateTo).trim()
       : '';
 
-    const employeeId = String(query.employeeId || '').trim();
-    const department = String(query.department || '').trim();
+    const restrictedEmp = query.restrictedEmployee;
+    const employeeId = restrictedEmp ? restrictedEmp.employeeId : String(query.employeeId || '').trim();
+    const department = restrictedEmp ? (restrictedEmp.department || 'ALL') : String(query.department || '').trim();
     const status = String(query.status || '').trim().toUpperCase();
     const search = String(query.search || '').trim();
 
@@ -11575,6 +11732,12 @@ class MySqlDatabaseManager {
     const whereParts: string[] = [];
     const params: any[] = [];
 
+    if (restrictedEmp) {
+      const restrictedCond = this.buildRestrictedAttendanceSql(restrictedEmp, 'a', 'e');
+      whereParts.push(restrictedCond.sql);
+      params.push(...restrictedCond.params);
+    }
+
     if (!isAllDates) {
       whereParts.push('a.`attendance_date` = ?');
       params.push(selectedDate);
@@ -11589,12 +11752,12 @@ class MySqlDatabaseManager {
       }
     }
 
-    if (employeeId && employeeId !== 'ALL') {
+    if (!restrictedEmp && employeeId && employeeId !== 'ALL') {
       whereParts.push('(a.`employee_id` = ? OR a.`auth_uid` = ? OR (a.`employee_code` != \'\' AND a.`employee_code` = ?))');
       params.push(employeeId, employeeId, employeeId);
     }
 
-    if (department && department !== 'ALL') {
+    if (!restrictedEmp && department && department !== 'ALL') {
       whereParts.push('LOWER(COALESCE(e.`department`, \'\')) = ?');
       params.push(department.toLowerCase());
     }
@@ -11668,12 +11831,18 @@ class MySqlDatabaseManager {
       ${whereClause}
     `;
 
-    const latestDateSql = 'SELECT MAX(`attendance_date`) AS latestDate FROM `solar_attendance`';
+    let latestDateSql = 'SELECT MAX(a.`attendance_date`) AS latestDate FROM `solar_attendance` a';
+    let latestDateParams: any[] = [];
+    if (restrictedEmp) {
+      const latestCond = this.buildRestrictedAttendanceSql(restrictedEmp, 'a', 'e');
+      latestDateSql = `SELECT MAX(a.\`attendance_date\`) AS latestDate ${joinSql} WHERE ${latestCond.sql}`;
+      latestDateParams = latestCond.params;
+    }
 
     const [[dataRows], [summaryRows], [latestRows]]: any = await Promise.all([
       this.pool!.query(dataSql, [...params, limit, offset]),
       this.pool!.query(summarySql, params),
-      this.pool!.query(latestDateSql)
+      this.pool!.query(latestDateSql, latestDateParams)
     ]);
 
     const sRow = Array.isArray(summaryRows) && summaryRows[0] ? summaryRows[0] : {};
@@ -11843,9 +12012,29 @@ class MySqlDatabaseManager {
     const fuelApprovedAtCol = fuelExpense?.approvedAt || null;
     const fuelRejectionReasonCol = fuelExpense?.rejectionReason || (fuelStatusCol === 'REJECTED' ? (fuelExpense?.approvalNotes || null) : null);
 
-    const authUidCol = String(item.authUid || item.auth_uid || existingRow?.auth_uid || '').trim();
-    const empCodeCol = String(item.employeeCode || item.employee_code || existingRow?.employee_code || '').trim();
-    const empEmailCol = String(item.employeeEmail || item.employee_email || existingRow?.employee_email || '').trim();
+    let authUidCol = String(item.authUid || item.auth_uid || existingRow?.auth_uid || '').trim();
+    let empCodeCol = String(item.employeeCode || item.employee_code || existingRow?.employee_code || '').trim();
+    let empEmailCol = String(item.employeeEmail || item.employee_email || existingRow?.employee_email || '').trim();
+    let resolvedEmpIdCol = String(item.employeeId || existingRow?.employee_id || '').trim();
+    let resolvedEmpNameCol = String(item.employeeName || existingRow?.employee_name || '').trim();
+    if (resolvedEmpIdCol && (!authUidCol || !empCodeCol || !empEmailCol || !resolvedEmpNameCol)) {
+      try {
+        const empTbl = await this.getEmployeeTableName();
+        const [eRows]: any = await this.pool!.query(
+          `SELECT \`id\`, \`auth_uid\`, \`employee_code\`, \`email\`, \`name\` FROM \`${empTbl}\`
+           WHERE \`id\` = ? OR \`auth_uid\` = ? OR (\`employee_code\` != '' AND \`employee_code\` = ?) LIMIT 1`,
+          [resolvedEmpIdCol, resolvedEmpIdCol, resolvedEmpIdCol]
+        );
+        if (Array.isArray(eRows) && eRows.length > 0) {
+          const er = eRows[0];
+          resolvedEmpIdCol = String(er.id || resolvedEmpIdCol);
+          if (!authUidCol && er.auth_uid) authUidCol = String(er.auth_uid).trim();
+          if (!empCodeCol && er.employee_code) empCodeCol = String(er.employee_code).trim();
+          if (!empEmailCol && er.email) empEmailCol = String(er.email).trim();
+          if (!resolvedEmpNameCol && er.name) resolvedEmpNameCol = String(er.name).trim();
+        }
+      } catch {}
+    }
     const siteLocCol = String(item.siteLocation || item.site_location || existingRow?.site_location || (typeof inGpsObj === 'object' ? inGpsObj?.locationName : '') || '').trim();
     const totalHoursCol = item.totalHours !== undefined ? Number(item.totalHours) || 0 : (Number(existingRow?.total_hours) || 0);
     const totalDurationTextCol = String(item.totalDurationText || item.total_duration_text || existingRow?.total_duration_text || '').trim();
@@ -11901,8 +12090,8 @@ class MySqlDatabaseManager {
     `;
     await this.pool!.query(sql, [
       item.id,
-      item.employeeId || '',
-      item.employeeName || 'Employee',
+      resolvedEmpIdCol,
+      resolvedEmpNameCol || 'Employee',
       authUidCol,
       empCodeCol,
       empEmailCol,
@@ -11935,6 +12124,8 @@ class MySqlDatabaseManager {
 
     const normalized = {
       ...item,
+      employeeId: resolvedEmpIdCol,
+      employeeName: resolvedEmpNameCol || 'Employee',
       date: attDate,
       attendanceDate: attDate,
       authUid: authUidCol || undefined,
@@ -12226,7 +12417,7 @@ class MySqlDatabaseManager {
     };
   }
 
-  private async resolveCanonicalAttendanceEmployee(actor: any, connOrPool?: any): Promise<{
+  public async resolveCanonicalAttendanceEmployee(actor: any, connOrPool?: any): Promise<{
     employeeId: string;
     authUid: string;
     employeeCode: string;
@@ -16905,6 +17096,7 @@ class MySqlDatabaseManager {
       normalizedRole === 'CUSTOMER' ||
       normalizedRole === 'CLIENT';
     const isAdminRole = normalizedRole === 'ADMIN' || normalizedRole === 'SUPER ADMIN';
+    const isAdminOrHrRole = isAdminRole || normalizedRole === 'HR MANAGER';
     const summaryProjects = Boolean(options?.summary);
 
     const ALL_COLLECTIONS = [
@@ -16971,6 +17163,10 @@ class MySqlDatabaseManager {
       isCustomer && Array.from(targetCollections).some(c => CUSTOMER_SCOPED_COLLECTIONS.has(c));
 
     const need = (name: string) => targetCollections.has(name);
+    const restrictedBootAttendanceEmployee =
+      !isCustomer && !isAdminOrHrRole && actor && need('attendance')
+        ? await this.resolveCanonicalAttendanceEmployee(actor)
+        : undefined;
 
     const fetchers: Record<string, () => Promise<any>> = {
       customers: () => this.getCustomers(),
@@ -16987,7 +17183,10 @@ class MySqlDatabaseManager {
       vendor_sales_invoices: () => (isAdminRole ? this.getVendorSalesInvoices() : Promise.resolve([])),
       sales_returns: () => (isCustomer ? Promise.resolve([]) : this.getSalesReturns().catch(() => [])),
       purchase_returns: () => (isCustomer ? Promise.resolve([]) : this.getPurchaseReturns().catch(() => [])),
-      attendance: () => (isCustomer ? Promise.resolve([]) : this.getAttendance({ summaryOnly: summaryProjects })),
+      attendance: () =>
+        isCustomer
+          ? Promise.resolve([])
+          : this.getAttendance({ summaryOnly: summaryProjects, restrictedEmployee: restrictedBootAttendanceEmployee }),
       payslips: () => (isCustomer ? Promise.resolve([]) : this.getPayslips()),
       holidays: () => this.getHolidays(),
       quotations: () => this.getQuotations(),

@@ -42,10 +42,20 @@ interface FilterState {
 // Strict in-memory session cache (never localStorage/sessionStorage) for instant SPA tab switching
 const dailyPageCache = new Map<string, DailyAttendanceResponse>();
 let cachedFilterOptions: AttendanceFilterOptionsResponse | null = null;
+let cachedFilterOptionsUserKey: string | null = null;
 let rememberedFilters: FilterState | null = null;
+let rememberedFiltersUserKey: string | null = null;
 
 export function invalidateDailyAttendanceCache(): void {
   dailyPageCache.clear();
+}
+
+export function resetDailyAttendanceSessionCache(): void {
+  dailyPageCache.clear();
+  cachedFilterOptions = null;
+  cachedFilterOptionsUserKey = null;
+  rememberedFilters = null;
+  rememberedFiltersUserKey = null;
 }
 
 function getLocalTodayYYYYMMDD(): string {
@@ -65,11 +75,18 @@ function getLocalYesterdayYYYYMMDD(): string {
   return `${y}-${m}-${day}`;
 }
 
-function buildCacheKey(filters: FilterState, search: string): string {
+function buildCacheKey(
+  filters: FilterState,
+  search: string,
+  userKey: string,
+  canViewAll: boolean
+): string {
   return JSON.stringify({
+    userKey,
+    canViewAll,
     date: filters.date,
-    employeeId: filters.employeeId,
-    department: filters.department,
+    employeeId: canViewAll ? filters.employeeId : 'SELF',
+    department: canViewAll ? filters.department : 'SELF',
     status: filters.status,
     search: search.trim().toLowerCase(),
     sortBy: filters.sortBy,
@@ -121,8 +138,11 @@ function getAttendanceStatusBadge(status: AttendanceRecord['status']): string {
 
 interface DailyGpsAttendanceTabProps {
   canManageHr: boolean;
+  canViewAllAttendance: boolean;
   canDeleteHr: boolean;
   canApproveFuel: boolean;
+  currentUserId?: string;
+  currentUserName?: string;
   searchTerm: string;
   refreshSignal: number;
   updatingFuelId: string | null;
@@ -136,8 +156,11 @@ interface DailyGpsAttendanceTabProps {
 
 export const DailyGpsAttendanceTab: React.FC<DailyGpsAttendanceTabProps> = ({
   canManageHr,
+  canViewAllAttendance,
   canDeleteHr,
   canApproveFuel,
+  currentUserId,
+  currentUserName,
   searchTerm,
   refreshSignal,
   updatingFuelId,
@@ -150,9 +173,14 @@ export const DailyGpsAttendanceTab: React.FC<DailyGpsAttendanceTabProps> = ({
 }) => {
   const todayStr = useMemo(() => getLocalTodayYYYYMMDD(), []);
   const yesterdayStr = useMemo(() => getLocalYesterdayYYYYMMDD(), []);
+  const sessionUserKey = `${currentUserId || 'anon'}:${canViewAllAttendance ? 'all' : 'self'}`;
 
   const [filters, setFilters] = useState<FilterState>(() => {
-    if (rememberedFilters) return rememberedFilters;
+    if (rememberedFilters && rememberedFiltersUserKey === sessionUserKey) {
+      return canViewAllAttendance
+        ? rememberedFilters
+        : { ...rememberedFilters, employeeId: 'ALL', department: 'ALL' };
+    }
     return {
       date: todayStr,
       employeeId: 'ALL',
@@ -178,15 +206,39 @@ export const DailyGpsAttendanceTab: React.FC<DailyGpsAttendanceTabProps> = ({
     return () => window.clearTimeout(timer);
   }, [searchTerm]);
 
+  const lastSessionUserKeyRef = useRef<string>(sessionUserKey);
+  useEffect(() => {
+    if (lastSessionUserKeyRef.current !== sessionUserKey) {
+      lastSessionUserKeyRef.current = sessionUserKey;
+      resetDailyAttendanceSessionCache();
+      setPageData(null);
+      setIsInitialLoading(true);
+      setFilterOptions({ employees: [], departments: [] });
+      setFilters({
+        date: todayStr,
+        employeeId: 'ALL',
+        department: 'ALL',
+        status: 'ALL',
+        sortBy: 'check_in_time',
+        sortDir: 'DESC',
+        page: 1,
+        limit: 20
+      });
+    }
+  }, [sessionUserKey, todayStr]);
+
   useEffect(() => {
     rememberedFilters = filters;
-  }, [filters]);
+    rememberedFiltersUserKey = sessionUserKey;
+  }, [filters, sessionUserKey]);
 
-  const [filterOptions, setFilterOptions] = useState<AttendanceFilterOptionsResponse>(
-    () => cachedFilterOptions || { employees: [], departments: [] }
+  const [filterOptions, setFilterOptions] = useState<AttendanceFilterOptionsResponse>(() =>
+    cachedFilterOptions && cachedFilterOptionsUserKey === sessionUserKey
+      ? cachedFilterOptions
+      : { employees: [], departments: [] }
   );
 
-  const initialCacheKey = buildCacheKey(filters, debouncedSearch);
+  const initialCacheKey = buildCacheKey(filters, debouncedSearch, sessionUserKey, canViewAllAttendance);
   const [pageData, setPageData] = useState<DailyAttendanceResponse | null>(
     () => dailyPageCache.get(initialCacheKey) || null
   );
@@ -200,9 +252,9 @@ export const DailyGpsAttendanceTab: React.FC<DailyGpsAttendanceTabProps> = ({
   const activeRequestAbortRef = useRef<AbortController | null>(null);
   const lastRefreshSignalRef = useRef<number>(refreshSignal);
 
-  // Fetch lightweight dropdown options once per session
+  // Fetch lightweight dropdown options once per session user
   useEffect(() => {
-    if (cachedFilterOptions) {
+    if (cachedFilterOptions && cachedFilterOptionsUserKey === sessionUserKey) {
       setFilterOptions(cachedFilterOptions);
       return;
     }
@@ -212,6 +264,7 @@ export const DailyGpsAttendanceTab: React.FC<DailyGpsAttendanceTabProps> = ({
       .then(opts => {
         if (!controller.signal.aborted) {
           cachedFilterOptions = opts;
+          cachedFilterOptionsUserKey = sessionUserKey;
           setFilterOptions(opts);
         }
       })
@@ -219,11 +272,11 @@ export const DailyGpsAttendanceTab: React.FC<DailyGpsAttendanceTabProps> = ({
         // Non-blocking: attendance table still works even if filter dropdown list fails
       });
     return () => controller.abort();
-  }, []);
+  }, [sessionUserKey]);
 
   const fetchAttendancePage = useCallback(
     async (opts: { forceNetwork?: boolean } = {}) => {
-      const key = buildCacheKey(filters, debouncedSearch);
+      const key = buildCacheKey(filters, debouncedSearch, sessionUserKey, canViewAllAttendance);
       const cached = !opts.forceNetwork ? dailyPageCache.get(key) : undefined;
 
       if (cached) {
@@ -247,8 +300,8 @@ export const DailyGpsAttendanceTab: React.FC<DailyGpsAttendanceTabProps> = ({
       try {
         const query: DailyAttendanceQuery = {
           date: filters.date,
-          employeeId: filters.employeeId,
-          department: filters.department,
+          employeeId: canViewAllAttendance ? filters.employeeId : undefined,
+          department: canViewAllAttendance ? filters.department : undefined,
           status: filters.status,
           search: debouncedSearch.trim() || undefined,
           sortBy: filters.sortBy,
@@ -273,7 +326,7 @@ export const DailyGpsAttendanceTab: React.FC<DailyGpsAttendanceTabProps> = ({
         }
       }
     },
-    [filters, debouncedSearch, onSummaryCountChange]
+    [filters, debouncedSearch, sessionUserKey, canViewAllAttendance, onSummaryCountChange]
   );
 
   // Fetch when filters/search change, or invalidate & force-fetch on external refreshSignal
@@ -327,8 +380,8 @@ export const DailyGpsAttendanceTab: React.FC<DailyGpsAttendanceTabProps> = ({
 
   const hasCustomFilters =
     filters.date !== todayStr ||
-    filters.employeeId !== 'ALL' ||
-    filters.department !== 'ALL' ||
+    (canViewAllAttendance && filters.employeeId !== 'ALL') ||
+    (canViewAllAttendance && filters.department !== 'ALL') ||
     filters.status !== 'ALL' ||
     Boolean(debouncedSearch.trim());
 
@@ -406,11 +459,17 @@ export const DailyGpsAttendanceTab: React.FC<DailyGpsAttendanceTabProps> = ({
         {/* Card Header + Quick Date Actions */}
         <div className="p-4 bg-slate-50/80 border-b border-slate-200 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div>
-            <span className="text-xs font-bold text-slate-900">GPS & Field Attendance Logs</span>
+            <span className="text-xs font-bold text-slate-900">
+              {canViewAllAttendance ? 'GPS & Field Attendance Logs' : 'My Daily Attendance & GPS Logs'}
+            </span>
             <p className="text-[11px] text-slate-500">
-              {filters.date === 'ALL'
-                ? 'Showing paginated attendance across all dates'
-                : `Showing attendance records for ${filters.date}`}
+              {canViewAllAttendance
+                ? filters.date === 'ALL'
+                  ? 'Showing paginated attendance across all dates'
+                  : `Showing attendance records for ${filters.date}`
+                : filters.date === 'ALL'
+                  ? 'Showing your personal attendance, GPS geotags, and work sessions across all dates'
+                  : `Showing only your personal attendance and GPS records for ${filters.date}`}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -492,45 +551,64 @@ export const DailyGpsAttendanceTab: React.FC<DailyGpsAttendanceTabProps> = ({
             </div>
           </div>
 
-          {/* Employee Filter */}
-          <div>
-            <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-              Employee
-            </label>
-            <select
-              value={filters.employeeId}
-              onChange={e => updateFilter('employeeId', e.target.value)}
-              aria-label="Filter by employee"
-              className="w-full min-h-[44px] sm:min-h-[36px] text-xs px-2.5 py-1.5 border border-slate-200 rounded-xl bg-white text-slate-800 focus:outline-hidden focus:ring-2 focus:ring-amber-500"
-            >
-              <option value="ALL">All Employees ({filterOptions.employees.length})</option>
-              {filterOptions.employees.map(emp => (
-                <option key={emp.id} value={emp.id}>
-                  {emp.name} ({emp.employeeCode})
-                </option>
-              ))}
-            </select>
-          </div>
+          {/* Employee Filter (Admin/HR only) or Personal Scope Indicator */}
+          {canViewAllAttendance ? (
+            <>
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+                  Employee
+                </label>
+                <select
+                  value={filters.employeeId}
+                  onChange={e => updateFilter('employeeId', e.target.value)}
+                  aria-label="Filter by employee"
+                  className="w-full min-h-[44px] sm:min-h-[36px] text-xs px-2.5 py-1.5 border border-slate-200 rounded-xl bg-white text-slate-800 focus:outline-hidden focus:ring-2 focus:ring-amber-500"
+                >
+                  <option value="ALL">All Employees ({filterOptions.employees.length})</option>
+                  {filterOptions.employees.map(emp => (
+                    <option key={emp.id} value={emp.id}>
+                      {emp.name} ({emp.employeeCode})
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-          {/* Department Filter */}
-          <div>
-            <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-              Department
-            </label>
-            <select
-              value={filters.department}
-              onChange={e => updateFilter('department', e.target.value)}
-              aria-label="Filter by department"
-              className="w-full min-h-[44px] sm:min-h-[36px] text-xs px-2.5 py-1.5 border border-slate-200 rounded-xl bg-white text-slate-800 focus:outline-hidden focus:ring-2 focus:ring-amber-500"
-            >
-              <option value="ALL">All Departments</option>
-              {filterOptions.departments.map(dept => (
-                <option key={dept} value={dept}>
-                  {dept}
-                </option>
-              ))}
-            </select>
-          </div>
+              {/* Department Filter */}
+              <div>
+                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+                  Department
+                </label>
+                <select
+                  value={filters.department}
+                  onChange={e => updateFilter('department', e.target.value)}
+                  aria-label="Filter by department"
+                  className="w-full min-h-[44px] sm:min-h-[36px] text-xs px-2.5 py-1.5 border border-slate-200 rounded-xl bg-white text-slate-800 focus:outline-hidden focus:ring-2 focus:ring-amber-500"
+                >
+                  <option value="ALL">All Departments</option>
+                  {filterOptions.departments.map(dept => (
+                    <option key={dept} value={dept}>
+                      {dept}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </>
+          ) : (
+            <div className="sm:col-span-2">
+              <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1">
+                Attendance Scope
+              </label>
+              <div className="w-full min-h-[44px] sm:min-h-[36px] px-3 py-1.5 border border-emerald-200 rounded-xl bg-emerald-50/70 text-emerald-900 text-xs font-semibold flex items-center justify-between gap-2">
+                <span className="truncate">
+                  {filterOptions.employees[0]?.name || currentUserName || 'My Attendance Records'}
+                  {filterOptions.employees[0]?.employeeCode ? ` (${filterOptions.employees[0].employeeCode})` : ''}
+                </span>
+                <span className="text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-md bg-white text-emerald-700 border border-emerald-200 shrink-0">
+                  Personal Only
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* Status Filter */}
           <div>

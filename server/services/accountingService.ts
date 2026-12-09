@@ -4289,7 +4289,25 @@ class AccountingService {
         creditorName = String(data.creditorName).trim().slice(0, 255);
       }
 
-      const employeeName = String(data.employeeName || '').trim();
+      const rawEmployeeId = String(data.employeeId || '').trim();
+      let resolvedEmployeeId = rawEmployeeId;
+      let employeeName = String(data.employeeName || '').trim();
+      if (rawEmployeeId) {
+        try {
+          const resolvedEmp = await this.resolveEmployeeProfileForClaim(conn, actor, rawEmployeeId);
+          resolvedEmployeeId = resolvedEmp.employeeId;
+          employeeName = resolvedEmp.employeeName || employeeName;
+        } catch (empErr: any) {
+          if (existing && String(existing.employee_id || '').trim() === rawEmployeeId) {
+            employeeName = employeeName || String(existing.employee_name || '').trim();
+          } else {
+            throw empErr;
+          }
+        }
+      } else if (requiresEmployee && !existing) {
+        throw createHttpError('Please select an employee for this employee reimbursement.', 400);
+      }
+
       const rawCustomVendor = String(data.vendorName || '').trim();
       const storedVendorName =
         (requiresEmployee && employeeName)
@@ -4300,6 +4318,44 @@ class AccountingService {
         String(data.category ?? '').trim() ||
         String(existing?.category || '').trim() ||
         'General Expense';
+      const resolvedDescription =
+        String(data.description ?? '').trim() ||
+        String(data.notes ?? '').trim() ||
+        String(existing?.description || '').trim() ||
+        resolvedCategory;
+      const resolvedReferenceNo = String(data.referenceNo || '').trim();
+
+      // Prevent duplicate submissions on new expense creation
+      if (!existing && resolvedEmployeeId) {
+        if (resolvedReferenceNo) {
+          const [dupRefRows]: any = await conn.query(
+            `SELECT \`id\`, \`expense_number\` FROM \`solar_expenses\`
+             WHERE \`employee_id\` = ? AND \`reference_no\` = ? AND \`amount\` = ? AND \`status\` != 'REJECTED'
+             LIMIT 1 FOR UPDATE`,
+            [resolvedEmployeeId, resolvedReferenceNo, amount]
+          );
+          if (dupRefRows?.length) {
+            throw createHttpError(
+              `Duplicate submission prevented: Claim ${dupRefRows[0].expense_number} with reference "${resolvedReferenceNo}" and amount ₹${amount.toFixed(2)} already exists.`,
+              409
+            );
+          }
+        }
+        const [dupRecentRows]: any = await conn.query(
+          `SELECT \`id\`, \`expense_number\` FROM \`solar_expenses\`
+           WHERE \`employee_id\` = ? AND \`expense_date\` = ? AND \`category\` = ? AND \`amount\` = ?
+             AND COALESCE(\`description\`, \`notes\`, '') = ?
+             AND \`created_at\` >= (NOW() - INTERVAL 15 SECOND)
+           LIMIT 1 FOR UPDATE`,
+          [resolvedEmployeeId, expDate, resolvedCategory, amount, resolvedDescription]
+        );
+        if (dupRecentRows?.length) {
+          throw createHttpError(
+            `Duplicate submission prevented: An identical reimbursement (${dupRecentRows[0].expense_number}) was just recorded.`,
+            409
+          );
+        }
+      }
 
       // Validate explicit Bank/Cash account (mandatory when recording/editing an actual payment; optional when unpaid/pending)
       const providedBankId =
@@ -4469,10 +4525,14 @@ class AccountingService {
         );
       }
 
+      const payrollMonth = expDate.slice(0, 7);
+      const submittedByVal = String(existing?.submitted_by || '').trim() || actorName;
+      const submittedAtVal = String(existing?.submitted_at || '').trim() || nowIso;
+
       await conn.query(
         `INSERT INTO \`solar_expenses\`
-         (\`id\`, \`expense_number\`, \`project_id\`, \`project_code\`, \`vendor_id\`, \`vendor_name\`, \`creditor_id\`, \`creditor_name\`, \`category\`, \`amount\`, \`tds_percentage\`, \`tds_amount\`, \`net_payable\`, \`expense_date\`, \`payment_mode\`, \`reference_no\`, \`notes\`, \`receipt_url\`, \`approved_by\`, \`approved_at\`, \`expense_type\`, \`is_employee_claim\`, \`status\`, \`employee_id\`, \`employee_name\`, \`gst_amount\`, \`itc_eligible\`, \`bank_account_id\`, \`expense_account_id\`, \`journal_entry_id\`, \`approval_journal_entry_id\`, \`settlement_method\`, \`paid_at\`, \`paid_by\`, \`approval_history_json\`, \`rejection_reason\`, \`tally_sync_status\`)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, '', 'NOT SYNCED')
+         (\`id\`, \`expense_number\`, \`project_id\`, \`project_code\`, \`vendor_id\`, \`vendor_name\`, \`creditor_id\`, \`creditor_name\`, \`category\`, \`amount\`, \`tds_percentage\`, \`tds_amount\`, \`net_payable\`, \`expense_date\`, \`payroll_month\`, \`payment_mode\`, \`reference_no\`, \`description\`, \`notes\`, \`receipt_url\`, \`submitted_by\`, \`submitted_at\`, \`approved_by\`, \`approved_at\`, \`expense_type\`, \`is_employee_claim\`, \`status\`, \`employee_id\`, \`employee_name\`, \`gst_amount\`, \`itc_eligible\`, \`bank_account_id\`, \`expense_account_id\`, \`journal_entry_id\`, \`approval_journal_entry_id\`, \`settlement_method\`, \`paid_at\`, \`paid_by\`, \`approval_history_json\`, \`rejection_reason\`, \`tally_sync_status\`)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, '', 'NOT SYNCED')
          ON DUPLICATE KEY UPDATE
            \`project_id\` = VALUES(\`project_id\`), \`project_code\` = VALUES(\`project_code\`),
            \`vendor_id\` = VALUES(\`vendor_id\`), \`vendor_name\` = VALUES(\`vendor_name\`),
@@ -4480,8 +4540,10 @@ class AccountingService {
            \`category\` = VALUES(\`category\`),
            \`amount\` = VALUES(\`amount\`), \`tds_percentage\` = VALUES(\`tds_percentage\`),
            \`tds_amount\` = VALUES(\`tds_amount\`), \`net_payable\` = VALUES(\`net_payable\`),
-           \`expense_date\` = VALUES(\`expense_date\`), \`payment_mode\` = VALUES(\`payment_mode\`),
-           \`reference_no\` = VALUES(\`reference_no\`), \`notes\` = VALUES(\`notes\`), \`receipt_url\` = VALUES(\`receipt_url\`),
+           \`expense_date\` = VALUES(\`expense_date\`), \`payroll_month\` = VALUES(\`payroll_month\`), \`payment_mode\` = VALUES(\`payment_mode\`),
+           \`reference_no\` = VALUES(\`reference_no\`), \`description\` = VALUES(\`description\`), \`notes\` = VALUES(\`notes\`), \`receipt_url\` = VALUES(\`receipt_url\`),
+           \`submitted_by\` = COALESCE(NULLIF(\`submitted_by\`, ''), VALUES(\`submitted_by\`)),
+           \`submitted_at\` = COALESCE(NULLIF(\`submitted_at\`, ''), VALUES(\`submitted_at\`)),
            \`approved_by\` = VALUES(\`approved_by\`), \`approved_at\` = VALUES(\`approved_at\`),
            \`expense_type\` = VALUES(\`expense_type\`), \`is_employee_claim\` = VALUES(\`is_employee_claim\`), \`status\` = VALUES(\`status\`),
            \`employee_id\` = VALUES(\`employee_id\`), \`employee_name\` = VALUES(\`employee_name\`),
@@ -4494,10 +4556,10 @@ class AccountingService {
           id, expNo, data.projectId || '', data.projectCode || '',
           vendorId, storedVendorName, creditorId, creditorName,
           resolvedCategory, amount, tdsPercentage, tdsAmount, netPayable,
-          expDate, resolvedPaymentMode,
-          data.referenceNo || '', data.notes || '', data.receiptUrl || '',
-          approvedByValue, approvedAtValue,
-          expenseType, isEmployeeClaimFlag, status, data.employeeId || '', employeeName,
+          expDate, payrollMonth, resolvedPaymentMode,
+          resolvedReferenceNo, resolvedDescription, data.notes || '', data.receiptUrl || '',
+          submittedByVal, submittedAtVal, approvedByValue, approvedAtValue,
+          expenseType, isEmployeeClaimFlag, status, resolvedEmployeeId || '', employeeName,
           gstAmount, itcEligible ? 1 : 0, initialBankAccountId, expenseAccountId,
           approvalJournalToPersist, settlementMethod, paidAtValue, paidByValue, JSON.stringify(history)
         ]
@@ -4518,9 +4580,9 @@ class AccountingService {
         let partyType = 'VENDOR';
         let partyId = vendorId;
         let partyName = storedVendorName;
-        if (data.employeeId || (requiresEmployee && employeeName)) {
+        if (resolvedEmployeeId || (requiresEmployee && employeeName)) {
           partyType = 'EMPLOYEE';
-          partyId = String(data.employeeId || '').trim();
+          partyId = resolvedEmployeeId;
           partyName = employeeName || storedVendorName || 'Employee';
         } else if (creditorId && !vendorId) {
           partyType = 'CREDITOR';
@@ -4746,10 +4808,8 @@ class AccountingService {
       const isPrivileged = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'].includes(roleUpper);
       if (!isPrivileged) {
         const callerEmp = await this.resolveEmployeeProfileForClaim(conn, actor);
-        const ownerMatch =
-          (callerEmp.employeeId && String(exp.employee_id || '') === callerEmp.employeeId) ||
-          (actor?.id && String(exp.employee_id || '') === String(actor.id)) ||
-          (callerEmp.employeeCode && String(exp.employee_id || '') === callerEmp.employeeCode);
+        const expEmpId = String(exp.employee_id || '').trim();
+        const ownerMatch = Boolean(expEmpId && callerEmp.aliasIds.includes(expEmpId));
         if (!ownerMatch) {
           throw createHttpError('Access denied: You can only delete your own pending or rejected expense claims.', 403);
         }
@@ -9350,6 +9410,25 @@ class AccountingService {
       const claimMap = new Map<string, any>();
       for (const r of claimRows || []) claimMap.set(String(r.id), r);
 
+      const psEmpAliases = new Set<string>([String(ps.employeeId || '').trim()].filter(Boolean));
+      if (ps.employeeId) {
+        try {
+          let empTbl = 'solar_employee';
+          const [chk]: any = await conn.query("SHOW TABLES LIKE 'solar_employee'");
+          if (!Array.isArray(chk) || chk.length === 0) empTbl = 'solar_employees';
+          const [eRows]: any = await conn.query(
+            `SELECT \`id\`, \`auth_uid\`, \`employee_code\` FROM \`${empTbl}\`
+             WHERE \`id\` = ? OR \`auth_uid\` = ? OR (\`employee_code\` != '' AND \`employee_code\` = ?) LIMIT 1`,
+            [ps.employeeId, ps.employeeId, ps.employeeId]
+          );
+          if (eRows?.[0]) {
+            if (eRows[0].id) psEmpAliases.add(String(eRows[0].id).trim());
+            if (eRows[0].auth_uid) psEmpAliases.add(String(eRows[0].auth_uid).trim());
+            if (eRows[0].employee_code) psEmpAliases.add(String(eRows[0].employee_code).trim());
+          }
+        } catch {}
+      }
+
       for (const cid of requestedIds) {
         const c = claimMap.get(cid);
         if (!c) {
@@ -9370,7 +9449,8 @@ class AccountingService {
         if (st === 'PAID' && existingPsId !== ps.id) {
           throw createHttpError(`Expense claim ${c.expense_number} has already been paid.`, 400);
         }
-        if (String(c.employee_id || '').trim() !== '' && ps.employeeId && String(c.employee_id).trim() !== String(ps.employeeId).trim()) {
+        const claimEmpId = String(c.employee_id || '').trim();
+        if (claimEmpId !== '' && psEmpAliases.size > 0 && !psEmpAliases.has(claimEmpId)) {
           throw createHttpError(`Expense claim ${c.expense_number} belongs to a different employee.`, 400);
         }
 
@@ -9462,11 +9542,13 @@ class AccountingService {
     requestedEmployeeId?: string
   ): Promise<{
     employeeId: string;
+    authUid: string;
     employeeCode: string;
     employeeName: string;
     department: string;
     designation: string;
     email: string;
+    aliasIds: string[];
   }> {
     const roleUpper = String(actor?.role || '').trim().toUpperCase();
     const isPrivileged = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'].includes(roleUpper);
@@ -9478,20 +9560,30 @@ class AccountingService {
       if (!Array.isArray(chk) || chk.length === 0) empTbl = 'solar_employees';
     } catch {}
 
+    const actorId = String(actor?.id || '').trim();
+    const actorEmpId = String(actor?.employeeId || '').trim();
+    const actorEmail = String(actor?.email || '').trim().toLowerCase();
+
     if (reqEmpId && isPrivileged) {
       const [rows]: any = await connOrPool.query(
-        `SELECT * FROM \`${empTbl}\` WHERE \`id\` = ? OR \`employee_code\` = ? LIMIT 1`,
-        [reqEmpId, reqEmpId]
+        `SELECT * FROM \`${empTbl}\` WHERE \`id\` = ? OR \`auth_uid\` = ? OR (\`employee_code\` != '' AND \`employee_code\` = ?) LIMIT 1`,
+        [reqEmpId, reqEmpId, reqEmpId]
       );
       if (Array.isArray(rows) && rows.length > 0) {
         const e = rows[0];
+        const employeeId = String(e.id || '').trim();
+        const authUid = String(e.auth_uid || '').trim();
+        const employeeCode = String(e.employee_code || e.id || '').trim();
+        const aliasIds = Array.from(new Set([employeeId, authUid, employeeCode, reqEmpId].filter(Boolean)));
         return {
-          employeeId: e.id,
-          employeeCode: e.employee_code || e.id,
+          employeeId,
+          authUid,
+          employeeCode,
           employeeName: e.name,
           department: e.department || 'Operations',
           designation: e.designation || '',
-          email: e.email || ''
+          email: e.email || '',
+          aliasIds
         };
       }
       throw createHttpError('Selected employee record was not found.', 400);
@@ -9499,38 +9591,46 @@ class AccountingService {
 
     if (reqEmpId && !isPrivileged) {
       const caller = await this.resolveEmployeeProfileForClaim(connOrPool, actor, undefined);
-      if (reqEmpId !== caller.employeeId && reqEmpId !== caller.employeeCode && reqEmpId !== String(actor?.id || '')) {
+      if (!caller.aliasIds.includes(reqEmpId)) {
         throw createHttpError('Forbidden: You can only submit expense claims for your own account.', 403);
       }
       return caller;
     }
 
-    const actorId = String(actor?.id || '').trim();
-    const actorEmpId = String(actor?.employeeId || '').trim();
-    const actorEmail = String(actor?.email || '').trim().toLowerCase();
     const [empRows]: any = await connOrPool.query(
       `SELECT * FROM \`${empTbl}\` WHERE \`id\` = ? OR \`auth_uid\` = ? OR (\`employee_code\` != '' AND \`employee_code\` = ?) OR (\`email\` != '' AND LOWER(\`email\`) = ?) LIMIT 1`,
       [actorId, actorId, actorEmpId, actorEmail]
     );
     if (Array.isArray(empRows) && empRows.length > 0) {
       const e = empRows[0];
+      const employeeId = String(e.id || '').trim();
+      const authUid = String(e.auth_uid || actorId || '').trim();
+      const employeeCode = String(e.employee_code || e.id || '').trim();
+      const aliasIds = Array.from(new Set([employeeId, authUid, employeeCode, actorId, actorEmpId].filter(Boolean)));
       return {
-        employeeId: e.id,
-        employeeCode: e.employee_code || e.id,
+        employeeId,
+        authUid,
+        employeeCode,
         employeeName: e.name,
         department: e.department || 'Operations',
         designation: e.designation || '',
-        email: e.email || ''
+        email: e.email || actorEmail || '',
+        aliasIds
       };
     }
 
+    const employeeId = actorEmpId || actorId;
+    const employeeCode = actorEmpId || `EMP-${actorId.slice(-4).toUpperCase()}`;
+    const aliasIds = Array.from(new Set([employeeId, employeeCode, actorId, actorEmpId].filter(Boolean)));
     return {
-      employeeId: actorEmpId || actorId,
-      employeeCode: actorEmpId || `EMP-${actorId.slice(-4).toUpperCase()}`,
+      employeeId,
+      authUid: actorId,
+      employeeCode,
       employeeName: String(actor?.name || actor?.email || 'Employee'),
       department: String(actor?.department || 'Operations'),
       designation: String(actor?.designation || actor?.role || ''),
-      email: actorEmail
+      email: actorEmail,
+      aliasIds
     };
   }
 
@@ -9599,33 +9699,62 @@ class AccountingService {
     };
   }
 
-  public async getEmployeeExpenseClaims(pool: mysql.Pool, actor: any) {
+  public async getEmployeeExpenseClaims(
+    pool: mysql.Pool,
+    actor: any,
+    filters?: { scope?: string; status?: string; month?: string; employeeId?: string }
+  ) {
     await this.ensureAccountingSchema(pool);
     const roleUpper = String(actor?.role || '').trim().toUpperCase();
     const canReview = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'].includes(roleUpper);
     const myEmployee = await this.resolveEmployeeProfileForClaim(pool, actor);
-    const myIdVariants = Array.from(
-      new Set([myEmployee.employeeId, myEmployee.employeeCode, String(actor?.id || '').trim(), String(actor?.employeeId || '').trim()].filter(Boolean))
-    );
+    const myIdVariants = Array.from(new Set(myEmployee.aliasIds.filter(Boolean)));
+    const requestedScope = String(filters?.scope || '').trim().toLowerCase();
+    const restrictToSelf = !canReview || requestedScope === 'mine';
+    const filterStatus = String(filters?.status || '').trim().toUpperCase();
+    const filterMonth = String(filters?.month || '').trim();
+    const filterEmployeeId = String(filters?.employeeId || '').trim();
 
-    let rows: any[] = [];
-    if (canReview) {
-      const [resRows]: any = await pool.query(
-        `SELECT * FROM \`solar_expenses\`
-         WHERE \`is_employee_claim\` = 1 OR \`expense_type\` = 'REIMBURSEMENT' OR (\`employee_id\` IS NOT NULL AND \`employee_id\` != '')
-         ORDER BY FIELD(\`status\`, 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'PAID'), \`expense_date\` DESC, \`created_at\` DESC`
-      );
-      rows = resRows || [];
-    } else if (myIdVariants.length > 0) {
-      const ph = myIdVariants.map(() => '?').join(',');
-      const [resRows]: any = await pool.query(
-        `SELECT * FROM \`solar_expenses\`
-         WHERE \`employee_id\` IN (${ph})
-         ORDER BY FIELD(\`status\`, 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'PAID'), \`expense_date\` DESC, \`created_at\` DESC`,
-        myIdVariants
-      );
-      rows = resRows || [];
+    const whereParts: string[] = [];
+    const params: any[] = [];
+
+    if (restrictToSelf) {
+      if (myIdVariants.length === 0) {
+        whereParts.push('1 = 0');
+      } else {
+        const ph = myIdVariants.map(() => '?').join(',');
+        whereParts.push(`\`employee_id\` IN (${ph})`);
+        params.push(...myIdVariants);
+      }
+    } else {
+      whereParts.push(`(\`is_employee_claim\` = 1 OR \`expense_type\` = 'REIMBURSEMENT' OR (\`employee_id\` IS NOT NULL AND \`employee_id\` != ''))`);
+      if (filterEmployeeId && filterEmployeeId !== 'ALL') {
+        const targetProfile = await this.resolveEmployeeProfileForClaim(pool, actor, filterEmployeeId).catch(() => null);
+        const empAliases = targetProfile ? targetProfile.aliasIds : [filterEmployeeId];
+        const ph = empAliases.map(() => '?').join(',');
+        whereParts.push(`\`employee_id\` IN (${ph})`);
+        params.push(...empAliases);
+      }
     }
+
+    if (filterStatus && filterStatus !== 'ALL') {
+      whereParts.push('UPPER(`status`) = ?');
+      params.push(filterStatus);
+    }
+
+    if (filterMonth && /^\d{4}-\d{2}$/.test(filterMonth)) {
+      whereParts.push('(`payroll_month` = ? OR LEFT(`expense_date`, 7) = ?)');
+      params.push(filterMonth, filterMonth);
+    }
+
+    const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+    const [resRows]: any = await pool.query(
+      `SELECT * FROM \`solar_expenses\`
+       ${whereClause}
+       ORDER BY FIELD(\`status\`, 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'PAID'), \`expense_date\` DESC, \`created_at\` DESC`,
+      params
+    );
+    const rows: any[] = resRows || [];
 
     const attachmentsMap = new Map<string, any[]>();
     if (rows.length > 0) {
@@ -9772,7 +9901,8 @@ class AccountingService {
       const isPrivileged = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'].includes(roleUpper);
 
       if (existing) {
-        if (!isPrivileged && String(existing.employee_id || '') !== targetEmp.employeeId && String(existing.employee_id || '') !== String(actor?.id || '')) {
+        const existingEmpId = String(existing.employee_id || '').trim();
+        if (!isPrivileged && (!existingEmpId || !targetEmp.aliasIds.includes(existingEmpId))) {
           throw createHttpError('Forbidden: You can only edit your own expense claims.', 403);
         }
         const curStatus = String(existing.status || '').toUpperCase();
@@ -9781,6 +9911,36 @@ class AccountingService {
         }
         if (!isPrivileged && !['PENDING_APPROVAL', 'REJECTED', 'DRAFT'].includes(curStatus)) {
           throw createHttpError('Approved expense claims cannot be edited by employees.', 400);
+        }
+      } else {
+        const refTrimmed = String(data.referenceNo || '').trim();
+        if (refTrimmed) {
+          const [dupRefRows]: any = await conn.query(
+            `SELECT \`id\`, \`expense_number\` FROM \`solar_expenses\`
+             WHERE \`employee_id\` = ? AND \`reference_no\` = ? AND \`amount\` = ? AND \`status\` != 'REJECTED'
+             LIMIT 1 FOR UPDATE`,
+            [targetEmp.employeeId, refTrimmed, amount]
+          );
+          if (dupRefRows?.length) {
+            throw createHttpError(
+              `Duplicate claim prevented: ${dupRefRows[0].expense_number} with reference "${refTrimmed}" and amount ₹${amount.toFixed(2)} is already submitted.`,
+              409
+            );
+          }
+        }
+        const [dupRecentRows]: any = await conn.query(
+          `SELECT \`id\`, \`expense_number\` FROM \`solar_expenses\`
+           WHERE \`employee_id\` = ? AND \`expense_date\` = ? AND \`category\` = ? AND \`amount\` = ?
+             AND COALESCE(\`description\`, \`notes\`, '') = ?
+             AND \`created_at\` >= (NOW() - INTERVAL 15 SECOND)
+           LIMIT 1 FOR UPDATE`,
+          [targetEmp.employeeId, expDate, category, amount, description]
+        );
+        if (dupRecentRows?.length) {
+          throw createHttpError(
+            `Duplicate submission prevented: Claim ${dupRecentRows[0].expense_number} with identical details was just submitted.`,
+            409
+          );
         }
       }
 
@@ -9965,10 +10125,8 @@ class AccountingService {
     }
 
     const caller = await this.resolveEmployeeProfileForClaim(pool, actor);
-    const ownerMatch =
-      (caller.employeeId && String(exp.employee_id || '') === caller.employeeId) ||
-      (caller.employeeCode && String(exp.employee_id || '') === caller.employeeCode) ||
-      (actor?.id && String(exp.employee_id || '') === String(actor.id));
+    const expEmpId = String(exp.employee_id || '').trim();
+    const ownerMatch = Boolean(expEmpId && caller.aliasIds.includes(expEmpId));
     if (!ownerMatch) {
       throw createHttpError('Forbidden: You do not have permission to access this expense claim.', 403);
     }

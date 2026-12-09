@@ -544,10 +544,17 @@ export const PayslipGeneratorModal: React.FC<PayslipGeneratorModalProps> = ({
     }
 
     const prefix = parsedPeriod.prefix;
+    const empAliasSet = new Set(
+      [currentEmployee.id, (currentEmployee as any).authUid, currentEmployee.employeeCode]
+        .map(v => String(v || '').trim())
+        .filter(Boolean)
+    );
     const empClaims = allExpenseClaims.filter(c => {
       if (!c) return false;
-      if (c.employeeId === currentEmployee.id) return true;
+      const cEmpId = String(c.employeeId || '').trim();
+      if (cEmpId && empAliasSet.has(cEmpId)) return true;
       if (
+        !cEmpId &&
         c.employeeName &&
         currentEmployee.name &&
         c.employeeName.trim().toLowerCase() === currentEmployee.name.trim().toLowerCase()

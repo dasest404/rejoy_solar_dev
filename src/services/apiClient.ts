@@ -3107,12 +3107,28 @@ class ApiClient {
   }
 
   // --- Employee Expense Claims & Approval Workflow ---
-  async getEmployeeExpenseClaims(params: {
+  async getEmployeeExpenseClaimsWorkspace(params: {
     scope?: 'all' | 'mine';
     employeeId?: string;
     status?: string;
     month?: string;
-  } = {}): Promise<any[]> {
+  } = {}): Promise<{
+    canReview: boolean;
+    canPay: boolean;
+    myEmployee: {
+      employeeId: string;
+      authUid?: string;
+      employeeCode?: string;
+      employeeName?: string;
+      department?: string;
+      designation?: string;
+      email?: string;
+      aliasIds?: string[];
+    } | null;
+    claims: any[];
+    summary: any;
+    employeeLedger: any[];
+  }> {
     const qs = new URLSearchParams();
     if (params.scope) qs.set('scope', params.scope);
     if (params.employeeId) qs.set('employeeId', params.employeeId);
@@ -3123,7 +3139,36 @@ class ApiClient {
       headers: this.getAuthHeaders()
     });
     const data = await this.parseJsonResponse(res, 'Failed to fetch employee expense claims');
-    return Array.isArray(data.data) ? data.data : (Array.isArray(data) ? data : []);
+    const payload = data?.data;
+    if (payload && !Array.isArray(payload) && typeof payload === 'object') {
+      return {
+        canReview: Boolean(payload.canReview),
+        canPay: Boolean(payload.canPay),
+        myEmployee: payload.myEmployee || null,
+        claims: Array.isArray(payload.claims) ? payload.claims : [],
+        summary: payload.summary || null,
+        employeeLedger: Array.isArray(payload.employeeLedger) ? payload.employeeLedger : []
+      };
+    }
+    const claimsList = Array.isArray(payload) ? payload : (Array.isArray(data) ? data : []);
+    return {
+      canReview: false,
+      canPay: false,
+      myEmployee: null,
+      claims: claimsList,
+      summary: null,
+      employeeLedger: []
+    };
+  }
+
+  async getEmployeeExpenseClaims(params: {
+    scope?: 'all' | 'mine';
+    employeeId?: string;
+    status?: string;
+    month?: string;
+  } = {}): Promise<any[]> {
+    const workspace = await this.getEmployeeExpenseClaimsWorkspace(params);
+    return workspace.claims;
   }
 
   async saveEmployeeExpenseClaim(payload: any): Promise<any> {

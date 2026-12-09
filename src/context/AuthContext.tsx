@@ -4,6 +4,7 @@ import { storageService } from '../services/storage';
 import { liveLocationService } from '../services/liveLocationService';
 import { apiClient } from '../services/apiClient';
 import { safeStorage, safeSessionStorage } from '../services/safeStorage';
+import { resetDailyAttendanceSessionCache } from '../components/hrms/DailyGpsAttendanceTab';
 
 export interface RoleDefinition {
   role: UserRole;
@@ -283,6 +284,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         assignedProjects: []
       };
 
+      resetDailyAttendanceSessionCache();
       saveUserProfile(authenticatedProfile, data.token);
       void storageService.hydrateCoreBootstrap().catch((syncErr) => {
         console.error('[Auth] Post-login MySQL core bootstrap failed:', syncErr);
@@ -376,6 +378,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       liveLocationService.setTrackingEnabled(false);
       storageService.clearInMemoryData();
+      resetDailyAttendanceSessionCache();
       try {
         await apiClient.logout();
       } catch (e) {

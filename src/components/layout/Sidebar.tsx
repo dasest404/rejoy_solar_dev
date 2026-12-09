@@ -521,7 +521,7 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onCloseMobile }) => {
                   <button
                     onClick={() => {
                       openHrmsTab(
-                        hasPermission('hrms.view') || hasPermission('hrms.manage') ? 'EMPLOYEES' : 'LEAVES'
+                        hasPermission('hrms.view') || hasPermission('hrms.manage') ? 'EMPLOYEES' : 'ATTENDANCE'
                       );
                       onCloseMobile();
                     }}

@@ -15,6 +15,7 @@ import { PayslipViewModal } from '../hrms/PayslipViewModal';
 import { LeaveManagementView } from '../hrms/LeaveManagementView';
 import { EmployeeExpenseClaimsView } from '../hrms/EmployeeExpenseClaimsView';
 import { DailyGpsAttendanceTab, invalidateDailyAttendanceCache } from '../hrms/DailyGpsAttendanceTab';
+import { TodayAttendanceCard } from '../hrms/TodayAttendanceCard';
 import { getCurrentSalaryMonth, getYearGroupedSalaryPeriods } from '../../utils/payrollPeriods';
 import {
   MapPin,
@@ -97,15 +98,23 @@ export const HrmsView: React.FC = () => {
   const { showToast, openImportExportModal, triggerRefresh, refreshTrigger, activeHrmsTab, setActiveHrmsTab } = useApp();
   const { currentUser, hasPermission, isAuthenticated, loading: authLoading } = useAuth();
 
+  const roleUpper = String(currentUser?.role || '').trim().toUpperCase();
+  const currentRoleLower = roleUpper.toLowerCase();
+  const isCustomerUser = currentRoleLower === 'customer' || currentRoleLower === 'client';
   const canManageHr = hasPermission('hrms.manage');
   const canViewDirectory = hasPermission('hrms.view') || canManageHr;
+  const canViewAllAttendance = ['ADMIN', 'SUPER ADMIN', 'HR MANAGER'].includes(roleUpper) || canManageHr;
+  const canAccessPersonalAttendance = Boolean(currentUser && !isCustomerUser);
   const canProcessPayroll = hasPermission('hrms.payroll');
   const canDeleteHr = hasPermission('hrms.delete');
   const canPunchAttendance = hasPermission('hrms.attendance_punch') || canManageHr;
-  const canApplyLeave = hasPermission('hrms.leave_apply') || canManageHr || currentUser?.role !== 'Customer';
+  const canApplyLeave = hasPermission('hrms.leave_apply') || canManageHr || !isCustomerUser;
   const canReviewLeaves = hasPermission('hrms.leave_review') || canManageHr;
-  const canAccessExpenseClaims = Boolean(currentUser && currentUser.role !== 'Customer');
-  const currentRoleLower = String(currentUser?.role || '').trim().toLowerCase();
+  const canAccessExpenseClaims = Boolean(currentUser && !isCustomerUser);
+  const canReviewExpenseClaims =
+    ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'].includes(roleUpper) ||
+    hasPermission('finance.approve') ||
+    canManageHr;
   const canApproveFuel =
     currentRoleLower === 'admin' ||
     currentRoleLower === 'super admin' ||
@@ -116,7 +125,7 @@ export const HrmsView: React.FC = () => {
     'EMPLOYEES' | 'ATTENDANCE' | 'PAYROLL' | 'LEAVES' | 'EXPENSES'
   >(() => {
     if (activeHrmsTab) return activeHrmsTab;
-    return hasPermission('hrms.view') || hasPermission('hrms.manage') ? 'EMPLOYEES' : 'EXPENSES';
+    return hasPermission('hrms.view') || hasPermission('hrms.manage') ? 'EMPLOYEES' : 'ATTENDANCE';
   });
 
   const moduleCollections = useMemo(() => {
@@ -156,6 +165,7 @@ export const HrmsView: React.FC = () => {
   const [localUpdateCounter, setLocalUpdateCounter] = useState(0);
   const [attendanceRefreshSignal, setAttendanceRefreshSignal] = useState(0);
   const [attendanceSummaryCount, setAttendanceSummaryCount] = useState<number | null>(null);
+  const [scopedPendingClaimsCount, setScopedPendingClaimsCount] = useState<number>(0);
   const [attendanceEmployeeOptions, setAttendanceEmployeeOptions] = useState<Employee[]>([]);
   const [leaveApplySignal, setLeaveApplySignal] = useState(0);
   const [expenseSubmitSignal, setExpenseSubmitSignal] = useState(0);
@@ -402,16 +412,28 @@ export const HrmsView: React.FC = () => {
     });
   }, [employeePayrollRows, searchTerm, payrollStatusFilter]);
 
-  // Pending employee expense claims count for tab badge
-  const pendingExpenseClaimsCount = useMemo(() => {
-    const allExpenses = storageService.getExpenses() || [];
-    return allExpenses.filter(
-      e =>
-        e &&
-        (e.isEmployeeClaim || e.expenseType === 'REIMBURSEMENT') &&
-        String(e.status || '').toUpperCase() === 'PENDING_APPROVAL'
-    ).length;
-  }, [refreshTrigger, localUpdateCounter, revision]);
+  // Scoped pending employee expense claims count (strictly personal for non-reviewers)
+  useEffect(() => {
+    if (authLoading || !isAuthenticated || !canAccessExpenseClaims) {
+      setScopedPendingClaimsCount(0);
+      return;
+    }
+    let cancelled = false;
+    apiClient
+      .getEmployeeExpenseClaimsWorkspace({ scope: canReviewExpenseClaims ? 'all' : 'mine' })
+      .then(ws => {
+        if (!cancelled) {
+          const pending = Number(ws?.summary?.pendingCount ?? 0);
+          setScopedPendingClaimsCount(Number.isFinite(pending) ? pending : 0);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [authLoading, isAuthenticated, canAccessExpenseClaims, canReviewExpenseClaims, currentUser?.id, refreshTrigger, localUpdateCounter]);
+
+  const pendingExpenseClaimsCount = scopedPendingClaimsCount;
 
   // Aggregate metrics for selected cycle
   const payrollSummary = useMemo(() => {
@@ -888,15 +910,17 @@ export const HrmsView: React.FC = () => {
             </button>
           )}
 
-          {/* Excel Hub */}
-          <button
-            type="button"
-            onClick={() => openImportExportModal(activeTab === 'ATTENDANCE' ? 'Attendance' : 'Employees')}
-            className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl shadow-2xs transition-colors cursor-pointer"
-          >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-            <span>Excel Hub</span>
-          </button>
+          {/* Excel Hub (Admin / HR Directory Only) */}
+          {(canViewDirectory || canManageHr) && (
+            <button
+              type="button"
+              onClick={() => openImportExportModal(activeTab === 'ATTENDANCE' ? 'Attendance' : 'Employees')}
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl shadow-2xs transition-colors cursor-pointer"
+            >
+              <FileSpreadsheet className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+              <span>Excel Hub</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -914,7 +938,7 @@ export const HrmsView: React.FC = () => {
               Team Directory ({employees.length})
             </button>
           )}
-          {(canPunchAttendance || canViewDirectory) && (
+          {canAccessPersonalAttendance && (
             <button
               type="button"
               onClick={() => setActiveTab('ATTENDANCE')}
@@ -922,7 +946,8 @@ export const HrmsView: React.FC = () => {
                 activeTab === 'ATTENDANCE' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Daily GPS Attendance{attendanceSummaryCount !== null ? ` (${attendanceSummaryCount})` : ''}
+              {canViewAllAttendance ? 'Daily GPS Attendance' : 'My Daily Attendance'}
+              {attendanceSummaryCount !== null ? ` (${attendanceSummaryCount})` : ''}
             </button>
           )}
           {(canProcessPayroll || canManageHr) && (
@@ -1337,30 +1362,44 @@ export const HrmsView: React.FC = () => {
 
       {/* TAB 2: ATTENDANCE */}
       {activeTab === 'ATTENDANCE' && (
-        <DailyGpsAttendanceTab
-          canManageHr={canManageHr}
-          canDeleteHr={canDeleteHr}
-          canApproveFuel={canApproveFuel}
-          searchTerm={searchTerm}
-          refreshSignal={attendanceRefreshSignal}
-          updatingFuelId={updatingFuelId}
-          onOpenAddAttendance={handleOpenAddAttendance}
-          onOpenEditAttendance={handleOpenEditAttendance}
-          onOpenDeleteAttendance={handleOpenDeleteAttendance}
-          onApproveFuel={id => void handleUpdateFuelApproval(id, 'APPROVED')}
-          onOpenRejectFuel={(rec, fuelKm) =>
-            setFuelRejectModal({
-              isOpen: true,
-              attendanceId: rec.id,
-              employeeName: rec.employeeName || 'Employee',
-              date: rec.date,
-              km: fuelKm,
-              reason: '',
-              error: null
-            })
-          }
-          onSummaryCountChange={setAttendanceSummaryCount}
-        />
+        <div className="space-y-4">
+          {!canViewAllAttendance && (
+            <TodayAttendanceCard
+              onPunchSuccess={() => {
+                invalidateDailyAttendanceCache();
+                setAttendanceRefreshSignal(s => s + 1);
+                window.dispatchEvent(new CustomEvent('solarpulse_work_status_changed'));
+              }}
+            />
+          )}
+          <DailyGpsAttendanceTab
+            canManageHr={canManageHr}
+            canViewAllAttendance={canViewAllAttendance}
+            canDeleteHr={canDeleteHr}
+            canApproveFuel={canApproveFuel}
+            currentUserId={currentUser?.id}
+            currentUserName={currentUser?.name}
+            searchTerm={searchTerm}
+            refreshSignal={attendanceRefreshSignal}
+            updatingFuelId={updatingFuelId}
+            onOpenAddAttendance={handleOpenAddAttendance}
+            onOpenEditAttendance={handleOpenEditAttendance}
+            onOpenDeleteAttendance={handleOpenDeleteAttendance}
+            onApproveFuel={id => void handleUpdateFuelApproval(id, 'APPROVED')}
+            onOpenRejectFuel={(rec, fuelKm) =>
+              setFuelRejectModal({
+                isOpen: true,
+                attendanceId: rec.id,
+                employeeName: rec.employeeName || 'Employee',
+                date: rec.date,
+                km: fuelKm,
+                reason: '',
+                error: null
+              })
+            }
+            onSummaryCountChange={setAttendanceSummaryCount}
+          />
+        </div>
       )}
 
       {/* TAB 3: PAYROLL */}
@@ -1853,6 +1892,7 @@ export const HrmsView: React.FC = () => {
         <EmployeeExpenseClaimsView
           employees={employees}
           openSubmitSignal={expenseSubmitSignal}
+          onPendingCountChange={setScopedPendingClaimsCount}
           onClaimsChanged={() => setLocalUpdateCounter(c => c + 1)}
         />
       )}

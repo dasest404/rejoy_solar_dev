@@ -46,6 +46,12 @@ export function isStaffOrAdminUser(user: any): boolean {
   return allowed.includes(role);
 }
 
+export function isAdminOrHrUser(user: any): boolean {
+  if (!user) return false;
+  const roleUpper = String(user.role || '').trim().toUpperCase();
+  return ['ADMIN', 'SUPER ADMIN', 'HR MANAGER'].includes(roleUpper);
+}
+
 async function getCustomerScopeContextNode(user: any): Promise<{ customerIds: Set<string>; projectIds: Set<string>; userId: string }> {
   const userId = String(user?.id || '').trim();
   const actorCustId = String(user?.customerId || user?.linkedEntityId || '').trim();
@@ -500,11 +506,47 @@ apiRouter.post('/sync/push', async (req: Request, res: Response) => {
         });
       }
     } else if (normalizedCollection === 'attendance' || normalizedCollection === 'solar_attendance') {
-      if ((action === 'delete' || req.body.isDelete) && !['Admin', 'Super Admin', 'HR Manager'].includes(user.role)) {
+      if ((action === 'delete' || req.body.isDelete) && !isAdminOrHrUser(user)) {
         return res.status(403).json({
           success: false,
           error: 'Forbidden: Only Administrators or HR Managers can delete attendance records.'
         });
+      }
+      if (!isAdminOrHrUser(user)) {
+        const canonicalAtt = await dbManager.resolveCanonicalAttendanceEmployee(user);
+        const validateAndStampAtt = async (entry: any) => {
+          if (!entry || typeof entry !== 'object') return entry;
+          const reqEmpId = String(entry.employeeId || '').trim();
+          if (reqEmpId && !canonicalAtt.aliasIds.includes(reqEmpId)) {
+            const err: any = new Error('Forbidden: You can only modify your own attendance records.');
+            err.statusCode = 403;
+            throw err;
+          }
+          if (entry.id) {
+            const existingRec = await dbManager.getAttendanceById(String(entry.id));
+            if (existingRec && !dbManager.attendanceRecordMatchesCanonical(existingRec, canonicalAtt)) {
+              const err: any = new Error('Forbidden: You can only modify your own attendance records.');
+              err.statusCode = 403;
+              throw err;
+            }
+          }
+          return {
+            ...entry,
+            employeeId: canonicalAtt.employeeId,
+            employeeName: canonicalAtt.employeeName,
+            authUid: canonicalAtt.authUid,
+            employeeCode: canonicalAtt.employeeCode,
+            employeeEmail: canonicalAtt.employeeEmail
+          };
+        };
+        if (effectiveItem) {
+          effectiveItem = await validateAndStampAtt(effectiveItem);
+        }
+        if (items && Array.isArray(items)) {
+          for (let i = 0; i < items.length; i++) {
+            items[i] = await validateAndStampAtt(items[i]);
+          }
+        }
       }
     }
 
@@ -2265,7 +2307,10 @@ apiRouter.get('/attendance/filter-options', async (req: Request, res: Response) 
     if (isCustomerUser(user)) {
       return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot access attendance records.' });
     }
-    const options = await dbManager.getAttendanceFilterOptions();
+    const restrictedEmployee = isAdminOrHrUser(user)
+      ? undefined
+      : await dbManager.resolveCanonicalAttendanceEmployee(user);
+    const options = await dbManager.getAttendanceFilterOptions(restrictedEmployee);
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, data: options });
   } catch (err: any) {
@@ -2282,18 +2327,26 @@ apiRouter.get('/attendance/daily', async (req: Request, res: Response) => {
     if (isCustomerUser(user)) {
       return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot access attendance records.' });
     }
+    const restrictedEmployee = isAdminOrHrUser(user)
+      ? undefined
+      : await dbManager.resolveCanonicalAttendanceEmployee(user);
     const result = await dbManager.getDailyAttendancePage({
       date: typeof req.query?.date === 'string' ? req.query.date : undefined,
       dateFrom: typeof req.query?.dateFrom === 'string' ? req.query.dateFrom : undefined,
       dateTo: typeof req.query?.dateTo === 'string' ? req.query.dateTo : undefined,
-      employeeId: typeof req.query?.employeeId === 'string' ? req.query.employeeId : undefined,
-      department: typeof req.query?.department === 'string' ? req.query.department : undefined,
+      employeeId: restrictedEmployee
+        ? restrictedEmployee.employeeId
+        : (typeof req.query?.employeeId === 'string' ? req.query.employeeId : undefined),
+      department: restrictedEmployee
+        ? restrictedEmployee.department
+        : (typeof req.query?.department === 'string' ? req.query.department : undefined),
       status: typeof req.query?.status === 'string' ? req.query.status : undefined,
       search: typeof req.query?.search === 'string' ? req.query.search : undefined,
       sortBy: typeof req.query?.sortBy === 'string' ? req.query.sortBy : undefined,
       sortDir: typeof req.query?.sortDir === 'string' ? req.query.sortDir : undefined,
       page: req.query?.page !== undefined ? Number(req.query.page) : undefined,
-      limit: req.query?.limit !== undefined ? Number(req.query.limit) : undefined
+      limit: req.query?.limit !== undefined ? Number(req.query.limit) : undefined,
+      restrictedEmployee
     });
     res.setHeader('Cache-Control', 'no-store');
     res.json({
@@ -2319,6 +2372,9 @@ apiRouter.get('/attendance', async (req: Request, res: Response) => {
     if (isCustomerUser(user)) {
       return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot access attendance records.' });
     }
+    const restrictedEmployee = isAdminOrHrUser(user)
+      ? undefined
+      : await dbManager.resolveCanonicalAttendanceEmployee(user);
     const hasFilterQuery = Boolean(
       req.query?.paginated === '1' ||
       req.query?.date !== undefined ||
@@ -2334,14 +2390,19 @@ apiRouter.get('/attendance', async (req: Request, res: Response) => {
         date: typeof req.query?.date === 'string' ? req.query.date : undefined,
         dateFrom: typeof req.query?.dateFrom === 'string' ? req.query.dateFrom : undefined,
         dateTo: typeof req.query?.dateTo === 'string' ? req.query.dateTo : undefined,
-        employeeId: typeof req.query?.employeeId === 'string' ? req.query.employeeId : undefined,
-        department: typeof req.query?.department === 'string' ? req.query.department : undefined,
+        employeeId: restrictedEmployee
+          ? restrictedEmployee.employeeId
+          : (typeof req.query?.employeeId === 'string' ? req.query.employeeId : undefined),
+        department: restrictedEmployee
+          ? restrictedEmployee.department
+          : (typeof req.query?.department === 'string' ? req.query.department : undefined),
         status: typeof req.query?.status === 'string' ? req.query.status : undefined,
         search: typeof req.query?.search === 'string' ? req.query.search : undefined,
         sortBy: typeof req.query?.sortBy === 'string' ? req.query.sortBy : undefined,
         sortDir: typeof req.query?.sortDir === 'string' ? req.query.sortDir : undefined,
         page: req.query?.page !== undefined ? Number(req.query.page) : undefined,
-        limit: req.query?.limit !== undefined ? Number(req.query.limit) : undefined
+        limit: req.query?.limit !== undefined ? Number(req.query.limit) : undefined,
+        restrictedEmployee
       });
       res.setHeader('Cache-Control', 'no-store');
       return res.json({
@@ -2354,7 +2415,11 @@ apiRouter.get('/attendance', async (req: Request, res: Response) => {
         queryTimeMs: result.queryTimeMs
       });
     }
-    const items = await dbManager.getAttendance({ summaryOnly: req.query?.summary === '1' });
+    const items = await dbManager.getAttendance({
+      summaryOnly: req.query?.summary === '1',
+      restrictedEmployee
+    });
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, count: items.length, data: items });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to fetch attendance');
@@ -2374,6 +2439,12 @@ apiRouter.get('/attendance/:id', async (req: Request, res: Response) => {
     if (!record) {
       return res.status(404).json({ success: false, message: 'Attendance record not found.' });
     }
+    if (!isAdminOrHrUser(user)) {
+      const canonical = await dbManager.resolveCanonicalAttendanceEmployee(user);
+      if (!dbManager.attendanceRecordMatchesCanonical(record, canonical)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: You can only view your own attendance records.' });
+      }
+    }
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, data: record });
   } catch (err: any) {
@@ -2390,8 +2461,29 @@ apiRouter.post('/attendance', async (req: Request, res: Response) => {
     if (isCustomerUser(user)) {
       return res.status(403).json({ success: false, message: 'Access denied: Customers cannot modify attendance.' });
     }
-    const att = { ...req.body, id: req.body.id || `att-${Date.now()}` };
-    const saved = await dbManager.saveAttendance(att);
+    let payload: any = { ...(req.body || {}), id: req.body?.id || `att-${Date.now()}` };
+    if (!isAdminOrHrUser(user)) {
+      const canonical = await dbManager.resolveCanonicalAttendanceEmployee(user);
+      const requestedEmpId = String(payload.employeeId || '').trim();
+      if (requestedEmpId && !canonical.aliasIds.includes(requestedEmpId)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: You can only log attendance for your own account.' });
+      }
+      if (req.body?.id) {
+        const existingRec = await dbManager.getAttendanceById(String(req.body.id));
+        if (existingRec && !dbManager.attendanceRecordMatchesCanonical(existingRec, canonical)) {
+          return res.status(403).json({ success: false, message: 'Forbidden: You can only modify your own attendance records.' });
+        }
+      }
+      payload = {
+        ...payload,
+        employeeId: canonical.employeeId,
+        employeeName: canonical.employeeName,
+        authUid: canonical.authUid,
+        employeeCode: canonical.employeeCode,
+        employeeEmail: canonical.employeeEmail
+      };
+    }
+    const saved = await dbManager.saveAttendance(payload);
     res.status(201).json({ success: true, data: saved });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to save attendance');
@@ -2430,7 +2522,27 @@ apiRouter.put('/attendance/:id', async (req: Request, res: Response) => {
       return res.status(403).json({ success: false, message: 'Access denied: Customers cannot modify attendance.' });
     }
     const { id } = req.params;
-    const saved = await dbManager.saveAttendance({ ...req.body, id });
+    let payload: any = { ...(req.body || {}), id };
+    if (!isAdminOrHrUser(user)) {
+      const canonical = await dbManager.resolveCanonicalAttendanceEmployee(user);
+      const existingRec = await dbManager.getAttendanceById(id);
+      if (existingRec && !dbManager.attendanceRecordMatchesCanonical(existingRec, canonical)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: You can only modify your own attendance records.' });
+      }
+      const requestedEmpId = String(payload.employeeId || '').trim();
+      if (requestedEmpId && !canonical.aliasIds.includes(requestedEmpId)) {
+        return res.status(403).json({ success: false, message: 'Forbidden: You cannot reassign attendance to another employee.' });
+      }
+      payload = {
+        ...payload,
+        employeeId: canonical.employeeId,
+        employeeName: canonical.employeeName,
+        authUid: canonical.authUid,
+        employeeCode: canonical.employeeCode,
+        employeeEmail: canonical.employeeEmail
+      };
+    }
+    const saved = await dbManager.saveAttendance(payload);
     res.json({ success: true, data: saved });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to update attendance');
@@ -5234,7 +5346,13 @@ apiRouter.get('/expense-claims', async (req: Request, res: Response) => {
       return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot access employee expense claims.' });
     }
     const pool = getRequiredPool();
-    const data = await accountingService.getEmployeeExpenseClaims(pool, actor);
+    const data = await accountingService.getEmployeeExpenseClaims(pool, actor, {
+      scope: typeof req.query?.scope === 'string' ? req.query.scope : undefined,
+      status: typeof req.query?.status === 'string' ? req.query.status : undefined,
+      month: typeof req.query?.month === 'string' ? req.query.month : undefined,
+      employeeId: typeof req.query?.employeeId === 'string' ? req.query.employeeId : undefined
+    });
+    res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, data, count: data.claims.length });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to load employee expense claims');

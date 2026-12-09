@@ -74,10 +74,7 @@ export const MobileBottomNav: React.FC = () => {
   };
 
   const isEmployeeFocusedRole = !canAccessModule('finance') && !canAccessModule('sales_purchase');
-  const defaultWorkTab: HrmsTab =
-    hasPermission('hrms.view') || hasPermission('hrms.manage')
-      ? 'ATTENDANCE'
-      : 'LEAVES';
+  const defaultWorkTab: HrmsTab = 'ATTENDANCE';
 
   const candidates: NavCandidate[] = [];
 

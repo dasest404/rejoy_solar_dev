@@ -1797,12 +1797,18 @@ function requireAdminUserPhp($pdo) {
 
 function requireAdminOrHrUserPhp($pdo) {
     $user = requireAuthUserPhp($pdo);
-    if (!in_array($user['role'] ?? '', ['Admin', 'Super Admin', 'HR Manager'], true)) {
+    if (!isAdminOrHrUserPhp($user)) {
         http_response_code(403);
         echo json_encode(['success' => false, 'message' => 'Access denied: Administrator or HR Manager privileges required.']);
         exit;
     }
     return $user;
+}
+
+function isAdminOrHrUserPhp($user) {
+    if (!$user || !is_array($user)) return false;
+    $roleUpper = strtoupper(trim((string)($user['role'] ?? '')));
+    return in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER'], true);
 }
 
 function isCustomerUserPhp($user) {
@@ -7296,8 +7302,140 @@ function mapAttendanceRowPhp($r, $summaryOnly = false) {
     return $res;
 }
 
-function getAttendanceFilterOptionsPhp($pdo) {
+function buildRestrictedAttendanceSqlPhp($restrictedEmployee, $tableAlias = 'a', $joinedEmpAlias = 'e') {
+    $rawIds = array_merge(
+        [$restrictedEmployee['employeeId'] ?? ''],
+        is_array($restrictedEmployee['aliasIds'] ?? null) ? $restrictedEmployee['aliasIds'] : []
+    );
+    $ids = [];
+    foreach ($rawIds as $v) {
+        $clean = trim((string)$v);
+        if ($clean !== '' && !in_array($clean, $ids, true)) {
+            $ids[] = $clean;
+        }
+    }
+    $emailLower = strtolower(trim((string)($restrictedEmployee['employeeEmail'] ?? '')));
+    $parts = [];
+    $params = [];
+    if (!empty($ids)) {
+        $ph = implode(', ', array_fill(0, count($ids), '?'));
+        $parts[] = "{$tableAlias}.`employee_id` IN ({$ph})";
+        array_push($params, ...$ids);
+        $parts[] = "{$tableAlias}.`auth_uid` IN ({$ph})";
+        array_push($params, ...$ids);
+        $parts[] = "({$tableAlias}.`employee_code` != '' AND {$tableAlias}.`employee_code` IN ({$ph}))";
+        array_push($params, ...$ids);
+        if ($joinedEmpAlias !== '') {
+            $parts[] = "({$joinedEmpAlias}.`employee_code` != '' AND {$joinedEmpAlias}.`employee_code` IN ({$ph}))";
+            array_push($params, ...$ids);
+        }
+    }
+    if ($emailLower !== '') {
+        $parts[] = "({$tableAlias}.`employee_email` != '' AND LOWER({$tableAlias}.`employee_email`) = ?)";
+        $params[] = $emailLower;
+        if ($joinedEmpAlias !== '') {
+            $parts[] = "({$joinedEmpAlias}.`email` != '' AND LOWER({$joinedEmpAlias}.`email`) = ?)";
+            $params[] = $emailLower;
+        }
+    }
+    if (empty($parts)) {
+        return ['sql' => '1 = 0', 'params' => []];
+    }
+    return ['sql' => '(' . implode(' OR ', $parts) . ')', 'params' => $params];
+}
+
+function attendanceRecordMatchesCanonicalPhp($record, $canonical) {
+    if (!$record || !is_array($record)) return false;
+    $rawAliases = array_merge(
+        [$canonical['employeeId'] ?? ''],
+        is_array($canonical['aliasIds'] ?? null) ? $canonical['aliasIds'] : []
+    );
+    $aliasMap = [];
+    foreach ($rawAliases as $v) {
+        $clean = trim((string)$v);
+        if ($clean !== '') $aliasMap[$clean] = true;
+    }
+    $recIds = [
+        $record['employeeId'] ?? '',
+        $record['employee_id'] ?? '',
+        $record['authUid'] ?? '',
+        $record['auth_uid'] ?? '',
+        $record['employeeCode'] ?? '',
+        $record['employee_code'] ?? ''
+    ];
+    foreach ($recIds as $rid) {
+        $clean = trim((string)$rid);
+        if ($clean !== '' && isset($aliasMap[$clean])) return true;
+    }
+    $canonEmail = strtolower(trim((string)($canonical['employeeEmail'] ?? '')));
+    $recEmail = strtolower(trim((string)($record['employeeEmail'] ?? ($record['employee_email'] ?? ''))));
+    if ($canonEmail !== '' && $recEmail !== '' && $canonEmail === $recEmail) return true;
+    return false;
+}
+
+function getAttendanceFilterOptionsPhp($pdo, $restrictedEmployee = null) {
     $empTbl = resolveEmployeeTableNamePhp($pdo);
+    if ($restrictedEmployee !== null) {
+        $rawIds = array_merge(
+            [$restrictedEmployee['employeeId'] ?? ''],
+            is_array($restrictedEmployee['aliasIds'] ?? null) ? $restrictedEmployee['aliasIds'] : []
+        );
+        $ids = [];
+        foreach ($rawIds as $v) {
+            $clean = trim((string)$v);
+            if ($clean !== '' && !in_array($clean, $ids, true)) $ids[] = $clean;
+        }
+        $emailLower = strtolower(trim((string)($restrictedEmployee['employeeEmail'] ?? '')));
+        $found = null;
+        if (!empty($ids) || $emailLower !== '') {
+            $whereParts = [];
+            $params = [];
+            if (!empty($ids)) {
+                $ph = implode(', ', array_fill(0, count($ids), '?'));
+                $whereParts[] = "`id` IN ({$ph})";
+                array_push($params, ...$ids);
+                $whereParts[] = "(`employee_code` != '' AND `employee_code` IN ({$ph}))";
+                array_push($params, ...$ids);
+            }
+            if ($emailLower !== '') {
+                $whereParts[] = "(`email` != '' AND LOWER(`email`) = ?)";
+                $params[] = $emailLower;
+            }
+            try {
+                $st = $pdo->prepare(
+                    "SELECT `id`, `employee_code`, `name`, `department`, `designation`, `current_site_location`, `is_field_worker`
+                     FROM `{$empTbl}`
+                     WHERE " . implode(' OR ', $whereParts) . " LIMIT 1"
+                );
+                $st->execute($params);
+                $found = $st->fetch(PDO::FETCH_ASSOC) ?: null;
+            } catch (Exception $e) {}
+        }
+        $selfOption = $found
+            ? [
+                'id' => (string)$found['id'],
+                'employeeCode' => (string)($found['employee_code'] ?? $found['id'] ?? ''),
+                'name' => (string)($found['name'] ?? ($restrictedEmployee['employeeName'] ?? 'Employee')),
+                'department' => trim((string)($found['department'] ?? '')) ?: ($restrictedEmployee['department'] ?? 'Operations'),
+                'designation' => (string)($found['designation'] ?? ($restrictedEmployee['designation'] ?? '')),
+                'currentSiteLocation' => (string)($found['current_site_location'] ?? ''),
+                'isFieldWorker' => (bool)($found['is_field_worker'] ?? false)
+            ]
+            : [
+                'id' => (string)($restrictedEmployee['employeeId'] ?? ''),
+                'employeeCode' => (string)($restrictedEmployee['employeeCode'] ?? ($restrictedEmployee['employeeId'] ?? '')),
+                'name' => (string)($restrictedEmployee['employeeName'] ?? 'Employee'),
+                'department' => trim((string)($restrictedEmployee['department'] ?? '')) ?: 'Operations',
+                'designation' => (string)($restrictedEmployee['designation'] ?? ''),
+                'currentSiteLocation' => '',
+                'isFieldWorker' => true
+            ];
+        return [
+            'employees' => [$selfOption],
+            'departments' => !empty($selfOption['department']) ? [$selfOption['department']] : []
+        ];
+    }
+
     $stmt = $pdo->query(
         "SELECT `id`, `employee_code`, `name`, `department`, `designation`, `current_site_location`, `is_field_worker`
          FROM `{$empTbl}`
@@ -7353,7 +7491,7 @@ function getAttendanceByIdPhp($pdo, $id) {
     return $mapped;
 }
 
-function getDailyAttendancePagePhp($pdo, $query = []) {
+function getDailyAttendancePagePhp($pdo, $query = [], $restrictedEmployee = null) {
     $startedAt = microtime(true);
     $empTbl = resolveEmployeeTableNamePhp($pdo);
 
@@ -7363,8 +7501,8 @@ function getDailyAttendancePagePhp($pdo, $query = []) {
 
     $dateFrom = preg_match('/^\d{4}-\d{2}-\d{2}$/', trim((string)($query['dateFrom'] ?? ''))) ? trim((string)$query['dateFrom']) : '';
     $dateTo = preg_match('/^\d{4}-\d{2}-\d{2}$/', trim((string)($query['dateTo'] ?? ''))) ? trim((string)$query['dateTo']) : '';
-    $employeeId = trim((string)($query['employeeId'] ?? ''));
-    $department = trim((string)($query['department'] ?? ''));
+    $employeeId = $restrictedEmployee ? (string)($restrictedEmployee['employeeId'] ?? '') : trim((string)($query['employeeId'] ?? ''));
+    $department = $restrictedEmployee ? ((string)($restrictedEmployee['department'] ?? '') ?: 'ALL') : trim((string)($query['department'] ?? ''));
     $status = strtoupper(trim((string)($query['status'] ?? '')));
     $search = trim((string)($query['search'] ?? ''));
 
@@ -7388,6 +7526,12 @@ function getDailyAttendancePagePhp($pdo, $query = []) {
     $whereParts = [];
     $params = [];
 
+    if ($restrictedEmployee !== null) {
+        $cond = buildRestrictedAttendanceSqlPhp($restrictedEmployee, 'a', 'e');
+        $whereParts[] = $cond['sql'];
+        array_push($params, ...$cond['params']);
+    }
+
     if (!$isAllDates) {
         $whereParts[] = 'a.`attendance_date` = ?';
         $params[] = $selectedDate;
@@ -7402,14 +7546,14 @@ function getDailyAttendancePagePhp($pdo, $query = []) {
         }
     }
 
-    if ($employeeId !== '' && $employeeId !== 'ALL') {
+    if ($restrictedEmployee === null && $employeeId !== '' && $employeeId !== 'ALL') {
         $whereParts[] = "(a.`employee_id` = ? OR a.`auth_uid` = ? OR (a.`employee_code` != '' AND a.`employee_code` = ?))";
         $params[] = $employeeId;
         $params[] = $employeeId;
         $params[] = $employeeId;
     }
 
-    if ($department !== '' && $department !== 'ALL') {
+    if ($restrictedEmployee === null && $department !== '' && $department !== 'ALL') {
         $whereParts[] = "LOWER(COALESCE(e.`department`, '')) = ?";
         $params[] = strtolower($department);
     }
@@ -7490,7 +7634,13 @@ function getDailyAttendancePagePhp($pdo, $query = []) {
     $sumStmt->execute($params);
     $sRow = $sumStmt->fetch(PDO::FETCH_ASSOC) ?: [];
 
-    $latestStmt = $pdo->query('SELECT MAX(`attendance_date`) AS latestDate FROM `solar_attendance`');
+    if ($restrictedEmployee !== null) {
+        $latestCond = buildRestrictedAttendanceSqlPhp($restrictedEmployee, 'a', 'e');
+        $latestStmt = $pdo->prepare("SELECT MAX(a.`attendance_date`) AS latestDate {$joinSql} WHERE " . $latestCond['sql']);
+        $latestStmt->execute($latestCond['params']);
+    } else {
+        $latestStmt = $pdo->query('SELECT MAX(`attendance_date`) AS latestDate FROM `solar_attendance`');
+    }
     $latestRow = $latestStmt ? ($latestStmt->fetch(PDO::FETCH_ASSOC) ?: []) : [];
     $latestDate = !empty($latestRow['latestDate']) ? substr((string)$latestRow['latestDate'], 0, 10) : null;
 
@@ -8212,6 +8362,26 @@ function saveAttendanceToDb($pdo, $item) {
     $authUidCol = trim((string)($item['authUid'] ?? ($item['auth_uid'] ?? ($exRow['auth_uid'] ?? ''))));
     $empCodeCol = trim((string)($item['employeeCode'] ?? ($item['employee_code'] ?? ($exRow['employee_code'] ?? ''))));
     $empEmailCol = trim((string)($item['employeeEmail'] ?? ($item['employee_email'] ?? ($exRow['employee_email'] ?? ''))));
+    if ($empId !== '' && ($authUidCol === '' || $empCodeCol === '' || $empEmailCol === '' || $empName === '' || $empName === 'Employee')) {
+        try {
+            $empTbl = resolveEmployeeTableNamePhp($pdo);
+            $eCols = $pdo->query("SHOW COLUMNS FROM `{$empTbl}`")->fetchAll(PDO::FETCH_COLUMN, 0) ?: [];
+            $hasAuthUid = in_array('auth_uid', array_map('strtolower', $eCols), true);
+            $eSql = $hasAuthUid
+                ? "SELECT `id`, `auth_uid`, `employee_code`, `email`, `name` FROM `{$empTbl}` WHERE `id` = ? OR `auth_uid` = ? OR (`employee_code` != '' AND `employee_code` = ?) LIMIT 1"
+                : "SELECT `id`, `employee_code`, `email`, `name` FROM `{$empTbl}` WHERE `id` = ? OR (`employee_code` != '' AND `employee_code` = ?) LIMIT 1";
+            $eSt = $pdo->prepare($eSql);
+            $eSt->execute($hasAuthUid ? [$empId, $empId, $empId] : [$empId, $empId]);
+            $er = $eSt->fetch(PDO::FETCH_ASSOC);
+            if ($er) {
+                $empId = (string)($er['id'] ?: $empId);
+                if ($authUidCol === '' && !empty($er['auth_uid'])) $authUidCol = trim((string)$er['auth_uid']);
+                if ($empCodeCol === '' && !empty($er['employee_code'])) $empCodeCol = trim((string)$er['employee_code']);
+                if ($empEmailCol === '' && !empty($er['email'])) $empEmailCol = trim((string)$er['email']);
+                if (($empName === '' || $empName === 'Employee') && !empty($er['name'])) $empName = trim((string)$er['name']);
+            }
+        } catch (Exception $e) {}
+    }
     $siteLocCol = trim((string)($item['siteLocation'] ?? ($item['site_location'] ?? ($exRow['site_location'] ?? (is_array($checkInGpsParsed) ? ($checkInGpsParsed['locationName'] ?? '') : '')))));
     $totalHoursCol = isset($item['totalHours']) ? (float)$item['totalHours'] : (float)($exRow['total_hours'] ?? 0);
     $totalDurationTextCol = trim((string)($item['totalDurationText'] ?? ($item['total_duration_text'] ?? ($exRow['total_duration_text'] ?? ''))));
@@ -13605,11 +13775,37 @@ if ($method === 'POST' && in_array($cleanPath, ['/sync/push', '/sync/push/'])) {
             echo json_encode(['success' => false, 'error' => 'Forbidden: You do not have permission to create, edit, or delete customer records.']);
             exit;
         }
+    } elseif (in_array($normCol, ['attendance', 'solar_attendance'], true)) {
+        if ($action === 'delete' && !isAdminOrHrUserPhp($actor)) {
+            http_response_code(403);
+            echo json_encode(['success' => false, 'error' => 'Forbidden: Only Administrators or HR Managers can delete attendance records.']);
+            exit;
+        }
     }
 
-    // Enforce Customer notification scoping and Admin-only updates on existing service tickets
+    // Enforce Customer notification scoping, attendance ownership, and Admin-only updates on existing service tickets
     $sanitizeSyncItem = function ($entry) use ($pdo, $normCol, $actor, $actorRole, $isCustomer, $action) {
         if (!is_array($entry)) return $entry;
+        if (in_array($normCol, ['attendance', 'solar_attendance'], true) && !isAdminOrHrUserPhp($actor)) {
+            $canonicalAtt = resolveCanonicalAttendanceEmployeePhp($pdo, $actor);
+            $reqEmpId = trim((string)($entry['employeeId'] ?? ''));
+            if ($reqEmpId !== '' && !in_array($reqEmpId, $canonicalAtt['aliasIds'], true)) {
+                throw new Exception('Forbidden: You can only modify your own attendance records.', 403);
+            }
+            if (!empty($entry['id'])) {
+                $stEx = $pdo->prepare('SELECT * FROM `solar_attendance` WHERE `id` = ? LIMIT 1');
+                $stEx->execute([trim((string)$entry['id'])]);
+                $exRow = $stEx->fetch(PDO::FETCH_ASSOC);
+                if ($exRow && !attendanceRecordMatchesCanonicalPhp($exRow, $canonicalAtt)) {
+                    throw new Exception('Forbidden: You can only modify your own attendance records.', 403);
+                }
+            }
+            $entry['employeeId'] = $canonicalAtt['employeeId'];
+            $entry['employeeName'] = $canonicalAtt['employeeName'];
+            $entry['authUid'] = $canonicalAtt['authUid'];
+            $entry['employeeCode'] = $canonicalAtt['employeeCode'];
+            $entry['employeeEmail'] = $canonicalAtt['employeeEmail'];
+        }
         if (in_array($normCol, ['notifications', 'solar_notifications'], true) && $isCustomer) {
             $custId = trim((string)($actor['customerId'] ?? $actor['linkedEntityId'] ?? ''));
             if (!empty($entry['customerId']) && $custId !== '' && trim((string)$entry['customerId']) !== $custId) {
@@ -14187,8 +14383,19 @@ if ($method === 'GET' && in_array($cleanPath, ['/bootstrap', '/bootstrap/'])) {
         $data['attendance'] = [];
     } else {
     try {
-        $stmt = $pdo->query('SELECT * FROM `solar_attendance` ORDER BY `attendance_date` DESC, `check_in_time` DESC');
-        $rows = $stmt->fetchAll();
+        if (isAdminOrHrUserPhp($bootActor)) {
+            $stmt = $pdo->query('SELECT * FROM `solar_attendance` ORDER BY `attendance_date` DESC, `check_in_time` DESC');
+            $rows = $stmt->fetchAll();
+        } else {
+            $empTblBoot = resolveEmployeeTableNamePhp($pdo);
+            $restrictedBootEmp = resolveCanonicalAttendanceEmployeePhp($pdo, $bootActor);
+            $condBoot = buildRestrictedAttendanceSqlPhp($restrictedBootEmp, 'a', 'e');
+            $stmt = $pdo->prepare(
+                "SELECT a.* FROM `solar_attendance` a LEFT JOIN `{$empTblBoot}` e ON e.`id` = a.`employee_id` WHERE {$condBoot['sql']} ORDER BY a.`attendance_date` DESC, a.`check_in_time` DESC"
+            );
+            $stmt->execute($condBoot['params']);
+            $rows = $stmt->fetchAll();
+        }
         $data['attendance'] = array_map('mapAttendanceRowPhp', $rows ?: []);
     } catch (Exception $e) {
         $bootstrapErrors[] = 'attendance: ' . $e->getMessage();
@@ -17695,7 +17902,8 @@ if ($method === 'GET' && in_array($cleanPath, ['/attendance/filter-options', '/a
         echo json_encode(['success' => false, 'message' => 'Access denied: Customer accounts cannot access attendance records.']);
         exit;
     }
-    $options = getAttendanceFilterOptionsPhp($pdo);
+    $restrictedEmployee = isAdminOrHrUserPhp($actor) ? null : resolveCanonicalAttendanceEmployeePhp($pdo, $actor);
+    $options = getAttendanceFilterOptionsPhp($pdo, $restrictedEmployee);
     header('Cache-Control: no-store');
     http_response_code(200);
     echo json_encode(['success' => true, 'data' => $options]);
@@ -17712,7 +17920,8 @@ if ($method === 'GET' && in_array($cleanPath, ['/attendance/daily', '/attendance
         echo json_encode(['success' => false, 'message' => 'Access denied: Customer accounts cannot access attendance records.']);
         exit;
     }
-    $result = getDailyAttendancePagePhp($pdo, $_GET);
+    $restrictedEmployee = isAdminOrHrUserPhp($actor) ? null : resolveCanonicalAttendanceEmployeePhp($pdo, $actor);
+    $result = getDailyAttendancePagePhp($pdo, $_GET, $restrictedEmployee);
     header('Cache-Control: no-store');
     http_response_code(200);
     echo json_encode([
@@ -17737,6 +17946,7 @@ if (in_array($cleanPath, ['/attendance', '/attendance/'], true)) {
         echo json_encode(['success' => false, 'message' => 'Access denied: Customer accounts cannot access attendance records.']);
         exit;
     }
+    $restrictedEmployee = isAdminOrHrUserPhp($actor) ? null : resolveCanonicalAttendanceEmployeePhp($pdo, $actor);
 
     if ($method === 'GET') {
         $hasFilterQuery = (($_GET['paginated'] ?? '') === '1')
@@ -17748,7 +17958,7 @@ if (in_array($cleanPath, ['/attendance', '/attendance/'], true)) {
             || isset($_GET['status'])
             || isset($_GET['search']);
         if ($hasFilterQuery) {
-            $result = getDailyAttendancePagePhp($pdo, $_GET);
+            $result = getDailyAttendancePagePhp($pdo, $_GET, $restrictedEmployee);
             header('Cache-Control: no-store');
             http_response_code(200);
             echo json_encode([
@@ -17764,22 +17974,59 @@ if (in_array($cleanPath, ['/attendance', '/attendance/'], true)) {
         }
         $summaryOnly = ($_GET['summary'] ?? '') === '1';
         $empTbl = resolveEmployeeTableNamePhp($pdo);
-        $stmt = $pdo->query(
-            "SELECT a.*, e.`department` AS `emp_department`, e.`designation` AS `emp_designation`,
-                    e.`employee_code` AS `emp_code_master`, e.`phone` AS `emp_phone`, e.`is_field_worker` AS `emp_is_field_worker`
-             FROM `solar_attendance` a
-             LEFT JOIN `{$empTbl}` e ON e.`id` = a.`employee_id`
-             ORDER BY a.`attendance_date` DESC, a.`check_in_time` DESC"
-        );
-        $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+        if ($restrictedEmployee !== null) {
+            $cond = buildRestrictedAttendanceSqlPhp($restrictedEmployee, 'a', 'e');
+            $stmt = $pdo->prepare(
+                "SELECT a.*, e.`department` AS `emp_department`, e.`designation` AS `emp_designation`,
+                        e.`employee_code` AS `emp_code_master`, e.`phone` AS `emp_phone`, e.`is_field_worker` AS `emp_is_field_worker`
+                 FROM `solar_attendance` a
+                 LEFT JOIN `{$empTbl}` e ON e.`id` = a.`employee_id`
+                 WHERE {$cond['sql']}
+                 ORDER BY a.`attendance_date` DESC, a.`check_in_time` DESC"
+            );
+            $stmt->execute($cond['params']);
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        } else {
+            $stmt = $pdo->query(
+                "SELECT a.*, e.`department` AS `emp_department`, e.`designation` AS `emp_designation`,
+                        e.`employee_code` AS `emp_code_master`, e.`phone` AS `emp_phone`, e.`is_field_worker` AS `emp_is_field_worker`
+                 FROM `solar_attendance` a
+                 LEFT JOIN `{$empTbl}` e ON e.`id` = a.`employee_id`
+                 ORDER BY a.`attendance_date` DESC, a.`check_in_time` DESC"
+            );
+            $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+        }
         $items = array_map(fn($r) => mapAttendanceRowPhp($r, $summaryOnly), $rows);
+        header('Cache-Control: no-store');
         http_response_code(200);
         echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
         exit;
     }
 
     if ($method === 'POST') {
-        $saved = saveAttendanceToDb($pdo, $body);
+        $payload = is_array($body) ? $body : [];
+        if ($restrictedEmployee !== null) {
+            $reqEmpId = trim((string)($payload['employeeId'] ?? ($payload['employee_id'] ?? '')));
+            if ($reqEmpId !== '' && !in_array($reqEmpId, $restrictedEmployee['aliasIds'], true)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'message' => 'Forbidden: You can only log attendance for your own account.']);
+                exit;
+            }
+            if (!empty($payload['id'])) {
+                $existingRec = getAttendanceByIdPhp($pdo, (string)$payload['id']);
+                if ($existingRec && !attendanceRecordMatchesCanonicalPhp($existingRec, $restrictedEmployee)) {
+                    http_response_code(403);
+                    echo json_encode(['success' => false, 'message' => 'Forbidden: You can only modify your own attendance records.']);
+                    exit;
+                }
+            }
+            $payload['employeeId'] = $restrictedEmployee['employeeId'];
+            $payload['employeeName'] = $restrictedEmployee['employeeName'];
+            $payload['authUid'] = $restrictedEmployee['authUid'];
+            $payload['employeeCode'] = $restrictedEmployee['employeeCode'];
+            $payload['employeeEmail'] = $restrictedEmployee['employeeEmail'];
+        }
+        $saved = saveAttendanceToDb($pdo, $payload);
         http_response_code(201);
         echo json_encode(['success' => true, 'data' => $saved]);
         exit;
@@ -17798,6 +18045,7 @@ if (preg_match('#^/attendance/([^/]+)/?$#', $cleanPath, $matches)) {
             echo json_encode(['success' => false, 'message' => 'Access denied: Customers cannot access or modify attendance.']);
             exit;
         }
+        $restrictedEmployee = isAdminOrHrUserPhp($actor) ? null : resolveCanonicalAttendanceEmployeePhp($pdo, $actor);
 
         if ($method === 'GET') {
             $record = getAttendanceByIdPhp($pdo, $attId);
@@ -17806,14 +18054,39 @@ if (preg_match('#^/attendance/([^/]+)/?$#', $cleanPath, $matches)) {
                 echo json_encode(['success' => false, 'message' => 'Attendance record not found.']);
                 exit;
             }
+            if ($restrictedEmployee !== null && !attendanceRecordMatchesCanonicalPhp($record, $restrictedEmployee)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'message' => 'Forbidden: You can only view your own attendance records.']);
+                exit;
+            }
             header('Cache-Control: no-store');
             http_response_code(200);
             echo json_encode(['success' => true, 'data' => $record]);
             exit;
         }
         if ($method === 'PUT' || $method === 'POST') {
-            $body['id'] = $attId;
-            $saved = saveAttendanceToDb($pdo, $body);
+            $payload = is_array($body) ? $body : [];
+            $payload['id'] = $attId;
+            if ($restrictedEmployee !== null) {
+                $existingRec = getAttendanceByIdPhp($pdo, $attId);
+                if ($existingRec && !attendanceRecordMatchesCanonicalPhp($existingRec, $restrictedEmployee)) {
+                    http_response_code(403);
+                    echo json_encode(['success' => false, 'message' => 'Forbidden: You can only modify your own attendance records.']);
+                    exit;
+                }
+                $reqEmpId = trim((string)($payload['employeeId'] ?? ($payload['employee_id'] ?? '')));
+                if ($reqEmpId !== '' && !in_array($reqEmpId, $restrictedEmployee['aliasIds'], true)) {
+                    http_response_code(403);
+                    echo json_encode(['success' => false, 'message' => 'Forbidden: You cannot reassign attendance to another employee.']);
+                    exit;
+                }
+                $payload['employeeId'] = $restrictedEmployee['employeeId'];
+                $payload['employeeName'] = $restrictedEmployee['employeeName'];
+                $payload['authUid'] = $restrictedEmployee['authUid'];
+                $payload['employeeCode'] = $restrictedEmployee['employeeCode'];
+                $payload['employeeEmail'] = $restrictedEmployee['employeeEmail'];
+            }
+            $saved = saveAttendanceToDb($pdo, $payload);
             http_response_code(200);
             echo json_encode(['success' => true, 'data' => $saved]);
             exit;

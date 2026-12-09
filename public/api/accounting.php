@@ -4624,23 +4624,41 @@ function accResolveEmployeeProfileForClaimPhp($pdo, $actor, $requestedEmployeeId
     $reqEmpId = trim((string)$requestedEmployeeId);
 
     $empTbl = 'solar_employee';
+    $hasAuthUid = false;
     try {
         $chk = $pdo->query("SHOW TABLES LIKE 'solar_employee'")->fetchAll(PDO::FETCH_NUM);
         if (empty($chk)) $empTbl = 'solar_employees';
+        $colChk = $pdo->query("SHOW COLUMNS FROM `{$empTbl}` LIKE 'auth_uid'")->fetchAll(PDO::FETCH_NUM);
+        $hasAuthUid = !empty($colChk);
     } catch (Exception $e) {}
 
+    $actorId = trim((string)($actor['id'] ?? ''));
+    $actorEmpId = trim((string)($actor['employeeId'] ?? ''));
+    $actorEmail = strtolower(trim((string)($actor['email'] ?? '')));
+
     if ($reqEmpId !== '' && $isPrivileged) {
-        $stmt = $pdo->prepare("SELECT * FROM `{$empTbl}` WHERE `id` = ? OR `employee_code` = ? LIMIT 1");
-        $stmt->execute([$reqEmpId, $reqEmpId]);
+        if ($hasAuthUid) {
+            $stmt = $pdo->prepare("SELECT * FROM `{$empTbl}` WHERE `id` = ? OR `auth_uid` = ? OR (`employee_code` != '' AND `employee_code` = ?) LIMIT 1");
+            $stmt->execute([$reqEmpId, $reqEmpId, $reqEmpId]);
+        } else {
+            $stmt = $pdo->prepare("SELECT * FROM `{$empTbl}` WHERE `id` = ? OR (`employee_code` != '' AND `employee_code` = ?) LIMIT 1");
+            $stmt->execute([$reqEmpId, $reqEmpId]);
+        }
         $e = $stmt->fetch(PDO::FETCH_ASSOC);
         if ($e) {
+            $empId = trim((string)($e['id'] ?? ''));
+            $authUid = $hasAuthUid ? trim((string)($e['auth_uid'] ?? '')) : '';
+            $empCode = trim((string)(($e['employee_code'] ?? '') ?: $empId));
+            $aliases = array_values(array_unique(array_filter([$empId, $authUid, $empCode, $reqEmpId])));
             return [
-                'employeeId' => $e['id'],
-                'employeeCode' => $e['employee_code'] ?: $e['id'],
+                'employeeId' => $empId,
+                'authUid' => $authUid,
+                'employeeCode' => $empCode,
                 'employeeName' => $e['name'],
                 'department' => $e['department'] ?: 'Operations',
                 'designation' => $e['designation'] ?: '',
-                'email' => $e['email'] ?: ''
+                'email' => $e['email'] ?: '',
+                'aliasIds' => $aliases
             ];
         }
         throw new Exception('Selected employee record was not found.', 400);
@@ -4648,36 +4666,49 @@ function accResolveEmployeeProfileForClaimPhp($pdo, $actor, $requestedEmployeeId
 
     if ($reqEmpId !== '' && !$isPrivileged) {
         $caller = accResolveEmployeeProfileForClaimPhp($pdo, $actor, '');
-        if ($reqEmpId !== $caller['employeeId'] && $reqEmpId !== $caller['employeeCode'] && $reqEmpId !== trim((string)($actor['id'] ?? ''))) {
+        if (!in_array($reqEmpId, $caller['aliasIds'], true)) {
             throw new Exception('Forbidden: You can only submit expense claims for your own account.', 403);
         }
         return $caller;
     }
 
-    $actorId = trim((string)($actor['id'] ?? ''));
-    $actorEmpId = trim((string)($actor['employeeId'] ?? ''));
-    $actorEmail = strtolower(trim((string)($actor['email'] ?? '')));
-    $stmt = $pdo->prepare("SELECT * FROM `{$empTbl}` WHERE `id` = ? OR `auth_uid` = ? OR (`employee_code` != '' AND `employee_code` = ?) OR (`email` != '' AND LOWER(`email`) = ?) LIMIT 1");
-    $stmt->execute([$actorId, $actorId, $actorEmpId, $actorEmail]);
+    if ($hasAuthUid) {
+        $stmt = $pdo->prepare("SELECT * FROM `{$empTbl}` WHERE `id` = ? OR `auth_uid` = ? OR (`employee_code` != '' AND `employee_code` = ?) OR (`email` != '' AND LOWER(`email`) = ?) LIMIT 1");
+        $stmt->execute([$actorId, $actorId, $actorEmpId, $actorEmail]);
+    } else {
+        $stmt = $pdo->prepare("SELECT * FROM `{$empTbl}` WHERE `id` = ? OR (`employee_code` != '' AND `employee_code` = ?) OR (`email` != '' AND LOWER(`email`) = ?) LIMIT 1");
+        $stmt->execute([$actorId, $actorEmpId, $actorEmail]);
+    }
     $e = $stmt->fetch(PDO::FETCH_ASSOC);
     if ($e) {
+        $empId = trim((string)($e['id'] ?? ''));
+        $authUid = $hasAuthUid ? trim((string)(($e['auth_uid'] ?? '') ?: $actorId)) : $actorId;
+        $empCode = trim((string)(($e['employee_code'] ?? '') ?: $empId));
+        $aliases = array_values(array_unique(array_filter([$empId, $authUid, $empCode, $actorId, $actorEmpId])));
         return [
-            'employeeId' => $e['id'],
-            'employeeCode' => $e['employee_code'] ?: $e['id'],
+            'employeeId' => $empId,
+            'authUid' => $authUid,
+            'employeeCode' => $empCode,
             'employeeName' => $e['name'],
             'department' => $e['department'] ?: 'Operations',
             'designation' => $e['designation'] ?: '',
-            'email' => $e['email'] ?: ''
+            'email' => $e['email'] ?: $actorEmail,
+            'aliasIds' => $aliases
         ];
     }
 
+    $empId = $actorEmpId !== '' ? $actorEmpId : $actorId;
+    $empCode = $actorEmpId !== '' ? $actorEmpId : ('EMP-' . strtoupper(substr($actorId, -4)));
+    $aliases = array_values(array_unique(array_filter([$empId, $empCode, $actorId, $actorEmpId])));
     return [
-        'employeeId' => $actorEmpId !== '' ? $actorEmpId : $actorId,
-        'employeeCode' => $actorEmpId !== '' ? $actorEmpId : ('EMP-' . strtoupper(substr($actorId, -4))),
+        'employeeId' => $empId,
+        'authUid' => $actorId,
+        'employeeCode' => $empCode,
         'employeeName' => trim((string)($actor['name'] ?? ($actor['email'] ?? 'Employee'))),
         'department' => trim((string)($actor['department'] ?? 'Operations')),
         'designation' => trim((string)($actor['designation'] ?? ($actor['role'] ?? ''))),
-        'email' => $actorEmail
+        'email' => $actorEmail,
+        'aliasIds' => $aliases
     ];
 }
 
@@ -5073,7 +5104,8 @@ function accDeleteExpensePhp($pdo, $id, $actor) {
             $actorEmpId = trim((string)($actor['employeeId'] ?? ''));
             $resolvedEmp = accResolveEmployeeProfileForClaimPhp($pdo, $actor);
             $expEmpId = trim((string)($exp['employee_id'] ?? ''));
-            $owns = ($expEmpId !== '' && in_array($expEmpId, array_filter([$actorId, $actorEmpId, $resolvedEmp['employeeId'] ?? '', $resolvedEmp['employeeCode'] ?? '']), true));
+            $allowedAliases = $resolvedEmp['aliasIds'] ?? array_values(array_unique(array_filter([$actorId, $actorEmpId, $resolvedEmp['employeeId'] ?? '', $resolvedEmp['employeeCode'] ?? ''])));
+            $owns = ($expEmpId !== '' && in_array($expEmpId, $allowedAliases, true));
             if (!$owns) {
                 throw new Exception('Forbidden: You can only delete your own pending expense claims.', 403);
             }
@@ -5379,7 +5411,32 @@ function accLinkAndFinalizePayslipExpensesTxPhp($pdo, $ps, $actor) {
             if ($st === 'PAID' && $exPsId !== $ps['id']) {
                 throw new Exception("Expense claim {$c['expense_number']} has already been paid.", 400);
             }
-            if (trim((string)($c['employee_id'] ?? '')) !== '' && !empty($ps['employeeId']) && trim((string)$c['employee_id']) !== trim((string)$ps['employeeId'])) {
+            $psEmpAliases = array_values(array_filter([trim((string)($ps['employeeId'] ?? ''))]));
+            if (!empty($ps['employeeId'])) {
+                try {
+                    $empTbl = 'solar_employee';
+                    $chkTbl = $pdo->query("SHOW TABLES LIKE 'solar_employee'")->fetchAll(PDO::FETCH_NUM);
+                    if (empty($chkTbl)) $empTbl = 'solar_employees';
+                    $colChk = $pdo->query("SHOW COLUMNS FROM `{$empTbl}` LIKE 'auth_uid'")->fetchAll(PDO::FETCH_NUM);
+                    $hasAuthUid = !empty($colChk);
+                    if ($hasAuthUid) {
+                        $eStmt = $pdo->prepare("SELECT `id`, `auth_uid`, `employee_code` FROM `{$empTbl}` WHERE `id` = ? OR `auth_uid` = ? OR (`employee_code` != '' AND `employee_code` = ?) LIMIT 1");
+                        $eStmt->execute([$ps['employeeId'], $ps['employeeId'], $ps['employeeId']]);
+                    } else {
+                        $eStmt = $pdo->prepare("SELECT `id`, `employee_code` FROM `{$empTbl}` WHERE `id` = ? OR (`employee_code` != '' AND `employee_code` = ?) LIMIT 1");
+                        $eStmt->execute([$ps['employeeId'], $ps['employeeId']]);
+                    }
+                    $eRow = $eStmt->fetch(PDO::FETCH_ASSOC);
+                    if ($eRow) {
+                        if (!empty($eRow['id'])) $psEmpAliases[] = trim((string)$eRow['id']);
+                        if (!empty($eRow['auth_uid'])) $psEmpAliases[] = trim((string)$eRow['auth_uid']);
+                        if (!empty($eRow['employee_code'])) $psEmpAliases[] = trim((string)$eRow['employee_code']);
+                    }
+                } catch (Exception $e) {}
+            }
+            $psEmpAliases = array_values(array_unique(array_filter($psEmpAliases)));
+            $claimEmpId = trim((string)($c['employee_id'] ?? ''));
+            if ($claimEmpId !== '' && !empty($psEmpAliases) && !in_array($claimEmpId, $psEmpAliases, true)) {
                 throw new Exception("Expense claim {$c['expense_number']} belongs to a different employee.", 400);
             }
 
@@ -5534,27 +5591,66 @@ function accFetchExpenseAttachmentsMapPhp($pdo, $expIds) {
     return $map;
 }
 
-function accGetEmployeeExpenseClaimsPhp($pdo, $actor) {
+function accGetEmployeeExpenseClaimsPhp($pdo, $actor, $filters = []) {
     ensureAccountingTablesPhp($pdo);
     $roleUpper = strtoupper(trim((string)($actor['role'] ?? '')));
     $canReview = in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'], true);
     $myEmployee = accResolveEmployeeProfileForClaimPhp($pdo, $actor);
-    $myIdVariants = array_values(array_unique(array_filter([
+    $myIdVariants = $myEmployee['aliasIds'] ?? array_values(array_unique(array_filter([
         $myEmployee['employeeId'] ?? '',
         $myEmployee['employeeCode'] ?? '',
         trim((string)($actor['id'] ?? '')),
         trim((string)($actor['employeeId'] ?? ''))
     ])));
 
-    $rows = [];
-    if ($canReview) {
-        $rows = $pdo->query("SELECT * FROM `solar_expenses` WHERE `is_employee_claim` = 1 OR `expense_type` = 'REIMBURSEMENT' OR (`employee_id` IS NOT NULL AND `employee_id` != '') ORDER BY FIELD(`status`, 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'PAID'), `expense_date` DESC, `created_at` DESC")->fetchAll(PDO::FETCH_ASSOC) ?: [];
-    } elseif (!empty($myIdVariants)) {
-        $ph = implode(',', array_fill(0, count($myIdVariants), '?'));
-        $st = $pdo->prepare("SELECT * FROM `solar_expenses` WHERE `employee_id` IN ({$ph}) ORDER BY FIELD(`status`, 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'PAID'), `expense_date` DESC, `created_at` DESC");
-        $st->execute($myIdVariants);
-        $rows = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $requestedScope = strtolower(trim((string)($filters['scope'] ?? '')));
+    $restrictToSelf = !$canReview || $requestedScope === 'mine';
+    $filterStatus = strtoupper(trim((string)($filters['status'] ?? '')));
+    $filterMonth = trim((string)($filters['month'] ?? ''));
+    $filterEmpId = trim((string)($filters['employeeId'] ?? ''));
+
+    $whereParts = [];
+    $params = [];
+
+    if ($restrictToSelf) {
+        if (empty($myIdVariants)) {
+            $whereParts[] = '1 = 0';
+        } else {
+            $ph = implode(',', array_fill(0, count($myIdVariants), '?'));
+            $whereParts[] = "`employee_id` IN ({$ph})";
+            $params = array_merge($params, $myIdVariants);
+        }
+    } else {
+        $whereParts[] = "(`is_employee_claim` = 1 OR `expense_type` = 'REIMBURSEMENT' OR (`employee_id` IS NOT NULL AND `employee_id` != ''))";
+        if ($filterEmpId !== '' && strtoupper($filterEmpId) !== 'ALL') {
+            $empAliases = [$filterEmpId];
+            try {
+                $targetProf = accResolveEmployeeProfileForClaimPhp($pdo, $actor, $filterEmpId);
+                if (!empty($targetProf['aliasIds'])) {
+                    $empAliases = $targetProf['aliasIds'];
+                }
+            } catch (Exception $e) {}
+            $ph = implode(',', array_fill(0, count($empAliases), '?'));
+            $whereParts[] = "`employee_id` IN ({$ph})";
+            $params = array_merge($params, $empAliases);
+        }
     }
+
+    if ($filterStatus !== '' && $filterStatus !== 'ALL') {
+        $whereParts[] = 'UPPER(`status`) = ?';
+        $params[] = $filterStatus;
+    }
+
+    if ($filterMonth !== '' && preg_match('/^\d{4}-\d{2}$/', $filterMonth)) {
+        $whereParts[] = '(`payroll_month` = ? OR LEFT(`expense_date`, 7) = ?)';
+        $params[] = $filterMonth;
+        $params[] = $filterMonth;
+    }
+
+    $whereClause = !empty($whereParts) ? ('WHERE ' . implode(' AND ', $whereParts)) : '';
+    $st = $pdo->prepare("SELECT * FROM `solar_expenses` {$whereClause} ORDER BY FIELD(`status`, 'PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'PAID'), `expense_date` DESC, `created_at` DESC");
+    $st->execute($params);
+    $rows = $st->fetchAll(PDO::FETCH_ASSOC) ?: [];
 
     $attMap = accFetchExpenseAttachmentsMapPhp($pdo, array_map(fn($r) => $r['id'], $rows));
     $claims = array_map(fn($r) => accMapExpenseClaimRowPhp($r, $attMap), $rows);
@@ -5647,7 +5743,8 @@ function accAssertCanAccessExpenseClaimPhp($pdo, $expenseId, $actor, $requireEdi
 
     $caller = accResolveEmployeeProfileForClaimPhp($pdo, $actor);
     $expEmp = trim((string)($exp['employee_id'] ?? ''));
-    $ownerMatch = ($expEmp !== '' && in_array($expEmp, array_filter([$caller['employeeId'] ?? '', $caller['employeeCode'] ?? '', trim((string)($actor['id'] ?? ''))]), true));
+    $callerAliases = $caller['aliasIds'] ?? array_filter([$caller['employeeId'] ?? '', $caller['employeeCode'] ?? '', trim((string)($actor['id'] ?? ''))]);
+    $ownerMatch = ($expEmp !== '' && in_array($expEmp, $callerAliases, true));
     if (!$ownerMatch) {
         throw new Exception('Forbidden: You do not have permission to access this expense claim.', 403);
     }
@@ -5688,7 +5785,9 @@ function accSaveEmployeeExpenseClaimPhp($pdo, $data, $actor, $uploadedAttachment
         $isPrivileged = in_array($roleUpper, ['ADMIN', 'SUPER ADMIN', 'HR MANAGER', 'ACCOUNTANT'], true);
 
         if ($existing) {
-            if (!$isPrivileged && trim((string)($existing['employee_id'] ?? '')) !== $targetEmp['employeeId'] && trim((string)($existing['employee_id'] ?? '')) !== trim((string)($actor['id'] ?? ''))) {
+            $existingEmpId = trim((string)($existing['employee_id'] ?? ''));
+            $targetAliases = $targetEmp['aliasIds'] ?? array_filter([$targetEmp['employeeId'] ?? '', trim((string)($actor['id'] ?? ''))]);
+            if (!$isPrivileged && ($existingEmpId === '' || !in_array($existingEmpId, $targetAliases, true))) {
                 throw new Exception('Forbidden: You can only edit your own expense claims.', 403);
             }
             $curStatus = strtoupper((string)($existing['status'] ?? ''));
@@ -5697,6 +5796,22 @@ function accSaveEmployeeExpenseClaimPhp($pdo, $data, $actor, $uploadedAttachment
             }
             if (!$isPrivileged && !in_array($curStatus, ['PENDING_APPROVAL', 'REJECTED', 'DRAFT'], true)) {
                 throw new Exception('Approved expense claims cannot be edited by employees.', 400);
+            }
+        } else {
+            $refTrimmed = trim((string)($data['referenceNo'] ?? ''));
+            if ($refTrimmed !== '') {
+                $dupRefStmt = $pdo->prepare("SELECT `id`, `expense_number` FROM `solar_expenses` WHERE `employee_id` = ? AND `reference_no` = ? AND `amount` = ? AND `status` != 'REJECTED' LIMIT 1 FOR UPDATE");
+                $dupRefStmt->execute([$targetEmp['employeeId'], $refTrimmed, $amount]);
+                $dupRef = $dupRefStmt->fetch(PDO::FETCH_ASSOC);
+                if ($dupRef) {
+                    throw new Exception("Duplicate claim prevented: {$dupRef['expense_number']} with reference \"{$refTrimmed}\" and amount ₹" . number_format($amount, 2, '.', '') . " is already submitted.", 409);
+                }
+            }
+            $dupRecentStmt = $pdo->prepare("SELECT `id`, `expense_number` FROM `solar_expenses` WHERE `employee_id` = ? AND `expense_date` = ? AND `category` = ? AND `amount` = ? AND COALESCE(`description`, `notes`, '') = ? AND `created_at` >= (NOW() - INTERVAL 15 SECOND) LIMIT 1 FOR UPDATE");
+            $dupRecentStmt->execute([$targetEmp['employeeId'], $expDate, $category, $amount, $description]);
+            $dupRecent = $dupRecentStmt->fetch(PDO::FETCH_ASSOC);
+            if ($dupRecent) {
+                throw new Exception("Duplicate submission prevented: Claim {$dupRecent['expense_number']} with identical details was just submitted.", 409);
             }
         }
 
@@ -5868,7 +5983,8 @@ function accHandleEmployeeExpenseClaimsRoutePhp($pdo, $cleanPath, $method, $body
 
     try {
         if ($cleanPath === '/expense-claims' && $method === 'GET') {
-            $data = accGetEmployeeExpenseClaimsPhp($pdo, $actor);
+            header('Cache-Control: no-store');
+            $data = accGetEmployeeExpenseClaimsPhp($pdo, $actor, $_GET);
             echo json_encode(['success' => true, 'data' => $data, 'count' => count($data['claims'])]);
             exit;
         }
@@ -6246,7 +6362,25 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                     $creditorName = substr(trim((string)$expPayload['creditorName']), 0, 255);
                 }
 
+                $rawEmployeeId = trim((string)($expPayload['employeeId'] ?? ''));
+                $resolvedEmployeeId = $rawEmployeeId;
                 $employeeName = trim((string)($expPayload['employeeName'] ?? ''));
+                if ($rawEmployeeId !== '') {
+                    try {
+                        $resolvedEmp = accResolveEmployeeProfileForClaimPhp($pdo, $actor, $rawEmployeeId);
+                        $resolvedEmployeeId = $resolvedEmp['employeeId'];
+                        $employeeName = $resolvedEmp['employeeName'] ?: $employeeName;
+                    } catch (Exception $empErr) {
+                        if ($existing && trim((string)($existing['employee_id'] ?? '')) === $rawEmployeeId) {
+                            $employeeName = $employeeName ?: trim((string)($existing['employee_name'] ?? ''));
+                        } else {
+                            throw $empErr;
+                        }
+                    }
+                } elseif ($requiresEmployee && !$existing) {
+                    throw new Exception('Please select an employee for this employee reimbursement.', 400);
+                }
+
                 $rawCustomVendor = trim((string)($expPayload['vendorName'] ?? ''));
                 if ($requiresEmployee && $employeeName !== '') {
                     $storedVendorName = $employeeName;
@@ -6261,6 +6395,25 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                 }
 
                 $resolvedCategory = trim((string)($expPayload['category'] ?? '')) ?: (trim((string)($existing['category'] ?? '')) ?: 'General Expense');
+                $resolvedDescription = trim((string)($expPayload['description'] ?? '')) ?: (trim((string)($expPayload['notes'] ?? '')) ?: (trim((string)($existing['description'] ?? '')) ?: $resolvedCategory));
+                $resolvedReferenceNo = trim((string)($expPayload['referenceNo'] ?? ''));
+
+                if (!$existing && $resolvedEmployeeId !== '') {
+                    if ($resolvedReferenceNo !== '') {
+                        $dupRefStmt = $pdo->prepare("SELECT `id`, `expense_number` FROM `solar_expenses` WHERE `employee_id` = ? AND `reference_no` = ? AND `amount` = ? AND `status` != 'REJECTED' LIMIT 1 FOR UPDATE");
+                        $dupRefStmt->execute([$resolvedEmployeeId, $resolvedReferenceNo, $amt]);
+                        $dupRef = $dupRefStmt->fetch(PDO::FETCH_ASSOC);
+                        if ($dupRef) {
+                            throw new Exception("Duplicate submission prevented: Claim {$dupRef['expense_number']} with reference \"{$resolvedReferenceNo}\" and amount ₹" . number_format($amt, 2, '.', '') . " already exists.", 409);
+                        }
+                    }
+                    $dupRecentStmt = $pdo->prepare("SELECT `id`, `expense_number` FROM `solar_expenses` WHERE `employee_id` = ? AND `expense_date` = ? AND `category` = ? AND `amount` = ? AND COALESCE(`description`, `notes`, '') = ? AND `created_at` >= (NOW() - INTERVAL 15 SECOND) LIMIT 1 FOR UPDATE");
+                    $dupRecentStmt->execute([$resolvedEmployeeId, $expDate, $resolvedCategory, $amt, $resolvedDescription]);
+                    $dupRecent = $dupRecentStmt->fetch(PDO::FETCH_ASSOC);
+                    if ($dupRecent) {
+                        throw new Exception("Duplicate submission prevented: An identical reimbursement ({$dupRecent['expense_number']}) was just recorded.", 409);
+                    }
+                }
 
                 $providedBankId = array_key_exists('bankAccountId', $expPayload)
                     ? trim((string)($expPayload['bankAccountId'] ?? ''))
@@ -6393,15 +6546,20 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                     ]);
                 }
 
-                $stmt = $pdo->prepare("INSERT INTO `solar_expenses` (`id`,`expense_number`,`project_id`,`project_code`,`vendor_id`,`vendor_name`,`creditor_id`,`creditor_name`,`category`,`amount`,`tds_percentage`,`tds_amount`,`net_payable`,`expense_date`,`payment_mode`,`reference_no`,`notes`,`receipt_url`,`approved_by`,`approved_at`,`expense_type`,`is_employee_claim`,`status`,`employee_id`,`employee_name`,`gst_amount`,`itc_eligible`,`bank_account_id`,`expense_account_id`,`journal_entry_id`,`approval_journal_entry_id`,`settlement_method`,`paid_at`,`paid_by`,`approval_history_json`,`rejection_reason`,`tally_sync_status`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,'','NOT SYNCED') ON DUPLICATE KEY UPDATE `project_id`=VALUES(`project_id`),`project_code`=VALUES(`project_code`),`vendor_id`=VALUES(`vendor_id`),`vendor_name`=VALUES(`vendor_name`),`creditor_id`=VALUES(`creditor_id`),`creditor_name`=VALUES(`creditor_name`),`category`=VALUES(`category`),`amount`=VALUES(`amount`),`tds_percentage`=VALUES(`tds_percentage`),`tds_amount`=VALUES(`tds_amount`),`net_payable`=VALUES(`net_payable`),`expense_date`=VALUES(`expense_date`),`payment_mode`=VALUES(`payment_mode`),`reference_no`=VALUES(`reference_no`),`notes`=VALUES(`notes`),`receipt_url`=VALUES(`receipt_url`),`approved_by`=VALUES(`approved_by`),`approved_at`=VALUES(`approved_at`),`expense_type`=VALUES(`expense_type`),`is_employee_claim`=VALUES(`is_employee_claim`),`status`=VALUES(`status`),`employee_id`=VALUES(`employee_id`),`employee_name`=VALUES(`employee_name`),`gst_amount`=VALUES(`gst_amount`),`itc_eligible`=VALUES(`itc_eligible`),`bank_account_id`=VALUES(`bank_account_id`),`expense_account_id`=VALUES(`expense_account_id`),`journal_entry_id`='',`approval_journal_entry_id`=VALUES(`approval_journal_entry_id`),`settlement_method`=VALUES(`settlement_method`),`paid_at`=VALUES(`paid_at`),`paid_by`=VALUES(`paid_by`),`approval_history_json`=VALUES(`approval_history_json`),`rejection_reason`=''");
+                $payrollMonth = substr($expDate, 0, 7);
+                $submittedByVal = trim((string)($existing['submitted_by'] ?? '')) ?: $actorName;
+                $submittedAtVal = trim((string)($existing['submitted_at'] ?? '')) ?: $nowIso;
+
+                $stmt = $pdo->prepare("INSERT INTO `solar_expenses` (`id`,`expense_number`,`project_id`,`project_code`,`vendor_id`,`vendor_name`,`creditor_id`,`creditor_name`,`category`,`amount`,`tds_percentage`,`tds_amount`,`net_payable`,`expense_date`,`payroll_month`,`payment_mode`,`reference_no`,`description`,`notes`,`receipt_url`,`submitted_by`,`submitted_at`,`approved_by`,`approved_at`,`expense_type`,`is_employee_claim`,`status`,`employee_id`,`employee_name`,`gst_amount`,`itc_eligible`,`bank_account_id`,`expense_account_id`,`journal_entry_id`,`approval_journal_entry_id`,`settlement_method`,`paid_at`,`paid_by`,`approval_history_json`,`rejection_reason`,`tally_sync_status`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'',?,?,?,?,?,'','NOT SYNCED') ON DUPLICATE KEY UPDATE `project_id`=VALUES(`project_id`),`project_code`=VALUES(`project_code`),`vendor_id`=VALUES(`vendor_id`),`vendor_name`=VALUES(`vendor_name`),`creditor_id`=VALUES(`creditor_id`),`creditor_name`=VALUES(`creditor_name`),`category`=VALUES(`category`),`amount`=VALUES(`amount`),`tds_percentage`=VALUES(`tds_percentage`),`tds_amount`=VALUES(`tds_amount`),`net_payable`=VALUES(`net_payable`),`expense_date`=VALUES(`expense_date`),`payroll_month`=VALUES(`payroll_month`),`payment_mode`=VALUES(`payment_mode`),`reference_no`=VALUES(`reference_no`),`description`=VALUES(`description`),`notes`=VALUES(`notes`),`receipt_url`=VALUES(`receipt_url`),`submitted_by`=COALESCE(NULLIF(`submitted_by`,''),VALUES(`submitted_by`)),`submitted_at`=COALESCE(NULLIF(`submitted_at`,''),VALUES(`submitted_at`)),`approved_by`=VALUES(`approved_by`),`approved_at`=VALUES(`approved_at`),`expense_type`=VALUES(`expense_type`),`is_employee_claim`=VALUES(`is_employee_claim`),`status`=VALUES(`status`),`employee_id`=VALUES(`employee_id`),`employee_name`=VALUES(`employee_name`),`gst_amount`=VALUES(`gst_amount`),`itc_eligible`=VALUES(`itc_eligible`),`bank_account_id`=VALUES(`bank_account_id`),`expense_account_id`=VALUES(`expense_account_id`),`journal_entry_id`='',`approval_journal_entry_id`=VALUES(`approval_journal_entry_id`),`settlement_method`=VALUES(`settlement_method`),`paid_at`=VALUES(`paid_at`),`paid_by`=VALUES(`paid_by`),`approval_history_json`=VALUES(`approval_history_json`),`rejection_reason`=''");
                 $stmt->execute([
                     $id, $expNo, $expPayload['projectId'] ?? '', $expPayload['projectCode'] ?? '',
                     $vendorId, $storedVendorName, $creditorId, $creditorName,
                     $resolvedCategory, $amt, $tdsPercentage, $tdsAmount, $netPayable,
-                    $expDate, $resolvedPaymentMode,
-                    $expPayload['referenceNo'] ?? '', $expPayload['notes'] ?? '', $expPayload['receiptUrl'] ?? '',
+                    $expDate, $payrollMonth, $resolvedPaymentMode,
+                    $resolvedReferenceNo, $resolvedDescription, $expPayload['notes'] ?? '', $expPayload['receiptUrl'] ?? '',
+                    $submittedByVal, $submittedAtVal,
                     $approvedByVal, $approvedAtVal,
-                    $type, $isEmployeeClaimFlag, $status, $expPayload['employeeId'] ?? '', $employeeName,
+                    $type, $isEmployeeClaimFlag, $status, $resolvedEmployeeId, $employeeName,
                     $gst, $itc, $initialBankId, $expAcc,
                     $approvalJournalPersist, $settlementMethod, $paidAtVal, $paidByVal, json_encode($history)
                 ]);
@@ -6420,9 +6578,9 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
                     $partyType = 'VENDOR';
                     $partyId = $vendorId;
                     $partyName = $storedVendorName;
-                    if (!empty($expPayload['employeeId']) || ($requiresEmployee && $employeeName !== '')) {
+                    if ($resolvedEmployeeId !== '' || ($requiresEmployee && $employeeName !== '')) {
                         $partyType = 'EMPLOYEE';
-                        $partyId = trim((string)($expPayload['employeeId'] ?? ''));
+                        $partyId = $resolvedEmployeeId;
                         $partyName = $employeeName ?: ($storedVendorName ?: 'Employee');
                     } elseif ($creditorId !== '' && $vendorId === '') {
                         $partyType = 'CREDITOR';

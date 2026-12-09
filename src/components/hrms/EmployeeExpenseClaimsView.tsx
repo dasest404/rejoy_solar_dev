@@ -39,6 +39,7 @@ interface EmployeeExpenseClaimsViewProps {
   employees: Employee[];
   openSubmitSignal?: number;
   onClaimsChanged?: () => void;
+  onPendingCountChange?: (pendingCount: number) => void;
 }
 
 interface PendingUploadFile {
@@ -99,6 +100,35 @@ const formatPayrollMonthLabel = (yyyyMm: string): string => {
   return d.toLocaleDateString('en-IN', { month: 'short', year: 'numeric' });
 };
 
+const formatSubmittedDate = (iso?: string | null): string => {
+  const s = String(iso || '').trim();
+  if (!s) return '';
+  const dt = new Date(s);
+  if (Number.isNaN(dt.getTime())) return s.slice(0, 10);
+  return dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+};
+
+const getClaimAttachments = (claim: ExpenseRecord): ExpenseClaimAttachment[] => {
+  const list = Array.isArray(claim.attachments)
+    ? claim.attachments.filter(a => a && a.fileUrl)
+    : [];
+  if (list.length > 0) return list;
+  const legacyUrl = String(claim.receiptUrl || '').trim();
+  if (!legacyUrl) return [];
+  return [
+    {
+      id: `legacy-${claim.id}`,
+      expenseId: claim.id,
+      fileName: legacyUrl.split('/').pop()?.split('?')[0] || 'Bill Receipt',
+      fileUrl: legacyUrl,
+      mimeType: legacyUrl.toLowerCase().includes('.pdf') ? 'application/pdf' : 'image/jpeg',
+      fileSize: 0,
+      uploadedAt: claim.submittedAt || '',
+      uploadedBy: claim.submittedBy || claim.employeeName || ''
+    }
+  ];
+};
+
 const statusBadgeConfig = (status?: string) => {
   const s = String(status || 'PENDING_APPROVAL').toUpperCase();
   if (s === 'PAID') {
@@ -151,7 +181,8 @@ const settlementBadgeConfig = (claim: ExpenseRecord) => {
 export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps> = ({
   employees,
   openSubmitSignal = 0,
-  onClaimsChanged
+  onClaimsChanged,
+  onPendingCountChange
 }) => {
   const { showToast, triggerRefresh } = useApp();
   const { currentUser, hasPermission } = useAuth();
@@ -167,17 +198,31 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
     hasPermission('finance.expenses') ||
     hasPermission('finance.approve');
 
+  const [serverMyEmployee, setServerMyEmployee] = useState<{
+    employeeId: string;
+    authUid?: string;
+    employeeCode?: string;
+    employeeName?: string;
+    department?: string;
+    designation?: string;
+    email?: string;
+    aliasIds?: string[];
+  } | null>(null);
+
   const currentEmployee = useMemo(() => {
     if (!currentUser) return null;
     const uEmail = String(currentUser.email || '').trim().toLowerCase();
     const uName = String(currentUser.name || '').trim().toLowerCase();
     return (
-      employees.find(e => e.id === currentUser.id) ||
+      (serverMyEmployee?.employeeId
+        ? employees.find(e => e.id === serverMyEmployee.employeeId)
+        : null) ||
+      employees.find(e => e.id === currentUser.id || (e as any).authUid === currentUser.id) ||
       employees.find(e => uEmail && String(e.email || '').trim().toLowerCase() === uEmail) ||
       employees.find(e => uName && String(e.name || '').trim().toLowerCase() === uName) ||
       null
     );
-  }, [employees, currentUser]);
+  }, [employees, currentUser, serverMyEmployee]);
 
   const [subTab, setSubTab] = useState<'MY_CLAIMS' | 'APPROVAL_QUEUE' | 'EMPLOYEE_LEDGER'>(() =>
     canReviewClaims ? 'APPROVAL_QUEUE' : 'MY_CLAIMS'
@@ -197,6 +242,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
   const [isFormOpen, setIsFormOpen] = useState(false);
   const [editingClaim, setEditingClaim] = useState<ExpenseRecord | null>(null);
   const [isSavingClaim, setIsSavingClaim] = useState(false);
+  const saveLockRef = useRef(false);
   const [pendingFiles, setPendingFiles] = useState<PendingUploadFile[]>([]);
   const [existingAttachments, setExistingAttachments] = useState<ExpenseClaimAttachment[]>([]);
   const [deletingAttId, setDeletingAttId] = useState<string | null>(null);
@@ -253,11 +299,18 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
     setLoading(true);
     setError(null);
     try {
-      const [fetchedClaims, banks] = await Promise.all([
-        apiClient.getEmployeeExpenseClaims({ scope: canReviewClaims ? 'all' : 'mine' }),
+      const [workspace, banks] = await Promise.all([
+        apiClient.getEmployeeExpenseClaimsWorkspace({ scope: canReviewClaims ? 'all' : 'mine' }),
         canDisburseDirect ? apiClient.getAccountingBankAccounts().catch(() => []) : Promise.resolve([])
       ]);
-      setClaims(Array.isArray(fetchedClaims) ? fetchedClaims : []);
+      const fetchedClaims = Array.isArray(workspace.claims) ? workspace.claims : [];
+      setClaims(fetchedClaims);
+      setServerMyEmployee(workspace.myEmployee || null);
+      const pendingCount = Number(
+        workspace.summary?.pendingCount ??
+          fetchedClaims.filter(c => String(c.status || '').toUpperCase() === 'PENDING_APPROVAL').length
+      );
+      onPendingCountChange?.(Number.isFinite(pendingCount) ? pendingCount : 0);
       if (Array.isArray(banks)) {
         setBankAccounts(banks.filter((b: BankAccount) => b.isActive !== false));
       }
@@ -267,7 +320,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
     } finally {
       setLoading(false);
     }
-  }, [canReviewClaims, canDisburseDirect]);
+  }, [canReviewClaims, canDisburseDirect, onPendingCountChange]);
 
   useEffect(() => {
     loadData();
@@ -306,7 +359,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
     setPendingFiles([]);
     setExistingAttachments([]);
     setFormState({
-      employeeId: currentEmployee?.id || currentUser?.id || '',
+      employeeId: serverMyEmployee?.employeeId || currentEmployee?.id || currentUser?.id || '',
       expenseDate: getLocalDateYYYYMMDD(),
       category: CLAIM_CATEGORIES[0],
       amount: '',
@@ -322,9 +375,9 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
   const handleOpenEditModal = (claim: ExpenseRecord) => {
     setEditingClaim(claim);
     setPendingFiles([]);
-    setExistingAttachments(Array.isArray(claim.attachments) ? claim.attachments : []);
+    setExistingAttachments(getClaimAttachments(claim));
     setFormState({
-      employeeId: claim.employeeId || currentEmployee?.id || '',
+      employeeId: claim.employeeId || serverMyEmployee?.employeeId || currentEmployee?.id || '',
       expenseDate: claim.expenseDate || claim.date || getLocalDateYYYYMMDD(),
       category: claim.category || CLAIM_CATEGORIES[0],
       amount: claim.amount ? String(claim.amount) : '',
@@ -421,6 +474,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
 
   const handleSaveClaim = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (saveLockRef.current || isSavingClaim) return;
     const numAmount = Number(formState.amount);
     if (!Number.isFinite(numAmount) || numAmount <= 0) {
       showToast('Please enter a valid expense amount greater than ₹0.', 'error');
@@ -437,12 +491,13 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
 
     const selectedProject = projects.find(p => p.id === formState.projectId);
 
+    saveLockRef.current = true;
     setIsSavingClaim(true);
     try {
       const payload: any = {
         ...(editingClaim?.id ? { id: editingClaim.id, expenseNumber: editingClaim.expenseNumber } : {}),
-        employeeId: chosenEmp?.id || formState.employeeId || currentUser?.id,
-        employeeName: chosenEmp?.name || currentUser?.name || '',
+        employeeId: chosenEmp?.id || formState.employeeId || serverMyEmployee?.employeeId || currentUser?.id,
+        employeeName: chosenEmp?.name || serverMyEmployee?.employeeName || currentUser?.name || '',
         expenseDate: formState.expenseDate,
         date: formState.expenseDate,
         payrollMonth: deriveMonthPrefix(formState.expenseDate),
@@ -485,6 +540,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
     } catch (err: any) {
       showToast(err?.message || 'Failed to save expense claim.', 'error');
     } finally {
+      saveLockRef.current = false;
       setIsSavingClaim(false);
     }
   };
@@ -515,7 +571,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
   }, []);
 
   const handleOpenAttachmentViewer = async (claim: ExpenseRecord, startIndex = 0) => {
-    const attachments = Array.isArray(claim.attachments) ? claim.attachments : [];
+    const attachments = getClaimAttachments(claim);
     if (attachments.length === 0) return;
     const idx = Math.max(0, Math.min(startIndex, attachments.length - 1));
     setPreviewState({
@@ -659,15 +715,35 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
     }
   };
 
+  const myAliasIds = useMemo(() => {
+    const ids = new Set<string>();
+    const add = (val?: string | null) => {
+      const s = String(val || '').trim();
+      if (s) ids.add(s);
+    };
+    add(serverMyEmployee?.employeeId);
+    add(serverMyEmployee?.authUid);
+    add(serverMyEmployee?.employeeCode);
+    (serverMyEmployee?.aliasIds || []).forEach(add);
+    add(currentEmployee?.id);
+    add((currentEmployee as any)?.authUid);
+    add(currentEmployee?.employeeCode);
+    add(currentUser?.id);
+    add(currentUser?.employeeId);
+    return ids;
+  }, [serverMyEmployee, currentEmployee, currentUser]);
+
   const isClaimMine = useCallback(
     (c: ExpenseRecord) => {
       if (!currentUser) return false;
-      if (currentEmployee && c.employeeId === currentEmployee.id) return true;
-      if (c.employeeId === currentUser.id) return true;
-      if (c.submittedBy && c.submittedBy === currentUser.id) return true;
+      const empId = String(c.employeeId || '').trim();
+      if (empId && myAliasIds.has(empId)) return true;
+      const subId = String((c as any).submittedById || '').trim();
+      if (subId && myAliasIds.has(subId)) return true;
+      if (!canReviewClaims) return true; // Backend already strictly isolates GET /expense-claims for self
       return false;
     },
-    [currentUser, currentEmployee]
+    [currentUser, myAliasIds, canReviewClaims]
   );
 
   const myClaims = useMemo(() => claims.filter(isClaimMine), [claims, isClaimMine]);
@@ -800,7 +876,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
 
     for (const c of claims) {
       const empId = c.employeeId || 'UNKNOWN';
-      const emp = employees.find(e => e.id === empId);
+      const emp = employees.find(e => e.id === empId || (e as any).authUid === empId || e.employeeCode === empId);
       const existing = map.get(empId) || {
         employeeId: empId,
         employeeName: emp?.name || c.employeeName || 'Employee',
@@ -1215,7 +1291,8 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                   const smBadge = settlementBadgeConfig(claim);
                   const statusUpper = String(claim.status || 'PENDING_APPROVAL').toUpperCase();
                   const settlementUpper = String(claim.settlementMethod || 'NONE').toUpperCase();
-                  const attList = Array.isArray(claim.attachments) ? claim.attachments : [];
+                  const attList = getClaimAttachments(claim);
+                  const submittedLabel = formatSubmittedDate(claim.submittedAt || claim.createdAt);
                   const isMine = isClaimMine(claim);
                   const canEditThis =
                     (statusUpper === 'PENDING_APPROVAL' || statusUpper === 'REJECTED') &&
@@ -1235,8 +1312,13 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                             {claim.expenseNumber || claim.id}
                           </div>
                           <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
-                            {claim.expenseDate || claim.date} · {formatPayrollMonthLabel(claim.payrollMonth || deriveMonthPrefix(claim.expenseDate || claim.date))}
+                            Exp: {claim.expenseDate || claim.date} · {formatPayrollMonthLabel(claim.payrollMonth || deriveMonthPrefix(claim.expenseDate || claim.date))}
                           </div>
+                          {submittedLabel && (
+                            <div className="text-[10px] text-slate-400 mt-0.5">
+                              Submitted: {submittedLabel}
+                            </div>
+                          )}
                           {subTab === 'APPROVAL_QUEUE' && (
                             <div className="text-[11px] font-semibold text-slate-800 mt-1">
                               {claim.employeeName || 'Employee'}
@@ -1382,7 +1464,8 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                     const smBadge = settlementBadgeConfig(claim);
                     const statusUpper = String(claim.status || 'PENDING_APPROVAL').toUpperCase();
                     const settlementUpper = String(claim.settlementMethod || 'NONE').toUpperCase();
-                    const attList = Array.isArray(claim.attachments) ? claim.attachments : [];
+                    const attList = getClaimAttachments(claim);
+                    const submittedLabel = formatSubmittedDate(claim.submittedAt || claim.createdAt);
                     const isMine = isClaimMine(claim);
                     const canEditThis =
                       (statusUpper === 'PENDING_APPROVAL' || statusUpper === 'REJECTED') &&
@@ -1400,9 +1483,14 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                           <div className="font-mono font-bold text-slate-900">
                             {claim.expenseNumber || claim.id}
                           </div>
-                          <div className="text-[11px] text-slate-500 font-mono mt-0.5">
-                            {claim.expenseDate || claim.date}
+                          <div className="text-[11px] text-slate-600 font-mono mt-0.5">
+                            Exp: {claim.expenseDate || claim.date}
                           </div>
+                          {submittedLabel && (
+                            <div className="text-[10px] text-slate-500 mt-0.5">
+                              Submitted: {submittedLabel}
+                            </div>
+                          )}
                           <div className="text-[10px] text-slate-400 mt-0.5">
                             Cycle: {formatPayrollMonthLabel(claim.payrollMonth || deriveMonthPrefix(claim.expenseDate || claim.date))}
                           </div>
@@ -1630,6 +1718,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                       readOnly
                       value={
                         employees.find(e => e.id === formState.employeeId)?.name ||
+                        serverMyEmployee?.employeeName ||
                         currentEmployee?.name ||
                         currentUser?.name ||
                         'Current Employee'
