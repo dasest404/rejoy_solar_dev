@@ -132,11 +132,11 @@ const MainLayout: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50/60 text-slate-900 flex flex-col font-sans antialiased selection:bg-amber-100 selection:text-amber-900 overflow-x-hidden">
+    <div className="min-h-screen bg-slate-50/60 text-slate-900 flex flex-col font-sans antialiased selection:bg-amber-100 selection:text-amber-900 overflow-x-clip">
       {/* Top Universal App Header */}
       <Header onToggleMobileMenu={() => setIsMobileMenuOpen(prev => !prev)} />
 
-      <div className="flex flex-1 min-w-0">
+      <div className="flex flex-1 min-w-0 pt-16">
         {/* Desktop Collapsible Navigation Sidebar */}
         <Sidebar isOpen={isMobileMenuOpen} onCloseMobile={() => setIsMobileMenuOpen(false)} />
 

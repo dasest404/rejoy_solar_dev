@@ -35,7 +35,7 @@ export const Header: React.FC<HeaderProps> = ({ onToggleMobileMenu }) => {
   if (!currentUser) return null;
 
   return (
-    <header className="sticky top-0 z-30 flex items-center justify-between h-16 px-3 sm:px-6 bg-white border-b border-slate-200/80 shadow-2xs">
+    <header className="fixed top-0 left-0 right-0 z-40 flex items-center justify-between h-16 px-3 sm:px-6 bg-white border-b border-slate-200/80 shadow-2xs">
       {/* Left: Mobile hamburger & Brand */}
       <div className="flex items-center gap-2 sm:gap-3 min-w-0">
         <button

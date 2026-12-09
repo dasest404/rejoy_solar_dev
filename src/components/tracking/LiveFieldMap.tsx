@@ -481,7 +481,7 @@ export const LiveFieldMap: React.FC<LiveFieldMapProps> = ({
   return (
     <div
       className={`relative w-full rounded-2xl overflow-hidden border border-slate-200 shadow-2xs bg-slate-100 flex-1 flex flex-col ${
-        isFullscreen ? 'fixed inset-0 z-50 rounded-none border-none' : `h-full ${minHeightClass}`
+        isFullscreen ? 'fixed inset-0 z-50 rounded-none border-none' : `z-0 h-full ${minHeightClass}`
       }`}
     >
       {toastMessage && (
