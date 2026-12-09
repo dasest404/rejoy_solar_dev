@@ -132,23 +132,23 @@ const MainLayout: React.FC = () => {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50/60 text-slate-900 flex flex-col font-sans antialiased selection:bg-amber-100 selection:text-amber-900">
+    <div className="min-h-screen bg-slate-50/60 text-slate-900 flex flex-col font-sans antialiased selection:bg-amber-100 selection:text-amber-900 overflow-x-hidden">
       {/* Top Universal App Header */}
       <Header onToggleMobileMenu={() => setIsMobileMenuOpen(prev => !prev)} />
 
-      <div className="flex flex-1 overflow-hidden">
+      <div className="flex flex-1 min-w-0">
         {/* Desktop Collapsible Navigation Sidebar */}
         <Sidebar isOpen={isMobileMenuOpen} onCloseMobile={() => setIsMobileMenuOpen(false)} />
 
         {/* Primary Operational Stage Canvas */}
-        <main className="flex-1 overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 pb-24 md:pb-8 lg:ml-64">
-          {(bootstrapStatus === 'error' || syncError) && (
+        <main className="flex-1 min-w-0 overflow-y-auto px-3.5 sm:px-6 lg:px-8 py-4 sm:py-6 pb-24 lg:pb-8 lg:ml-64">
+          {bootstrapStatus === 'error' && (
             <div className="mb-4 rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-rose-900 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="flex items-start gap-2.5 text-xs">
+              <div className="flex items-start gap-2.5 text-xs min-w-0">
                 <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                <div>
-                  <p className="font-bold text-rose-950">MySQL Database Synchronization Alert</p>
-                  <p className="text-rose-800 mt-0.5">{syncError || bootstrapError || 'Unable to synchronize with the production MySQL database.'}</p>
+                <div className="min-w-0">
+                  <p className="font-bold text-rose-950">Database Connection Issue</p>
+                  <p className="text-rose-800 mt-0.5 break-words">{bootstrapError || syncError || 'Unable to connect to the production MySQL database.'}</p>
                 </div>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -156,16 +156,16 @@ const MainLayout: React.FC = () => {
                   type="button"
                   onClick={handleRetrySync}
                   disabled={isRetryingSync}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors disabled:opacity-50 cursor-pointer"
+                  className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold transition-colors disabled:opacity-50 cursor-pointer"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isRetryingSync ? 'animate-spin' : ''}`} />
-                  <span>{isRetryingSync ? 'Retrying...' : 'Retry MySQL Sync'}</span>
+                  <span>{isRetryingSync ? 'Retrying...' : 'Retry Connection'}</span>
                 </button>
-                {syncError && bootstrapStatus !== 'error' && (
+                {syncError && (
                   <button
                     type="button"
                     onClick={clearSyncError}
-                    className="p-1.5 text-rose-500 hover:text-rose-800 rounded-lg cursor-pointer"
+                    className="p-2 text-rose-500 hover:text-rose-800 rounded-lg cursor-pointer"
                     title="Dismiss alert"
                   >
                     <X className="w-4 h-4" />
@@ -174,7 +174,7 @@ const MainLayout: React.FC = () => {
               </div>
             </div>
           )}
-          <div className="w-full">
+          <div className="w-full min-w-0">
             <Suspense fallback={<ViewLoader />}>
               {renderActiveView()}
             </Suspense>

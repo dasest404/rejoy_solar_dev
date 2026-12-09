@@ -79,6 +79,13 @@ const classifyEmployeeLoadError = (err: any): EmployeeLoadError => {
   };
 };
 
+const getLocalDateYYYYMMDD = (d: Date = new Date()): string => {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
+
 const formatINR = (val: number | string | undefined | null): string => {
   if (val === undefined || val === null || val === '') return '0';
   const num = Number(val);
@@ -89,7 +96,6 @@ const formatINR = (val: number | string | undefined | null): string => {
 export const HrmsView: React.FC = () => {
   const { showToast, openImportExportModal, triggerRefresh, refreshTrigger, activeHrmsTab, setActiveHrmsTab } = useApp();
   const { currentUser, hasPermission, isAuthenticated, loading: authLoading } = useAuth();
-  const { revision } = useModuleData(['attendance', 'payslips', 'holidays', 'expenses', 'projects']);
 
   const canManageHr = hasPermission('hrms.manage');
   const canViewDirectory = hasPermission('hrms.view') || canManageHr;
@@ -112,6 +118,23 @@ export const HrmsView: React.FC = () => {
     if (activeHrmsTab) return activeHrmsTab;
     return hasPermission('hrms.view') || hasPermission('hrms.manage') ? 'EMPLOYEES' : 'EXPENSES';
   });
+
+  const moduleCollections = useMemo(() => {
+    switch (activeTab) {
+      case 'ATTENDANCE':
+        return ['attendance', 'projects'];
+      case 'PAYROLL':
+        return ['payslips', 'attendance', 'holidays'];
+      case 'EXPENSES':
+        return ['expenses'];
+      case 'EMPLOYEES':
+      case 'LEAVES':
+      default:
+        return [];
+    }
+  }, [activeTab]);
+
+  const { revision } = useModuleData(moduleCollections);
 
   const setActiveTab = useCallback(
     (tab: 'EMPLOYEES' | 'ATTENDANCE' | 'PAYROLL' | 'LEAVES' | 'EXPENSES') => {
@@ -435,39 +458,48 @@ export const HrmsView: React.FC = () => {
     );
   }, [attendance, searchTerm]);
 
-  // Quick Live GPS Punch
+  // Quick Live GPS Punch (delegates cleanly to multi-session /attendance/start-work endpoint)
   const handlePunchAttendance = async () => {
     if (isPunching) return;
     setIsPunching(true);
     try {
       const gps = await getCurrentGPSPosition();
-
-      const now = new Date();
-      const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-      const newRecord: AttendanceRecord = {
-        id: `att-${Date.now()}`,
-        employeeId: currentUser.id,
-        employeeName: currentUser.name,
-        date: now.toISOString().slice(0, 10),
-        checkInTime: timeStr,
-        checkInGps: `${gps.latitude}, ${gps.longitude}`,
-        gpsCheckIn: {
+      const todayStr = getLocalDateYYYYMMDD();
+      const res = await apiClient.startWork({
+        workDate: todayStr,
+        gps: {
           latitude: gps.latitude,
           longitude: gps.longitude,
           locationName: gps.locationName
         },
-        siteLocation: gps.locationName,
-        status: 'PRESENT'
-      };
+        siteLocation: gps.locationName
+      });
 
-      await storageService.saveAttendanceRecordAsync(newRecord);
-      showToast(`Punch In recorded at ${timeStr} with GPS coordinates (${gps.latitude}°, ${gps.longitude}°)`, 'success');
+      if (res?.attendance) {
+        storageService.upsertLocalAttendanceRecord(res.attendance);
+      }
+
+      const timeStr =
+        res?.activeSession?.startTime ||
+        res?.attendance?.checkInTime ||
+        new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+      showToast(
+        `Work started at ${timeStr} with GPS (${gps.latitude}°, ${gps.longitude}°)`,
+        'success'
+      );
+      window.dispatchEvent(new CustomEvent('solarpulse_work_status_changed'));
       triggerRefresh();
       setLocalUpdateCounter(c => c + 1);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Failed to save attendance punch-in to MySQL.';
-      showToast(msg, 'error');
+      const status = (err as any)?.status;
+      const msg =
+        status === 409
+          ? 'A work session is already running. Click Stop Work on your Today Work Attendance card to end it.'
+          : err instanceof Error
+            ? err.message
+            : 'Failed to start work session in MySQL.';
+      showToast(msg, status === 409 ? 'warning' : 'error');
     } finally {
       setIsPunching(false);
     }
@@ -745,15 +777,15 @@ export const HrmsView: React.FC = () => {
   };
 
   return (
-    <div className="space-y-6 animate-in fade-in duration-150">
+    <div className="space-y-5 sm:space-y-6 animate-in fade-in duration-150 min-w-0">
       {/* Top Header */}
-      <div className="bg-white rounded-2xl p-5 sm:p-6 border border-slate-200/80 shadow-2xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div>
-          <div className="flex items-center gap-2">
+      <div className="bg-white rounded-2xl p-4 sm:p-6 border border-slate-200/80 shadow-2xs flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs font-bold text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md">
               Human Capital & Field Ops
             </span>
-            <span className="text-xs text-slate-400">•</span>
+            <span className="text-xs text-slate-400 hidden sm:inline">•</span>
             <span className="text-xs text-slate-500 font-medium">Field Workforce, GPS Punch-in & Attendance</span>
           </div>
           <h1 className="text-xl sm:text-2xl font-black text-slate-900 tracking-tight mt-1">
@@ -767,9 +799,9 @@ export const HrmsView: React.FC = () => {
             <button
               type="button"
               onClick={handleOpenAddEmployee}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-slate-800 bg-amber-100/80 hover:bg-amber-200/80 border border-amber-300/80 rounded-xl transition-all shadow-2xs cursor-pointer"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 px-3.5 py-2 text-xs font-bold text-slate-800 bg-amber-100/80 hover:bg-amber-200/80 border border-amber-300/80 rounded-xl transition-all shadow-2xs cursor-pointer"
             >
-              <UserPlus className="w-4 h-4 text-amber-800" />
+              <UserPlus className="w-4 h-4 text-amber-800 shrink-0" />
               <span>Add Employee</span>
             </button>
           )}
@@ -779,9 +811,9 @@ export const HrmsView: React.FC = () => {
             <button
               type="button"
               onClick={handleOpenAddAttendance}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-xl transition-all shadow-2xs cursor-pointer"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 px-3.5 py-2 text-xs font-bold text-white bg-slate-900 hover:bg-slate-800 rounded-xl transition-all shadow-2xs cursor-pointer"
             >
-              <UserCheck className="w-4 h-4 text-amber-400" />
+              <UserCheck className="w-4 h-4 text-amber-400 shrink-0" />
               <span>Record Attendance</span>
             </button>
           )}
@@ -792,10 +824,10 @@ export const HrmsView: React.FC = () => {
               type="button"
               onClick={handlePunchAttendance}
               disabled={isPunching}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-all shadow-2xs disabled:opacity-50 cursor-pointer"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 px-4 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-xl transition-all shadow-2xs disabled:opacity-50 cursor-pointer"
             >
-              <MapPin className="w-4 h-4" />
-              <span>{isPunching ? 'Verifying GPS...' : 'Punch In with Live GPS'}</span>
+              <MapPin className="w-4 h-4 shrink-0" />
+              <span>{isPunching ? 'Verifying GPS...' : 'Start Work (GPS)'}</span>
             </button>
           )}
 
@@ -807,9 +839,9 @@ export const HrmsView: React.FC = () => {
                 setActiveTab('LEAVES');
                 setLeaveApplySignal(s => s + 1);
               }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-slate-800 bg-amber-100/80 hover:bg-amber-200/80 border border-amber-300/80 rounded-xl transition-all shadow-2xs cursor-pointer"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 px-3.5 py-2 text-xs font-bold text-slate-800 bg-amber-100/80 hover:bg-amber-200/80 border border-amber-300/80 rounded-xl transition-all shadow-2xs cursor-pointer"
             >
-              <CalendarPlus className="w-4 h-4 text-amber-800" />
+              <CalendarPlus className="w-4 h-4 text-amber-800 shrink-0" />
               <span>Apply Leave</span>
             </button>
           )}
@@ -822,9 +854,9 @@ export const HrmsView: React.FC = () => {
                 setActiveTab('EXPENSES');
                 setExpenseSubmitSignal(s => s + 1);
               }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl transition-all shadow-2xs cursor-pointer"
+              className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 px-3.5 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl transition-all shadow-2xs cursor-pointer"
             >
-              <Receipt className="w-4 h-4" />
+              <Receipt className="w-4 h-4 shrink-0" />
               <span>Submit Expense Claim</span>
             </button>
           )}
@@ -833,22 +865,22 @@ export const HrmsView: React.FC = () => {
           <button
             type="button"
             onClick={() => openImportExportModal(activeTab === 'ATTENDANCE' ? 'Attendance' : 'Employees')}
-            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl shadow-2xs transition-colors cursor-pointer"
+            className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 px-3 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl shadow-2xs transition-colors cursor-pointer"
           >
-            <FileSpreadsheet className="w-3.5 h-3.5 text-slate-500" />
+            <FileSpreadsheet className="w-3.5 h-3.5 text-slate-500 shrink-0" />
             <span>Excel Hub</span>
           </button>
         </div>
       </div>
 
       {/* Navigation Tabs and Search */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-2xs">
-        <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-xl">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white p-3 sm:p-3.5 rounded-2xl border border-slate-200/80 shadow-2xs min-w-0">
+        <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl overflow-x-auto max-w-full">
           {canViewDirectory && (
             <button
               type="button"
               onClick={() => setActiveTab('EMPLOYEES')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+              className={`min-h-[40px] sm:min-h-0 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
                 activeTab === 'EMPLOYEES' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -859,7 +891,7 @@ export const HrmsView: React.FC = () => {
             <button
               type="button"
               onClick={() => setActiveTab('ATTENDANCE')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+              className={`min-h-[40px] sm:min-h-0 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
                 activeTab === 'ATTENDANCE' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -870,7 +902,7 @@ export const HrmsView: React.FC = () => {
             <button
               type="button"
               onClick={() => setActiveTab('PAYROLL')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+              className={`min-h-[40px] sm:min-h-0 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                 activeTab === 'PAYROLL' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
@@ -881,11 +913,11 @@ export const HrmsView: React.FC = () => {
             <button
               type="button"
               onClick={() => setActiveTab('LEAVES')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+              className={`min-h-[40px] sm:min-h-0 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                 activeTab === 'LEAVES' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Calendar className="w-3.5 h-3.5 text-amber-700" />
+              <Calendar className="w-3.5 h-3.5 text-amber-700 shrink-0" />
               <span>Leave Management</span>
             </button>
           )}
@@ -893,14 +925,14 @@ export const HrmsView: React.FC = () => {
             <button
               type="button"
               onClick={() => setActiveTab('EXPENSES')}
-              className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+              className={`min-h-[40px] sm:min-h-0 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                 activeTab === 'EXPENSES' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Receipt className="w-3.5 h-3.5 text-amber-700" />
+              <Receipt className="w-3.5 h-3.5 text-amber-700 shrink-0" />
               <span>Expense Claims</span>
               {pendingExpenseClaimsCount > 0 && (
-                <span className="px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-mono font-bold">
+                <span className="px-1.5 py-0.2 rounded bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-mono font-bold tabular-nums">
                   {pendingExpenseClaimsCount}
                 </span>
               )}
@@ -909,8 +941,8 @@ export const HrmsView: React.FC = () => {
         </div>
 
         {(activeTab === 'EMPLOYEES' || activeTab === 'ATTENDANCE') && (
-          <div className="relative w-full sm:w-72">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+          <div className="relative w-full sm:w-72 shrink-0">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={searchTerm}
@@ -920,7 +952,7 @@ export const HrmsView: React.FC = () => {
                   ? 'Search employee, role, code, site...'
                   : 'Search employee, date, location...'
               }
-              className="w-full text-xs pl-8 pr-3 py-2 border border-slate-200 rounded-xl bg-white focus:outline-hidden focus:ring-2 focus:ring-amber-500"
+              className="w-full min-h-[44px] sm:min-h-0 text-xs pl-8 pr-3 py-2 border border-slate-200 rounded-xl bg-white focus:outline-hidden focus:ring-2 focus:ring-amber-500"
             />
           </div>
         )}
@@ -1140,7 +1172,7 @@ export const HrmsView: React.FC = () => {
                             onClick={() => handleOpenEditEmployee(e)}
                             aria-label={`Edit ${e.name}`}
                             title="Edit Employee"
-                            className="p-1.5 text-slate-400 hover:text-amber-700 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
+                            className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-1.5 text-slate-400 hover:text-amber-700 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
                           >
                             <Pencil className="w-3.5 h-3.5" />
                           </button>
@@ -1153,7 +1185,7 @@ export const HrmsView: React.FC = () => {
                             onClick={() => handleOpenDeleteEmployee(e)}
                             aria-label={`Delete ${e.name}`}
                             title="Delete Employee"
-                            className="p-1.5 text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
+                            className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-1.5 text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
                           >
                             <Trash2 className="w-3.5 h-3.5" />
                           </button>
@@ -1290,7 +1322,7 @@ export const HrmsView: React.FC = () => {
               <button
                 type="button"
                 onClick={handleOpenAddAttendance}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl transition-colors cursor-pointer"
+                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 px-3 py-1.5 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl transition-colors cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
                 <span>Record Field Check-In</span>
@@ -1298,7 +1330,156 @@ export const HrmsView: React.FC = () => {
             )}
           </div>
 
-          <div className="overflow-x-auto">
+          {/* Mobile Card Layout (< md) */}
+          <div className="md:hidden divide-y divide-slate-100">
+            {filteredAttendance.length === 0 ? (
+              <div className="py-10 px-4 text-center text-xs text-slate-400">
+                No attendance records found matching your filter.
+              </div>
+            ) : (
+              filteredAttendance.map(a => {
+                const fuelKm = a.fuelExpense
+                  ? a.fuelExpense.totalKmDriven ||
+                    Math.max(0, Number(a.fuelExpense.finalOdometerReading) - Number(a.fuelExpense.initialOdometerReading))
+                  : 0;
+                const hasFuel = Boolean(a.fuelExpense) && fuelKm > 0;
+                const fuelStatus = a.fuelExpense?.approvalStatus || 'PENDING';
+                const gpsDisplay =
+                  typeof a.checkInGps === 'object' &&
+                  a.checkInGps !== null &&
+                  typeof a.checkInGps.latitude === 'number' &&
+                  typeof a.checkInGps.longitude === 'number'
+                    ? `${a.checkInGps.latitude.toFixed(4)}°, ${a.checkInGps.longitude.toFixed(4)}°`
+                    : typeof a.checkInGps === 'string'
+                      ? a.checkInGps
+                      : '-';
+
+                return (
+                  <div key={a.id} className="p-4 space-y-2.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-8 h-8 rounded-full bg-slate-100 text-slate-700 flex items-center justify-center font-bold text-xs shrink-0">
+                          {(a.employeeName || 'EM').slice(0, 2).toUpperCase()}
+                        </div>
+                        <div className="min-w-0">
+                          <p className="font-bold text-slate-900 truncate">{a.employeeName || 'Staff Member'}</p>
+                          <p className="text-[11px] font-mono tabular-nums text-slate-500">{a.date}</p>
+                        </div>
+                      </div>
+                      <span className={`text-[10px] px-2 py-0.5 rounded-md font-bold border shrink-0 ${getAttendanceStatusBadge(a.status)}`}>
+                        {a.status}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/70 tabular-nums">
+                      <div>
+                        <span className="text-[10px] uppercase font-bold text-slate-400 block">Check-In</span>
+                        <span className="font-semibold text-slate-800">{a.checkInTime || '-'}</span>
+                      </div>
+                      <div>
+                        <span className="text-[10px] uppercase font-bold text-slate-400 block">Check-Out</span>
+                        <span className={a.checkOutTime ? 'font-semibold text-slate-800' : 'text-slate-400 italic'}>
+                          {a.checkOutTime || 'In Field'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1 text-[11px] text-slate-600">
+                      <p className="flex items-center gap-1.5">
+                        <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span className="truncate font-medium text-slate-800">{a.siteLocation || 'General Site'}</span>
+                        {gpsDisplay !== '-' && (
+                          <span className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0">({gpsDisplay})</span>
+                        )}
+                      </p>
+                      {a.totalDurationText && (
+                        <p className="text-[11px] text-emerald-700 font-semibold tabular-nums">
+                          Worked Duration: {a.totalDurationText}
+                        </p>
+                      )}
+                    </div>
+
+                    {hasFuel && (
+                      <div className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200/80 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-amber-900 tabular-nums">🚗 Fuel Claim: {fuelKm} km</span>
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                            fuelStatus === 'APPROVED'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : fuelStatus === 'REJECTED'
+                                ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                : 'bg-amber-100 text-amber-800 border-amber-300'
+                          }`}>
+                            {fuelStatus}
+                          </span>
+                        </div>
+                        {canApproveFuel && fuelStatus !== 'APPROVED' && (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={updatingFuelId === a.id}
+                              onClick={() => handleUpdateFuelApproval(a.id, 'APPROVED')}
+                              className="flex-1 min-h-[44px] px-3 py-2 text-xs font-bold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
+                            >
+                              {updatingFuelId === a.id ? 'Saving...' : 'Approve Fuel'}
+                            </button>
+                            {fuelStatus !== 'REJECTED' && (
+                              <button
+                                type="button"
+                                disabled={updatingFuelId === a.id}
+                                onClick={() =>
+                                  setFuelRejectModal({
+                                    isOpen: true,
+                                    attendanceId: a.id,
+                                    employeeName: a.employeeName || 'Employee',
+                                    date: a.date,
+                                    km: fuelKm,
+                                    reason: '',
+                                    error: null
+                                  })
+                                }
+                                className="flex-1 min-h-[44px] px-3 py-2 text-xs font-bold rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 disabled:opacity-50 cursor-pointer"
+                              >
+                                Reject
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {(canManageHr || canDeleteHr) && (
+                      <div className="flex items-center justify-end gap-2 pt-1">
+                        {canManageHr && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditAttendance(a)}
+                            className="min-h-[44px] px-3 py-2 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-amber-50 hover:text-amber-800 rounded-lg cursor-pointer"
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            <span>Edit</span>
+                          </button>
+                        )}
+                        {canDeleteHr && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenDeleteAttendance(a)}
+                            className="min-h-[44px] px-3 py-2 inline-flex items-center gap-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-lg cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Desktop Table (>= md) */}
+          <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 text-slate-500 font-bold uppercase tracking-wider border-b border-slate-200">
                 <tr>
@@ -1330,14 +1511,14 @@ export const HrmsView: React.FC = () => {
                           <span>{a.employeeName || 'Staff Member'}</span>
                         </div>
                       </td>
-                      <td className="py-3.5 px-4 text-slate-600">{a.date}</td>
-                      <td className="py-3.5 px-4 font-semibold text-slate-800">
+                      <td className="py-3.5 px-4 text-slate-600 tabular-nums">{a.date}</td>
+                      <td className="py-3.5 px-4 font-semibold text-slate-800 tabular-nums">
                         <div className="flex items-center gap-1.5">
                           <Clock className="w-3 h-3 text-slate-400" />
                           <span>{a.checkInTime}</span>
                         </div>
                       </td>
-                      <td className="py-3.5 px-4 text-slate-500">
+                      <td className="py-3.5 px-4 text-slate-500 tabular-nums">
                         {a.checkOutTime ? (
                           <div className="flex items-center gap-1.5">
                             <Clock className="w-3 h-3 text-slate-400" />
@@ -1352,7 +1533,7 @@ export const HrmsView: React.FC = () => {
                           {a.status}
                         </span>
                       </td>
-                      <td className="py-3.5 px-4 font-mono text-[11px] text-slate-500">
+                      <td className="py-3.5 px-4 font-mono tabular-nums text-[11px] text-slate-500">
                         <div className="flex items-center gap-1">
                           <MapPin className="w-3 h-3 text-emerald-600 shrink-0" />
                           <span>
@@ -1376,7 +1557,7 @@ export const HrmsView: React.FC = () => {
                             return (
                               <div className="pt-1.5 space-y-1">
                                 <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200">
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200 tabular-nums">
                                     <span>🚗 {fuelKm} km</span>
                                   </span>
                                   <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold border ${
@@ -1499,7 +1680,7 @@ export const HrmsView: React.FC = () => {
                   aria-label="Filter by Payroll Period"
                   value={selectedCycle}
                   onChange={e => setSelectedCycle(e.target.value)}
-                  className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 focus:ring-2 focus:ring-amber-500 text-slate-800 cursor-pointer shadow-2xs"
+                  className="min-h-[44px] sm:min-h-0 text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 focus:ring-2 focus:ring-amber-500 text-slate-800 cursor-pointer shadow-2xs"
                 >
                   {payrollYearGroups.map(group => (
                     <optgroup key={group.year} label={group.groupLabel}>
@@ -1516,11 +1697,11 @@ export const HrmsView: React.FC = () => {
 
             <div className="flex flex-wrap items-center gap-2">
               {/* Status filter buttons */}
-              <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs">
+              <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs overflow-x-auto max-w-full">
                 <button
                   type="button"
                   onClick={() => setPayrollStatusFilter('ALL')}
-                  className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
+                  className={`min-h-[40px] sm:min-h-0 px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
                     payrollStatusFilter === 'ALL'
                       ? 'bg-white text-slate-900 shadow-2xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -1531,7 +1712,7 @@ export const HrmsView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setPayrollStatusFilter('GENERATED')}
-                  className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
+                  className={`min-h-[40px] sm:min-h-0 px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
                     payrollStatusFilter === 'GENERATED'
                       ? 'bg-white text-emerald-800 shadow-2xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -1542,7 +1723,7 @@ export const HrmsView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => setPayrollStatusFilter('PENDING')}
-                  className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
+                  className={`min-h-[40px] sm:min-h-0 px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
                     payrollStatusFilter === 'PENDING'
                       ? 'bg-white text-amber-800 shadow-2xs'
                       : 'text-slate-600 hover:text-slate-900'
@@ -1557,7 +1738,7 @@ export const HrmsView: React.FC = () => {
                 <button
                   type="button"
                   onClick={() => handleOpenGeneratePayslip()}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-2xs transition-colors cursor-pointer"
+                  className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 px-3.5 py-1.5 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-2xs transition-colors cursor-pointer"
                 >
                   <Plus className="w-3.5 h-3.5" />
                   <span>Generate Payslip</span>
@@ -1570,37 +1751,37 @@ export const HrmsView: React.FC = () => {
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
             <div className="bg-white p-3.5 rounded-xl border border-slate-200/80 shadow-2xs">
               <span className="text-[10px] uppercase font-bold text-slate-400 block mb-0.5">Fixed Base Payroll</span>
-              <span className="text-sm font-bold text-slate-800">₹{formatINR(payrollSummary.totalBaseSalary)}</span>
+              <span className="text-sm font-bold text-slate-800 tabular-nums">₹{formatINR(payrollSummary.totalBaseSalary)}</span>
               <span className="text-[10px] text-slate-400 block mt-0.5">Master rates</span>
             </div>
 
             <div className="bg-white p-3.5 rounded-xl border border-slate-200/80 shadow-2xs">
               <span className="text-[10px] uppercase font-bold text-emerald-600 block mb-0.5">Overtime Amount</span>
-              <span className="text-sm font-bold text-emerald-700">+₹{formatINR(payrollSummary.totalOvertime)}</span>
+              <span className="text-sm font-bold text-emerald-700 tabular-nums">+₹{formatINR(payrollSummary.totalOvertime)}</span>
               <span className="text-[10px] text-slate-400 block mt-0.5">Variable earnings</span>
             </div>
 
             <div className="bg-white p-3.5 rounded-xl border border-slate-200/80 shadow-2xs">
               <span className="text-[10px] uppercase font-bold text-sky-600 block mb-0.5">Approved Expenses</span>
-              <span className="text-sm font-bold text-sky-700">+₹{formatINR(payrollSummary.totalExpenses)}</span>
+              <span className="text-sm font-bold text-sky-700 tabular-nums">+₹{formatINR(payrollSummary.totalExpenses)}</span>
               <span className="text-[10px] text-slate-400 block mt-0.5">Travel & site claims</span>
             </div>
 
             <div className="bg-white p-3.5 rounded-xl border border-slate-200/80 shadow-2xs">
               <span className="text-[10px] uppercase font-bold text-rose-600 block mb-0.5">Total Deductions</span>
-              <span className="text-sm font-bold text-rose-700">-₹{formatINR(payrollSummary.totalDeductions)}</span>
+              <span className="text-sm font-bold text-rose-700 tabular-nums">-₹{formatINR(payrollSummary.totalDeductions)}</span>
               <span className="text-[10px] text-slate-400 block mt-0.5">PF, TDS & statutory</span>
             </div>
 
             <div className="bg-white p-3.5 rounded-xl border border-emerald-200 shadow-2xs bg-emerald-50/30">
               <span className="text-[10px] uppercase font-bold text-emerald-800 block mb-0.5">Total Net Disbursed</span>
-              <span className="text-sm font-black text-emerald-800">₹{formatINR(payrollSummary.totalNetPay)}</span>
-              <span className="text-[10px] text-emerald-600 block mt-0.5">{payrollSummary.generatedCount} vouchers</span>
+              <span className="text-sm font-black text-emerald-800 tabular-nums">₹{formatINR(payrollSummary.totalNetPay)}</span>
+              <span className="text-[10px] text-emerald-600 block mt-0.5 tabular-nums">{payrollSummary.generatedCount} vouchers</span>
             </div>
 
             <div className="bg-white p-3.5 rounded-xl border border-slate-200/80 shadow-2xs">
               <span className="text-[10px] uppercase font-bold text-slate-400 block mb-0.5">Cycle Completion</span>
-              <span className="text-sm font-bold text-slate-900">
+              <span className="text-sm font-bold text-slate-900 tabular-nums">
                 {payrollSummary.generatedCount} / {payrollSummary.totalEmployees}
               </span>
               <div className="w-full bg-slate-100 rounded-full h-1.5 mt-1.5 overflow-hidden">
@@ -1614,9 +1795,127 @@ export const HrmsView: React.FC = () => {
             </div>
           </div>
 
-          {/* Comprehensive Payroll Register Table */}
+          {/* Comprehensive Payroll Register */}
           <div className="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
-            <div className="overflow-x-auto">
+            {/* Mobile Card Layout (< md) */}
+            <div className="md:hidden divide-y divide-slate-100">
+              {filteredPayrollRows.length === 0 ? (
+                <div className="py-10 px-4 text-center text-xs text-slate-400">
+                  No employee payroll records found matching your filter for {selectedCycle}.
+                </div>
+              ) : (
+                filteredPayrollRows.map(row => {
+                  const emp = row.employee;
+                  const slip = row.payslip;
+                  const otPlusAllow = slip ? Number(slip.overtimeAmount || 0) + Number(slip.allowancesAmount || 0) : 0;
+                  const expTotal = slip ? Number(slip.totalAdditionalExpenses || 0) + Number(slip.totalExpenseReimbursements || 0) : 0;
+
+                  return (
+                    <div key={emp.id} className="p-4 space-y-3 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <div className="w-8 h-8 rounded-full bg-slate-100 text-slate-800 flex items-center justify-center font-bold text-xs shrink-0">
+                            {(emp.name || 'EM').slice(0, 2).toUpperCase()}
+                          </div>
+                          <div className="min-w-0">
+                            <span className="font-bold text-slate-900 block truncate">{emp.name || 'Employee'}</span>
+                            <span className="font-mono text-[10px] text-slate-500 block truncate">
+                              {emp.employeeCode || emp.id} • {emp.department || '-'}
+                            </span>
+                          </div>
+                        </div>
+                        {slip ? (
+                          <span
+                            className={`inline-block text-[10px] px-2 py-0.5 rounded font-bold border shrink-0 ${
+                              slip.status === 'PAID'
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            {slip.status}
+                          </span>
+                        ) : (
+                          <span className="inline-block text-[10px] px-2 py-0.5 rounded font-bold bg-slate-100 text-slate-500 border border-slate-200 shrink-0">
+                            PENDING
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/70 tabular-nums">
+                        <div>
+                          <span className="text-[10px] uppercase font-bold text-slate-400 block">Base Salary</span>
+                          <span className="font-semibold text-slate-800">₹{formatINR(emp.salaryMonthly)}</span>
+                        </div>
+                        <div>
+                          <span className="text-[10px] uppercase font-bold text-slate-400 block">Net Payable</span>
+                          <span className="font-black text-slate-900">
+                            ₹{formatINR(slip ? slip.netPay : emp.salaryMonthly)}
+                          </span>
+                        </div>
+                        {otPlusAllow > 0 && (
+                          <div>
+                            <span className="text-[10px] uppercase font-bold text-emerald-600 block">OT / Allow.</span>
+                            <span className="font-semibold text-emerald-700">+₹{formatINR(otPlusAllow)}</span>
+                          </div>
+                        )}
+                        {expTotal > 0 && (
+                          <div>
+                            <span className="text-[10px] uppercase font-bold text-sky-600 block">Expenses</span>
+                            <span className="font-semibold text-sky-700">+₹{formatINR(expTotal)}</span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        {slip ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenViewPayslip(slip)}
+                              className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                            >
+                              <FileText className="w-3.5 h-3.5 text-amber-700" />
+                              <span>View Slip</span>
+                            </button>
+                            {canProcessPayroll && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenEditPayslip(slip)}
+                                className="min-h-[44px] px-3 py-2 inline-flex items-center gap-1.5 text-xs font-semibold text-amber-800 bg-amber-50 hover:bg-amber-100 rounded-lg cursor-pointer"
+                              >
+                                <Pencil className="w-3.5 h-3.5" />
+                                <span>Edit</span>
+                              </button>
+                            )}
+                            {canDeleteHr && (
+                              <button
+                                type="button"
+                                onClick={() => handleOpenDeletePayslip(slip)}
+                                className="min-h-[44px] px-3 py-2 inline-flex items-center gap-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-lg cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </>
+                        ) : canProcessPayroll ? (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenGeneratePayslip(emp)}
+                            className="w-full min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 rounded-lg cursor-pointer"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Generate Slip</span>
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Desktop Table (>= md) */}
+            <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead className="bg-slate-50 text-slate-500 font-bold uppercase tracking-wider border-b border-slate-200">
                   <tr>
@@ -1953,17 +2252,17 @@ export const HrmsView: React.FC = () => {
                   <p className="text-[11px] text-rose-600 font-semibold mt-1">{fuelRejectModal.error}</p>
                 )}
               </div>
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={() => setFuelRejectModal(prev => ({ ...prev, isOpen: false, error: null }))}
-                  className="px-4 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer"
+                  className="min-h-[44px] sm:min-h-0 px-4 py-2 text-xs font-bold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-xl cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl cursor-pointer"
+                  className="min-h-[44px] sm:min-h-0 px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl cursor-pointer"
                 >
                   Confirm Rejection
                 </button>

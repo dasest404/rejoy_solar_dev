@@ -397,12 +397,14 @@ class StorageService {
         if (!this.isCoreReady) {
           this.bootstrapStatus = 'error';
           this.bootstrapError = errMsg;
+          window.dispatchEvent(new CustomEvent('solarpulse_storage_error', {
+            detail: { collection: 'bootstrap', error: errMsg, status: e?.status, requestId: e?.requestId }
+          }));
         } else {
-          this.lastSyncError = errMsg;
+          // Core workspace is already hydrated; surface via localized toast/console without global blocking banner
+          this.bootstrapStatus = 'ready';
+          this.lastSyncError = null;
         }
-        window.dispatchEvent(new CustomEvent('solarpulse_storage_error', {
-          detail: { collection: 'bootstrap', error: errMsg, status: e?.status, requestId: e?.requestId }
-        }));
       } finally {
         this.activeCorePromise = null;
       }
@@ -455,7 +457,7 @@ class StorageService {
       }
     }
 
-    const executeBatchFetch = (cols: string[], notifyError: boolean): Promise<void> => {
+    const executeBatchFetch = (cols: string[], _notifyError: boolean): Promise<void> => {
       if (cols.length === 0) return Promise.resolve();
       const batchPromise = (async () => {
         try {
@@ -473,6 +475,7 @@ class StorageService {
           this.applyCollectionsToMemStore(data, { notify: true });
           this.isHydrated = true;
           this.bootstrapStatus = 'ready';
+          this.bootstrapError = null;
           this.lastSyncError = null;
         } catch (e: any) {
           const errMsg = e?.message || `Failed to load ${cols.join(', ')} from MySQL`;
@@ -484,11 +487,9 @@ class StorageService {
               this.collectionMeta.set(col, { ...prev, status: 'ready' });
             }
           }
-          if (notifyError && !opts?.silent) {
-            this.lastSyncError = errMsg;
-            window.dispatchEvent(new CustomEvent('solarpulse_storage_error', {
-              detail: { collection: cols[0], error: errMsg, status: e?.status, requestId: e?.requestId }
-            }));
+          console.warn(`[Storage] Module collection fetch notice (${cols.join(',')}):`, errMsg);
+          if (_notifyError && !opts?.silent) {
+            throw e;
           }
         } finally {
           for (const col of cols) {
@@ -2704,8 +2705,36 @@ class StorageService {
       attendance.unshift(saved);
     }
     this.memStore.set(STORAGE_KEYS.ATTENDANCE, attendance);
+    this.lastSyncError = null;
     this.notifyStorageUpdated();
     return saved;
+  }
+
+  upsertLocalAttendanceRecord(record: AttendanceRecord | null): void {
+    if (!record || !record.id) return;
+    const attendance = [...this.getAttendance()];
+    const normalized: AttendanceRecord = {
+      ...record,
+      date: record.date || record.attendanceDate || new Date().toISOString().slice(0, 10),
+      attendanceDate: record.attendanceDate || record.date,
+      checkInGPS: record.checkInGPS || (typeof record.checkInGps === 'object' ? record.checkInGps : undefined),
+      checkInGps: record.checkInGps || record.checkInGPS,
+      checkOutGPS: record.checkOutGPS || (typeof record.checkOutGps === 'object' ? record.checkOutGps : undefined),
+      checkOutGps: record.checkOutGps || record.checkOutGPS
+    };
+    const index = attendance.findIndex(a => a.id === normalized.id);
+    if (index >= 0) {
+      attendance[index] = normalized;
+    } else {
+      attendance.unshift(normalized);
+    }
+    this.memStore.set(STORAGE_KEYS.ATTENDANCE, attendance);
+    this.markCollectionReady('attendance');
+    this.lastSyncError = null;
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('solarpulse_collections_updated', { detail: { collections: ['attendance'] } }));
+    }
+    this.notifyStorageUpdated();
   }
 
   async updateFuelApprovalAsync(

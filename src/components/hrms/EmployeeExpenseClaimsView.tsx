@@ -79,10 +79,17 @@ const formatFileSize = (bytes: number): string => {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 };
 
+const getLocalDateYYYYMMDD = (d: Date = new Date()): string => {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+};
+
 const deriveMonthPrefix = (dateStr: string): string => {
   const s = String(dateStr || '').trim();
   const match = s.match(/^(\d{4}-\d{2})/);
-  return match ? match[1] : new Date().toISOString().slice(0, 7);
+  return match ? match[1] : getLocalDateYYYYMMDD().slice(0, 7);
 };
 
 const formatPayrollMonthLabel = (yyyyMm: string): string => {
@@ -197,7 +204,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
 
   const [formState, setFormState] = useState({
     employeeId: '',
-    expenseDate: new Date().toISOString().slice(0, 10),
+    expenseDate: getLocalDateYYYYMMDD(),
     category: CLAIM_CATEGORIES[0],
     amount: '',
     paymentMode: 'UPI',
@@ -300,7 +307,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
     setExistingAttachments([]);
     setFormState({
       employeeId: currentEmployee?.id || currentUser?.id || '',
-      expenseDate: new Date().toISOString().slice(0, 10),
+      expenseDate: getLocalDateYYYYMMDD(),
       category: CLAIM_CATEGORIES[0],
       amount: '',
       paymentMode: 'UPI',
@@ -318,7 +325,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
     setExistingAttachments(Array.isArray(claim.attachments) ? claim.attachments : []);
     setFormState({
       employeeId: claim.employeeId || currentEmployee?.id || '',
-      expenseDate: claim.expenseDate || claim.date || new Date().toISOString().slice(0, 10),
+      expenseDate: claim.expenseDate || claim.date || getLocalDateYYYYMMDD(),
       category: claim.category || CLAIM_CATEGORIES[0],
       amount: claim.amount ? String(claim.amount) : '',
       paymentMode: claim.paymentMode || 'UPI',
@@ -610,7 +617,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
     setPayTarget({
       claim,
       bankAccountId: bankAccounts[0]?.id || '',
-      paidDate: new Date().toISOString().slice(0, 10),
+      paidDate: getLocalDateYYYYMMDD(),
       remarks: `Reimbursement payout for ${claim.expenseNumber}`,
       error: null
     });
@@ -888,13 +895,13 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
       </div>
 
       {/* Sub-view Bar & Primary Action */}
-      <div className="bg-white rounded-xl border border-slate-200 p-3 flex flex-col md:flex-row md:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
+      <div className="bg-white rounded-xl border border-slate-200 p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 min-w-0">
+        <div className="flex items-center gap-1.5 overflow-x-auto max-w-full pb-0.5 md:pb-0">
           {canReviewClaims && (
             <button
               type="button"
               onClick={() => setSubTab('APPROVAL_QUEUE')}
-              className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+              className={`min-h-[44px] sm:min-h-0 px-3 py-1.5 text-xs font-bold rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                 subTab === 'APPROVAL_QUEUE'
                   ? 'bg-slate-900 text-white'
                   : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
@@ -903,7 +910,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
               <span>Approval Queue</span>
               {globalPendingCount > 0 && (
                 <span
-                  className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-bold ${
+                  className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-bold tabular-nums ${
                     subTab === 'APPROVAL_QUEUE' ? 'bg-amber-500 text-white' : 'bg-amber-100 text-amber-800'
                   }`}
                 >
@@ -919,7 +926,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
               setEmployeeFilter('');
               setSubTab('MY_CLAIMS');
             }}
-            className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+            className={`min-h-[44px] sm:min-h-0 px-3 py-1.5 text-xs font-bold rounded-lg transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
               subTab === 'MY_CLAIMS'
                 ? 'bg-slate-900 text-white'
                 : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
@@ -927,7 +934,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
           >
             <span>My Submitted Claims</span>
             <span
-              className={`px-1.5 py-0.2 rounded text-[10px] font-mono ${
+              className={`px-1.5 py-0.2 rounded text-[10px] font-mono tabular-nums ${
                 subTab === 'MY_CLAIMS' ? 'bg-slate-700 text-slate-100' : 'bg-white text-slate-600'
               }`}
             >
@@ -939,7 +946,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
             <button
               type="button"
               onClick={() => setSubTab('EMPLOYEE_LEDGER')}
-              className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
+              className={`min-h-[44px] sm:min-h-0 px-3 py-1.5 text-xs font-bold rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 subTab === 'EMPLOYEE_LEDGER'
                   ? 'bg-slate-900 text-white'
                   : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
@@ -954,8 +961,9 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
           <button
             type="button"
             onClick={loadData}
-            className="p-2 text-slate-600 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer"
+            className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-2 text-slate-600 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-lg cursor-pointer shrink-0"
             title="Refresh expense claims"
+            aria-label="Refresh expense claims"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           </button>
@@ -963,10 +971,10 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
           <button
             type="button"
             onClick={handleOpenCreateModal}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold rounded-lg shadow-2xs transition-colors cursor-pointer"
+            className="flex-1 sm:flex-initial min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold rounded-lg shadow-2xs transition-colors cursor-pointer"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Record / Submit Expense Claim</span>
+            <Plus className="w-3.5 h-3.5 shrink-0" />
+            <span>Submit Expense Claim</span>
           </button>
         </div>
       </div>
@@ -981,14 +989,14 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
               value={searchTerm}
               onChange={e => setSearchTerm(e.target.value)}
               placeholder="Search voucher #, employee, category, description, or reference..."
-              className="w-full pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-amber-500"
+              className="w-full min-h-[44px] sm:min-h-0 pl-8 pr-3 py-1.5 text-xs border border-slate-200 rounded-lg focus:outline-none focus:border-amber-500"
             />
           </div>
 
           <select
             value={statusFilter}
             onChange={e => setStatusFilter(e.target.value)}
-            className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700"
+            className="min-h-[44px] sm:min-h-0 text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700"
           >
             <option value="ALL">All Statuses</option>
             <option value="PENDING_APPROVAL">Pending Approval</option>
@@ -1000,7 +1008,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
           <select
             value={monthFilter}
             onChange={e => setMonthFilter(e.target.value)}
-            className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700"
+            className="min-h-[44px] sm:min-h-0 text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700"
           >
             <option value="">All Months</option>
             {availableMonths.map(m => (
@@ -1014,7 +1022,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
             <select
               value={employeeFilter}
               onChange={e => setEmployeeFilter(e.target.value)}
-              className="text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700 max-w-[200px]"
+              className="min-h-[44px] sm:min-h-0 text-xs border border-slate-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-700 w-full sm:max-w-[200px]"
             >
               <option value="">All Employees</option>
               {employees.map(emp => (
@@ -1029,7 +1037,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
 
       {/* Error State */}
       {error && (
-        <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 flex items-center justify-between gap-3">
+        <div className="bg-rose-50 border border-rose-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2 text-xs text-rose-800 font-medium">
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span>{error}</span>
@@ -1037,7 +1045,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
           <button
             type="button"
             onClick={loadData}
-            className="px-3 py-1 bg-rose-600 text-white text-xs font-bold rounded-lg cursor-pointer"
+            className="min-h-[44px] sm:min-h-0 px-3 py-1.5 bg-rose-600 text-white text-xs font-bold rounded-lg cursor-pointer self-end sm:self-auto"
           >
             Retry
           </button>
@@ -1053,12 +1061,68 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                 Employee-wise Reimbursement & Liability Ledger
               </h3>
               <p className="text-[11px] text-slate-500 mt-0.5">
-                Click any employee row to inspect itemized claims, bills, and payroll/bank settlement vouchers.
+                Tap any employee to inspect itemized claims, bills, and payroll/bank settlement vouchers.
               </p>
             </div>
           </div>
 
-          <div className="overflow-x-auto">
+          {/* Mobile Card List (< md) */}
+          <div className="md:hidden divide-y divide-slate-100">
+            {employeeLedgerRows.length === 0 ? (
+              <div className="py-10 px-4 text-center text-xs text-slate-500">
+                No employee expense claims recorded yet.
+              </div>
+            ) : (
+              employeeLedgerRows.map(row => (
+                <button
+                  key={row.employeeId}
+                  type="button"
+                  onClick={() => {
+                    setEmployeeFilter(row.employeeId);
+                    setSubTab('APPROVAL_QUEUE');
+                  }}
+                  className="w-full text-left p-4 hover:bg-amber-50/40 transition-colors space-y-2.5 cursor-pointer"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-bold text-xs text-slate-900 truncate">{row.employeeName}</div>
+                      <div className="text-[11px] text-slate-500 font-mono truncate">
+                        {row.employeeCode || row.employeeId}
+                        {row.department ? ` · ${row.department}` : ''}
+                      </div>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10px] font-bold font-mono tabular-nums shrink-0">
+                      {row.claimCount} claim{row.claimCount === 1 ? '' : 's'}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/70 text-[11px] font-mono tabular-nums">
+                    <div>
+                      <span className="text-[10px] font-sans uppercase font-bold text-slate-400 block">Submitted</span>
+                      <span className="font-bold text-slate-900">₹{formatINR(row.submittedTotal)}</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-sans uppercase font-bold text-sky-600 block">Approved Unpaid</span>
+                      <span className="font-bold text-sky-700">₹{formatINR(row.approvedUnpaidAmount)}</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-sans uppercase font-bold text-amber-600 block">Pending</span>
+                      <span className="text-amber-700">₹{formatINR(row.pendingAmount)}</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-sans uppercase font-bold text-emerald-600 block">Settled</span>
+                      <span className="text-emerald-700">
+                        ₹{formatINR(row.paidViaPayrollAmount + row.paidSeparatelyAmount)}
+                      </span>
+                    </div>
+                  </div>
+                </button>
+              ))
+            )}
+          </div>
+
+          {/* Desktop Table (>= md) */}
+          <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold text-slate-600 uppercase tracking-wider">
@@ -1143,7 +1207,163 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
               </p>
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <>
+              {/* Mobile Cards (< md) */}
+              <div className="md:hidden divide-y divide-slate-100">
+                {filteredClaims.map(claim => {
+                  const stBadge = statusBadgeConfig(claim.status);
+                  const smBadge = settlementBadgeConfig(claim);
+                  const statusUpper = String(claim.status || 'PENDING_APPROVAL').toUpperCase();
+                  const settlementUpper = String(claim.settlementMethod || 'NONE').toUpperCase();
+                  const attList = Array.isArray(claim.attachments) ? claim.attachments : [];
+                  const isMine = isClaimMine(claim);
+                  const canEditThis =
+                    (statusUpper === 'PENDING_APPROVAL' || statusUpper === 'REJECTED') &&
+                    (isMine || canReviewClaims) &&
+                    settlementUpper !== 'PAYROLL';
+                  const canDeleteThis =
+                    statusUpper !== 'PAID' &&
+                    settlementUpper !== 'PAYROLL' &&
+                    (isMine || canReviewClaims);
+                  const busy = actionBusyId === claim.id;
+
+                  return (
+                    <div key={claim.id} className="p-4 space-y-3 text-xs">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-mono font-bold text-slate-900 truncate">
+                            {claim.expenseNumber || claim.id}
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono tabular-nums mt-0.5">
+                            {claim.expenseDate || claim.date} · {formatPayrollMonthLabel(claim.payrollMonth || deriveMonthPrefix(claim.expenseDate || claim.date))}
+                          </div>
+                          {subTab === 'APPROVAL_QUEUE' && (
+                            <div className="text-[11px] font-semibold text-slate-800 mt-1">
+                              {claim.employeeName || 'Employee'}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="text-right shrink-0">
+                          <div className="font-mono tabular-nums text-sm font-black text-slate-900">
+                            ₹{formatINR(claim.amount)}
+                          </div>
+                          <span className={`inline-block mt-1 px-2 py-0.5 rounded border text-[10px] font-bold uppercase ${stBadge.cls}`}>
+                            {stBadge.label}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="font-semibold text-slate-800">{claim.category}</div>
+                        <p className="text-[11px] text-slate-600 leading-relaxed">
+                          {claim.description || claim.notes}
+                        </p>
+                        <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-500 font-mono">
+                          <span>{claim.paymentMode || 'UPI'}</span>
+                          {claim.referenceNo && <span>Ref: {claim.referenceNo}</span>}
+                          {claim.projectCode && <span>Proj: {claim.projectCode}</span>}
+                        </div>
+                        {smBadge && (
+                          <div className="pt-0.5">
+                            <span className={`inline-block px-2 py-0.5 rounded border text-[10px] font-semibold ${smBadge.cls}`}>
+                              {smBadge.label}
+                            </span>
+                          </div>
+                        )}
+                        {statusUpper === 'REJECTED' && claim.rejectionReason && (
+                          <div className="mt-1 px-2.5 py-1.5 rounded-lg bg-rose-50 border border-rose-200 text-[11px] text-rose-700">
+                            <span className="font-bold">Rejected:</span> {claim.rejectionReason}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {attList.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenAttachmentViewer(claim, 0)}
+                            className="min-h-[44px] inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold cursor-pointer tabular-nums"
+                          >
+                            <Paperclip className="w-3.5 h-3.5" />
+                            <span>{attList.length} Bill{attList.length > 1 ? 's' : ''}</span>
+                          </button>
+                        )}
+
+                        {canReviewClaims && statusUpper === 'PENDING_APPROVAL' && (
+                          <>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => setApproveTarget({ claim, remarks: '' })}
+                              className="flex-1 min-h-[44px] px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              Approve
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => setRejectTarget({ claim, reason: '', error: null })}
+                              className="flex-1 min-h-[44px] px-3 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              Reject
+                            </button>
+                          </>
+                        )}
+
+                        {canDisburseDirect &&
+                          statusUpper === 'APPROVED' &&
+                          settlementUpper !== 'PAYROLL' && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleOpenPayModal(claim)}
+                              className="flex-1 min-h-[44px] px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              Pay Now
+                            </button>
+                          )}
+
+                        <button
+                          type="button"
+                          onClick={() => setHistoryClaim(claim)}
+                          className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100 cursor-pointer"
+                          aria-label="View approval history"
+                        >
+                          <History className="w-4 h-4" />
+                        </button>
+
+                        {canEditThis && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleOpenEditModal(claim)}
+                            className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center p-2 rounded-lg border border-slate-200 text-slate-600 hover:bg-slate-100 cursor-pointer"
+                            aria-label="Edit claim"
+                          >
+                            <Pencil className="w-4 h-4" />
+                          </button>
+                        )}
+
+                        {canDeleteThis && (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => handleDeleteClaim(claim)}
+                            className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center p-2 rounded-lg border border-slate-200 text-rose-600 hover:bg-rose-50 cursor-pointer"
+                            aria-label="Delete claim"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Desktop Table (>= md) */}
+              <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-bold text-slate-600 uppercase tracking-wider">
@@ -1343,7 +1563,8 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                   })}
                 </tbody>
               </table>
-            </div>
+              </div>
+            </>
           )}
         </div>
       )}
@@ -1637,18 +1858,18 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                 )}
               </div>
 
-              <div className="pt-2 flex items-center justify-end gap-2 border-t border-slate-200">
+              <div className="pt-2 flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2 border-t border-slate-200">
                 <button
                   type="button"
                   onClick={() => setIsFormOpen(false)}
-                  className="px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
+                  className="min-h-[44px] sm:min-h-0 px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={isSavingClaim}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold rounded-lg shadow-2xs cursor-pointer disabled:opacity-50"
+                  className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold rounded-lg shadow-2xs cursor-pointer disabled:opacity-50"
                 >
                   {isSavingClaim && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>
@@ -1804,11 +2025,11 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                   className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
                 />
               </div>
-              <div className="pt-2 flex justify-end gap-2">
+              <div className="pt-2 flex flex-col-reverse sm:flex-row justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setApproveTarget(null)}
-                  className="px-3.5 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
+                  className="min-h-[44px] sm:min-h-0 px-3.5 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -1816,7 +2037,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                   type="button"
                   disabled={actionBusyId === approveTarget.claim.id}
                   onClick={handleConfirmApprove}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg cursor-pointer disabled:opacity-50"
+                  className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-lg cursor-pointer disabled:opacity-50"
                 >
                   {actionBusyId === approveTarget.claim.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>Confirm Approval</span>
@@ -1842,7 +2063,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
               <button
                 type="button"
                 onClick={() => setRejectTarget(null)}
-                className="p-1 text-slate-500 hover:bg-slate-100 rounded cursor-pointer"
+                className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-1 text-slate-500 hover:bg-slate-100 rounded cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -1867,11 +2088,11 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                   <p className="text-[11px] text-rose-600 font-semibold mt-1">{rejectTarget.error}</p>
                 )}
               </div>
-              <div className="pt-2 flex justify-end gap-2">
+              <div className="pt-2 flex flex-col-reverse sm:flex-row justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setRejectTarget(null)}
-                  className="px-3.5 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
+                  className="min-h-[44px] sm:min-h-0 px-3.5 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -1879,7 +2100,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                   type="button"
                   disabled={actionBusyId === rejectTarget.claim.id || !rejectTarget.reason.trim()}
                   onClick={handleConfirmReject}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-lg cursor-pointer disabled:opacity-50"
+                  className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold rounded-lg cursor-pointer disabled:opacity-50"
                 >
                   {actionBusyId === rejectTarget.claim.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>Confirm Rejection</span>
@@ -1897,7 +2118,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
           role="dialog"
           aria-modal="true"
         >
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden">
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md max-h-[90vh] flex flex-col overflow-hidden">
             <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
               <h3 className="text-sm font-black text-slate-900">
                 Direct Reimbursement Payout ({payTarget.claim.expenseNumber})
@@ -1905,15 +2126,15 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
               <button
                 type="button"
                 onClick={() => setPayTarget(null)}
-                className="p-1 text-slate-500 hover:bg-slate-100 rounded cursor-pointer"
+                className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-1 text-slate-500 hover:bg-slate-100 rounded cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="p-5 space-y-3 text-xs">
+            <div className="p-5 space-y-3 text-xs overflow-y-auto">
               <div className="p-3 rounded-xl bg-sky-50 border border-sky-200 flex items-center justify-between">
                 <span className="font-semibold text-sky-900">{payTarget.claim.employeeName}</span>
-                <span className="font-mono font-black text-sky-800">
+                <span className="font-mono font-black text-sky-800 tabular-nums">
                   ₹{formatINR(payTarget.claim.amount)}
                 </span>
               </div>
@@ -1926,7 +2147,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                 <select
                   value={payTarget.bankAccountId}
                   onChange={e => setPayTarget({ ...payTarget, bankAccountId: e.target.value, error: null })}
-                  className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
+                  className="w-full min-h-[44px] sm:min-h-0 text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
                 >
                   <option value="">Select Bank / Cash Register</option>
                   {bankAccounts.map(b => (
@@ -1943,7 +2164,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                   type="date"
                   value={payTarget.paidDate}
                   onChange={e => setPayTarget({ ...payTarget, paidDate: e.target.value })}
-                  className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono"
+                  className="w-full min-h-[44px] sm:min-h-0 text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono"
                 />
               </div>
 
@@ -1953,7 +2174,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                   type="text"
                   value={payTarget.remarks}
                   onChange={e => setPayTarget({ ...payTarget, remarks: e.target.value })}
-                  className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
+                  className="w-full min-h-[44px] sm:min-h-0 text-xs border border-slate-200 rounded-lg px-3 py-2"
                 />
               </div>
 
@@ -1961,11 +2182,11 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                 <div className="text-[11px] text-rose-600 font-semibold">{payTarget.error}</div>
               )}
 
-              <div className="pt-2 flex justify-end gap-2">
+              <div className="pt-2 flex flex-col-reverse sm:flex-row justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setPayTarget(null)}
-                  className="px-3.5 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
+                  className="min-h-[44px] sm:min-h-0 px-3.5 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-lg cursor-pointer"
                 >
                   Cancel
                 </button>
@@ -1973,7 +2194,7 @@ export const EmployeeExpenseClaimsView: React.FC<EmployeeExpenseClaimsViewProps>
                   type="button"
                   disabled={actionBusyId === payTarget.claim.id}
                   onClick={handleConfirmDirectPay}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold rounded-lg cursor-pointer disabled:opacity-50"
+                  className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold rounded-lg cursor-pointer disabled:opacity-50"
                 >
                   {actionBusyId === payTarget.claim.id && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>Record Payout</span>

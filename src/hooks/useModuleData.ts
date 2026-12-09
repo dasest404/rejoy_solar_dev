@@ -31,15 +31,11 @@ export function useModuleData(
   const ttlMs = options?.ttlMs;
   const summary = options?.summary;
 
-  const collectionsKey = useMemo(
-    () =>
-      Array.from(
-        new Set((collections || []).map(c => String(c || '').trim().toLowerCase()).filter(Boolean))
-      )
-        .sort()
-        .join(','),
-    [collections]
-  );
+  const collectionsKey = Array.from(
+    new Set((collections || []).map(c => String(c || '').trim().toLowerCase()).filter(Boolean))
+  )
+    .sort()
+    .join(',');
 
   const normalizedCollections = useMemo(
     () => (collectionsKey ? collectionsKey.split(',') : []),
@@ -95,13 +91,14 @@ export function useModuleData(
       if (!updated || updated.some(c => normalizedCollections.includes(String(c).toLowerCase()))) {
         setHasCachedData(computeHasAll());
         setIsFetchingMissing(false);
+        setError(null);
         setRevision(r => r + 1);
       }
     };
 
     const handleStorageError = (ev: Event) => {
       const col = String((ev as CustomEvent)?.detail?.collection || '').toLowerCase();
-      if (!col || normalizedCollections.includes(col) || col === 'bootstrap') {
+      if (col && (normalizedCollections.includes(col) || col === 'bootstrap')) {
         const msg = (ev as CustomEvent)?.detail?.error;
         if (msg) setError(String(msg));
         setIsFetchingMissing(false);

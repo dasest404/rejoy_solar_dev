@@ -283,17 +283,62 @@ class MySqlDatabaseManager {
         }
       } catch {}
 
-      // Check and migrate columns on solar_attendance
+      // Check and migrate columns on solar_attendance & create solar_work_sessions
+      try {
+        await this.pool.query(`
+          CREATE TABLE IF NOT EXISTS \`solar_work_sessions\` (
+            \`id\` VARCHAR(64) PRIMARY KEY,
+            \`attendance_id\` VARCHAR(64) NOT NULL,
+            \`employee_id\` VARCHAR(64) NOT NULL,
+            \`auth_uid\` VARCHAR(64) DEFAULT '',
+            \`employee_code\` VARCHAR(64) DEFAULT '',
+            \`employee_email\` VARCHAR(255) DEFAULT '',
+            \`employee_name\` VARCHAR(255) NOT NULL,
+            \`work_date\` DATE NOT NULL,
+            \`session_number\` INT NOT NULL DEFAULT 1,
+            \`status\` VARCHAR(24) NOT NULL DEFAULT 'WORKING',
+            \`start_time\` VARCHAR(32) NOT NULL,
+            \`end_time\` VARCHAR(32) DEFAULT NULL,
+            \`start_timestamp\` VARCHAR(64) NOT NULL,
+            \`end_timestamp\` VARCHAR(64) DEFAULT NULL,
+            \`duration_minutes\` INT NOT NULL DEFAULT 0,
+            \`duration_hours\` DECIMAL(8,2) NOT NULL DEFAULT 0.00,
+            \`duration_text\` VARCHAR(64) DEFAULT '',
+            \`start_gps_json\` LONGTEXT DEFAULT NULL,
+            \`end_gps_json\` LONGTEXT DEFAULT NULL,
+            \`site_location\` VARCHAR(255) DEFAULT '',
+            \`site_project_id\` VARCHAR(64) DEFAULT '',
+            \`site_project_title\` VARCHAR(255) DEFAULT '',
+            \`created_at\` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            \`updated_at\` TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            INDEX \`idx_ws_emp_date\` (\`employee_id\`, \`work_date\`),
+            INDEX \`idx_ws_att\` (\`attendance_id\`),
+            INDEX \`idx_ws_status\` (\`status\`)
+          ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+        `);
+      } catch {}
+
       try {
         const [cols]: any = await this.pool.query("SHOW COLUMNS FROM `solar_attendance`");
         const existing = new Set<string>((cols as any[]).map(c => String(c.Field).toLowerCase()));
         const neededAttCols: Record<string, string> = {
+          auth_uid: "VARCHAR(64) DEFAULT ''",
+          employee_code: "VARCHAR(64) DEFAULT ''",
+          employee_email: "VARCHAR(255) DEFAULT ''",
+          work_start_at: "VARCHAR(64) DEFAULT NULL",
+          work_end_at: "VARCHAR(64) DEFAULT NULL",
+          active_session_id: "VARCHAR(64) DEFAULT NULL",
+          total_hours: "DECIMAL(8,2) NOT NULL DEFAULT 0.00",
+          total_duration_text: "VARCHAR(64) DEFAULT ''",
+          sessions_json: "LONGTEXT DEFAULT NULL",
+          site_location: "VARCHAR(255) DEFAULT ''",
           fuel_expense_json: "LONGTEXT DEFAULT NULL",
           fuel_approval_status: "VARCHAR(24) DEFAULT NULL",
           fuel_approved_by_id: "VARCHAR(64) DEFAULT NULL",
           fuel_approved_by: "VARCHAR(255) DEFAULT NULL",
           fuel_approved_at: "VARCHAR(64) DEFAULT NULL",
-          fuel_rejection_reason: "TEXT DEFAULT NULL"
+          fuel_rejection_reason: "TEXT DEFAULT NULL",
+          updated_at: "TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP"
         };
         for (const [col, typeDef] of Object.entries(neededAttCols)) {
           if (!existing.has(col.toLowerCase())) {
@@ -11153,26 +11198,44 @@ class MySqlDatabaseManager {
       formattedDate = s.includes('T') ? s.split('T')[0] : (s.length >= 10 ? s.slice(0, 10) : s);
     }
 
-    const parsedCheckInGps = r.check_in_gps_json ? (typeof r.check_in_gps_json === 'string' ? JSON.parse(r.check_in_gps_json) : r.check_in_gps_json) : undefined;
-    const parsedCheckOutGps = r.check_out_gps_json ? (typeof r.check_out_gps_json === 'string' ? JSON.parse(r.check_out_gps_json) : r.check_out_gps_json) : undefined;
+    const parsedCheckInGps = r.check_in_gps_json ? (typeof r.check_in_gps_json === 'string' ? (() => { try { return JSON.parse(r.check_in_gps_json); } catch { return undefined; } })() : r.check_in_gps_json) : undefined;
+    const parsedCheckOutGps = r.check_out_gps_json ? (typeof r.check_out_gps_json === 'string' ? (() => { try { return JSON.parse(r.check_out_gps_json); } catch { return undefined; } })() : r.check_out_gps_json) : undefined;
+    let parsedSessions: any[] | undefined = undefined;
+    if (r.sessions_json) {
+      try {
+        const parsed = typeof r.sessions_json === 'string' ? JSON.parse(r.sessions_json) : r.sessions_json;
+        if (Array.isArray(parsed)) parsedSessions = parsed;
+      } catch {}
+    }
 
     return {
       id: r.id,
       employeeId: r.employee_id,
       employeeName: r.employee_name,
+      authUid: r.auth_uid || undefined,
+      employeeCode: r.employee_code || undefined,
+      employeeEmail: r.employee_email || undefined,
       date: formattedDate,
       attendanceDate: formattedDate,
       checkInTime: r.check_in_time,
-      checkOutTime: r.check_out_time,
+      checkOutTime: r.check_out_time || null,
+      workStartAt: r.work_start_at || null,
+      workEndAt: r.work_end_at || null,
+      activeSessionId: r.active_session_id || null,
+      totalHours: r.total_hours !== undefined && r.total_hours !== null ? Number(r.total_hours) : undefined,
+      totalDurationText: r.total_duration_text || undefined,
+      sessions: parsedSessions,
       checkInGPS: parsedCheckInGps,
       checkInGps: parsedCheckInGps,
       checkOutGPS: parsedCheckOutGps,
       checkOutGps: parsedCheckOutGps,
-      siteProjectId: r.site_project_id,
-      siteProjectTitle: r.site_project_title,
-      status: r.status,
+      siteLocation: r.site_location || (typeof parsedCheckInGps === 'object' ? parsedCheckInGps?.locationName : undefined) || '',
+      siteProjectId: r.site_project_id || '',
+      siteProjectTitle: r.site_project_title || '',
+      status: r.status || 'PRESENT',
       fuelExpense,
-      createdAt: r.created_at
+      createdAt: r.created_at,
+      updatedAt: r.updated_at
     };
   }
 
@@ -11198,7 +11261,7 @@ class MySqlDatabaseManager {
       const s = String(rawDate).trim();
       attDate = s.includes('T') ? s.split('T')[0] : (s.length >= 10 ? s.slice(0, 10) : s);
     } else {
-      attDate = new Date().toISOString().split('T')[0];
+      attDate = this.getServerLocalDateString();
     }
 
     const rawInGps = item.checkInGPS ?? item.checkInGps ?? item.gpsCheckIn ?? item.check_in_gps_json ?? null;
@@ -11234,7 +11297,6 @@ class MySqlDatabaseManager {
       }
 
       if (existingFuel && existingFuel.approvalStatus === 'APPROVED') {
-        // Once approved by HR/Admin, preserve approved state and approved mileage readings immutably
         fuelExpense = {
           ...fuelExpense,
           initialOdometerReading: existingFuel.initialOdometerReading ?? fuelExpense.initialOdometerReading,
@@ -11263,7 +11325,6 @@ class MySqlDatabaseManager {
             approvalNotes: existingFuel.approvalNotes
           };
         } else {
-          // Modified odometer readings reset claim to Pending for fresh HR review
           fuelExpense = {
             ...fuelExpense,
             approvalStatus: 'PENDING',
@@ -11275,7 +11336,6 @@ class MySqlDatabaseManager {
           };
         }
       } else {
-        // New or pending fuel claims ALWAYS start as PENDING — never auto-approved
         fuelExpense = {
           ...fuelExpense,
           approvalStatus: 'PENDING',
@@ -11297,23 +11357,48 @@ class MySqlDatabaseManager {
     const fuelApprovedAtCol = fuelExpense?.approvedAt || null;
     const fuelRejectionReasonCol = fuelExpense?.rejectionReason || (fuelStatusCol === 'REJECTED' ? (fuelExpense?.approvalNotes || null) : null);
 
+    const authUidCol = String(item.authUid || item.auth_uid || existingRow?.auth_uid || '').trim();
+    const empCodeCol = String(item.employeeCode || item.employee_code || existingRow?.employee_code || '').trim();
+    const empEmailCol = String(item.employeeEmail || item.employee_email || existingRow?.employee_email || '').trim();
+    const siteLocCol = String(item.siteLocation || item.site_location || existingRow?.site_location || (typeof inGpsObj === 'object' ? inGpsObj?.locationName : '') || '').trim();
+    const totalHoursCol = item.totalHours !== undefined ? Number(item.totalHours) || 0 : (Number(existingRow?.total_hours) || 0);
+    const totalDurationTextCol = String(item.totalDurationText || item.total_duration_text || existingRow?.total_duration_text || '').trim();
+    const workStartAtCol = item.workStartAt || item.work_start_at || existingRow?.work_start_at || null;
+    const workEndAtCol = item.workEndAt !== undefined ? item.workEndAt : (existingRow?.work_end_at ?? null);
+    const activeSessionIdCol = item.activeSessionId !== undefined ? item.activeSessionId : (existingRow?.active_session_id ?? null);
+    const sessionsJsonCol = Array.isArray(item.sessions)
+      ? JSON.stringify(item.sessions)
+      : (typeof item.sessions_json === 'string' ? item.sessions_json : (existingRow?.sessions_json ?? null));
+
     const sql = `
       INSERT INTO \`solar_attendance\` (
-        \`id\`, \`employee_id\`, \`employee_name\`, \`attendance_date\`,
-        \`check_in_time\`, \`check_out_time\`, \`check_in_gps_json\`, \`check_out_gps_json\`,
-        \`site_project_id\`, \`site_project_title\`, \`status\`, \`fuel_expense_json\`,
+        \`id\`, \`employee_id\`, \`employee_name\`, \`auth_uid\`, \`employee_code\`, \`employee_email\`,
+        \`attendance_date\`, \`check_in_time\`, \`check_out_time\`,
+        \`work_start_at\`, \`work_end_at\`, \`active_session_id\`, \`total_hours\`, \`total_duration_text\`, \`sessions_json\`,
+        \`check_in_gps_json\`, \`check_out_gps_json\`, \`site_location\`, \`site_project_id\`, \`site_project_title\`,
+        \`status\`, \`fuel_expense_json\`,
         \`fuel_approval_status\`, \`fuel_approved_by_id\`, \`fuel_approved_by\`,
         \`fuel_approved_at\`, \`fuel_rejection_reason\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         \`employee_id\` = VALUES(\`employee_id\`),
         \`employee_name\` = VALUES(\`employee_name\`),
+        \`auth_uid\` = VALUES(\`auth_uid\`),
+        \`employee_code\` = VALUES(\`employee_code\`),
+        \`employee_email\` = VALUES(\`employee_email\`),
         \`attendance_date\` = VALUES(\`attendance_date\`),
         \`check_in_time\` = VALUES(\`check_in_time\`),
         \`check_out_time\` = VALUES(\`check_out_time\`),
+        \`work_start_at\` = VALUES(\`work_start_at\`),
+        \`work_end_at\` = VALUES(\`work_end_at\`),
+        \`active_session_id\` = VALUES(\`active_session_id\`),
+        \`total_hours\` = VALUES(\`total_hours\`),
+        \`total_duration_text\` = VALUES(\`total_duration_text\`),
+        \`sessions_json\` = VALUES(\`sessions_json\`),
         \`status\` = VALUES(\`status\`),
         \`check_in_gps_json\` = VALUES(\`check_in_gps_json\`),
         \`check_out_gps_json\` = VALUES(\`check_out_gps_json\`),
+        \`site_location\` = VALUES(\`site_location\`),
         \`site_project_id\` = VALUES(\`site_project_id\`),
         \`site_project_title\` = VALUES(\`site_project_title\`),
         \`fuel_expense_json\` = VALUES(\`fuel_expense_json\`),
@@ -11327,11 +11412,21 @@ class MySqlDatabaseManager {
       item.id,
       item.employeeId || '',
       item.employeeName || 'Employee',
+      authUidCol,
+      empCodeCol,
+      empEmailCol,
       attDate,
       item.checkInTime || '09:00 AM',
       item.checkOutTime || null,
+      workStartAtCol,
+      workEndAtCol,
+      activeSessionIdCol,
+      totalHoursCol,
+      totalDurationTextCol,
+      sessionsJsonCol,
       inGpsObj ? JSON.stringify(inGpsObj) : null,
       outGpsObj ? JSON.stringify(outGpsObj) : null,
+      siteLocCol,
       item.siteProjectId || '',
       item.siteProjectTitle || '',
       item.status || 'PRESENT',
@@ -11347,6 +11442,15 @@ class MySqlDatabaseManager {
       ...item,
       date: attDate,
       attendanceDate: attDate,
+      authUid: authUidCol || undefined,
+      employeeCode: empCodeCol || undefined,
+      employeeEmail: empEmailCol || undefined,
+      siteLocation: siteLocCol,
+      totalHours: totalHoursCol,
+      totalDurationText: totalDurationTextCol,
+      workStartAt: workStartAtCol,
+      workEndAt: workEndAtCol,
+      activeSessionId: activeSessionIdCol,
       ...(inGpsObj ? { checkInGPS: inGpsObj, checkInGps: inGpsObj } : {}),
       ...(outGpsObj ? { checkOutGPS: outGpsObj, checkOutGps: outGpsObj } : {}),
       ...(fuelExpense ? { fuelExpense } : {})
@@ -11494,10 +11598,753 @@ class MySqlDatabaseManager {
 
   public async deleteAttendance(id: string): Promise<boolean> {
     this.assertDbConnected();
+    await this.pool!.query('DELETE FROM `solar_work_sessions` WHERE `attendance_id` = ?', [id]).catch(() => {});
     await this.pool!.query('DELETE FROM `solar_attendance` WHERE `id` = ?', [id]);
     const items = this.getFallbackItems('attendance').filter(a => a.id !== id);
     this.setFallbackItems('attendance', items);
     return true;
+  }
+
+  private getServerLocalDateString(): string {
+    try {
+      const parts = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).formatToParts(new Date());
+      const y = parts.find(p => p.type === 'year')?.value;
+      const m = parts.find(p => p.type === 'month')?.value;
+      const d = parts.find(p => p.type === 'day')?.value;
+      if (y && m && d) return `${y}-${m}-${d}`;
+    } catch {}
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = String(now.getMonth() + 1).padStart(2, '0');
+    const d = String(now.getDate()).padStart(2, '0');
+    return `${y}-${m}-${d}`;
+  }
+
+  private normalizeWorkDate(raw?: string | null): string {
+    const clean = String(raw || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) return clean;
+    if (/^\d{4}-\d{2}-\d{2}T/.test(clean)) return clean.slice(0, 10);
+    return this.getServerLocalDateString();
+  }
+
+  private formatIstTimeString(dateInput: Date = new Date()): string {
+    try {
+      return new Intl.DateTimeFormat('en-US', {
+        timeZone: 'Asia/Kolkata',
+        hour: 'numeric',
+        minute: '2-digit',
+        hour12: true
+      }).format(dateInput);
+    } catch {
+      return dateInput.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', hour12: true });
+    }
+  }
+
+  private formatDurationMinutesText(totalMinutes: number): string {
+    const minsSafe = Math.max(0, Math.round(totalMinutes));
+    const hours = Math.floor(minsSafe / 60);
+    const mins = minsSafe % 60;
+    if (hours === 0) return `${mins}m`;
+    if (mins === 0) return `${hours}h`;
+    return `${hours}h ${mins}m`;
+  }
+
+  private computeDurationBetweenTimestamps(startTs: string, endTs: string): {
+    minutes: number;
+    hours: number;
+    text: string;
+  } {
+    const startMs = Date.parse(startTs);
+    const endMs = Date.parse(endTs);
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) {
+      return { minutes: 1, hours: 0.02, text: '1m' };
+    }
+    const diffMs = Math.max(0, endMs - startMs);
+    const minutes = diffMs > 0 ? Math.max(1, Math.round(diffMs / 60000)) : 1;
+    const hours = parseFloat((minutes / 60).toFixed(2));
+    return { minutes, hours, text: this.formatDurationMinutesText(minutes) };
+  }
+
+  private parseGpsPayload(raw: any): { latitude: number; longitude: number; locationName: string } | null {
+    if (!raw) return null;
+    let obj = raw;
+    if (typeof raw === 'string') {
+      try {
+        obj = JSON.parse(raw);
+      } catch {
+        return null;
+      }
+    }
+    if (!obj || typeof obj !== 'object') return null;
+    const lat = Number(obj.latitude);
+    const lng = Number(obj.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+    return {
+      latitude: parseFloat(lat.toFixed(5)),
+      longitude: parseFloat(lng.toFixed(5)),
+      locationName: String(obj.locationName || `Site Lat: ${lat.toFixed(4)}°, Lng: ${lng.toFixed(4)}°`)
+    };
+  }
+
+  private mapWorkSessionRow(r: any): any {
+    let workDate = '';
+    if (r.work_date instanceof Date) {
+      const y = r.work_date.getFullYear();
+      const m = String(r.work_date.getMonth() + 1).padStart(2, '0');
+      const d = String(r.work_date.getDate()).padStart(2, '0');
+      workDate = `${y}-${m}-${d}`;
+    } else if (r.work_date) {
+      workDate = String(r.work_date).slice(0, 10);
+    }
+    return {
+      id: r.id,
+      attendanceId: r.attendance_id,
+      employeeId: r.employee_id,
+      authUid: r.auth_uid || undefined,
+      employeeCode: r.employee_code || undefined,
+      employeeEmail: r.employee_email || undefined,
+      employeeName: r.employee_name,
+      workDate,
+      sessionNumber: Number(r.session_number) || 1,
+      status: String(r.status || 'WORKING').toUpperCase() === 'COMPLETED' ? 'COMPLETED' : 'WORKING',
+      startTime: r.start_time,
+      endTime: r.end_time || null,
+      startTimestamp: r.start_timestamp,
+      endTimestamp: r.end_timestamp || null,
+      durationMinutes: Number(r.duration_minutes) || 0,
+      durationHours: Number(r.duration_hours) || 0,
+      durationText: r.duration_text || '',
+      startGps: this.parseGpsPayload(r.start_gps_json),
+      endGps: this.parseGpsPayload(r.end_gps_json),
+      siteLocation: r.site_location || '',
+      siteProjectId: r.site_project_id || '',
+      siteProjectTitle: r.site_project_title || ''
+    };
+  }
+
+  private async resolveCanonicalAttendanceEmployee(actor: any, connOrPool?: any): Promise<{
+    employeeId: string;
+    authUid: string;
+    employeeCode: string;
+    employeeEmail: string;
+    employeeName: string;
+    department: string;
+    designation: string;
+    aliasIds: string[];
+  }> {
+    this.assertDbConnected();
+    const db = connOrPool || this.pool!;
+    const roleUpper = String(actor?.role || '').trim().toUpperCase();
+    if (roleUpper === 'CUSTOMER' || roleUpper === 'CLIENT') {
+      const err: any = new Error('Customer accounts are not permitted to track employee work sessions.');
+      err.statusCode = 403;
+      throw err;
+    }
+
+    const actorId = String(actor?.id || '').trim();
+    const actorEmpId = String(actor?.employeeId || '').trim();
+    const actorEmail = String(actor?.email || '').trim().toLowerCase();
+
+    let empRow: any = null;
+    for (const tbl of ['solar_employee', 'solar_employees']) {
+      try {
+        const [rows]: any = await db.query(
+          `SELECT * FROM \`${tbl}\`
+           WHERE \`id\` = ?
+              OR \`auth_uid\` = ?
+              OR (\`employee_code\` != '' AND \`employee_code\` = ?)
+              OR (\`email\` != '' AND LOWER(\`email\`) = ?)
+           LIMIT 1`,
+          [actorId, actorId, actorEmpId, actorEmail]
+        );
+        if (Array.isArray(rows) && rows.length > 0) {
+          empRow = rows[0];
+          break;
+        }
+      } catch {}
+    }
+
+    const employeeId = empRow ? String(empRow.id) : (actorId || actorEmpId);
+    const authUid = empRow ? String(empRow.auth_uid || actorId || '') : actorId;
+    const employeeCode = empRow ? String(empRow.employee_code || empRow.id) : (actorEmpId || employeeId);
+    const employeeEmail = empRow ? String(empRow.email || actorEmail || '') : actorEmail;
+    const employeeName = empRow ? String(empRow.name || actor?.name || 'Employee') : String(actor?.name || 'Employee');
+    const department = empRow ? String(empRow.department || 'Operations') : String(actor?.department || 'Operations');
+    const designation = empRow ? String(empRow.designation || actor?.role || '') : String(actor?.designation || actor?.role || '');
+
+    const aliasIds = Array.from(
+      new Set([employeeId, authUid, actorId, actorEmpId, employeeCode].map(v => String(v || '').trim()).filter(Boolean))
+    );
+
+    return {
+      employeeId,
+      authUid,
+      employeeCode,
+      employeeEmail,
+      employeeName,
+      department,
+      designation,
+      aliasIds
+    };
+  }
+
+  private async fetchEmployeeAttendanceAndSessionsTx(
+    db: any,
+    employee: { employeeId: string; aliasIds: string[]; employeeEmail: string },
+    workDate: string,
+    forUpdate: boolean
+  ): Promise<{ attendanceRow: any | null; sessionRows: any[] }> {
+    const lockClause = forUpdate ? ' FOR UPDATE' : '';
+    const ids = employee.aliasIds.length > 0 ? employee.aliasIds : [employee.employeeId];
+    const placeholders = ids.map(() => '?').join(', ');
+
+    const [attRows]: any = await db.query(
+      `SELECT * FROM \`solar_attendance\`
+       WHERE \`attendance_date\` = ?
+         AND (
+           \`employee_id\` IN (${placeholders})
+           OR \`auth_uid\` IN (${placeholders})
+           OR (\`employee_code\` != '' AND \`employee_code\` IN (${placeholders}))
+           OR (\`employee_email\` != '' AND LOWER(\`employee_email\`) = ?)
+         )
+       ORDER BY \`created_at\` ASC
+       LIMIT 1${lockClause}`,
+      [workDate, ...ids, ...ids, ...ids, employee.employeeEmail.toLowerCase()]
+    );
+    const attendanceRow = Array.isArray(attRows) && attRows.length > 0 ? attRows[0] : null;
+
+    const [wsRows]: any = await db.query(
+      `SELECT * FROM \`solar_work_sessions\`
+       WHERE \`work_date\` = ?
+         AND (
+           \`employee_id\` IN (${placeholders})
+           OR \`auth_uid\` IN (${placeholders})
+           OR (\`employee_code\` != '' AND \`employee_code\` IN (${placeholders}))
+           OR (\`employee_email\` != '' AND LOWER(\`employee_email\`) = ?)
+         )
+       ORDER BY \`session_number\` ASC, \`created_at\` ASC${lockClause}`,
+      [workDate, ...ids, ...ids, ...ids, employee.employeeEmail.toLowerCase()]
+    );
+    return {
+      attendanceRow,
+      sessionRows: Array.isArray(wsRows) ? wsRows : []
+    };
+  }
+
+  private buildWorkStatusPayload(
+    employee: any,
+    workDate: string,
+    attendanceRow: any | null,
+    sessions: any[]
+  ): any {
+    const mappedAtt = attendanceRow ? this.mapAttendanceRow(attendanceRow) : null;
+    if (mappedAtt) {
+      mappedAtt.sessions = sessions;
+    }
+
+    const activeSession = sessions.find(s => s.status === 'WORKING') || null;
+    const completedSessions = sessions.filter(s => s.status === 'COMPLETED');
+    const totalMinutesToday = completedSessions.reduce((sum, s) => sum + (Number(s.durationMinutes) || 0), 0);
+    const totalHoursToday = parseFloat((totalMinutesToday / 60).toFixed(2));
+    const totalDurationText = totalMinutesToday > 0
+      ? this.formatDurationMinutesText(totalMinutesToday)
+      : (mappedAtt?.totalDurationText || '0m');
+
+    const isWorking = Boolean(
+      activeSession ||
+      (mappedAtt && mappedAtt.checkInTime && !mappedAtt.checkOutTime && sessions.length === 0)
+    );
+    const state = isWorking
+      ? 'WORKING'
+      : sessions.length > 0 || (mappedAtt && mappedAtt.checkOutTime)
+        ? 'READY_FOR_NEXT'
+        : 'NOT_STARTED';
+
+    return {
+      employee: {
+        employeeId: employee.employeeId,
+        authUid: employee.authUid,
+        employeeCode: employee.employeeCode,
+        employeeEmail: employee.employeeEmail,
+        employeeName: employee.employeeName,
+        department: employee.department,
+        designation: employee.designation
+      },
+      workDate,
+      state,
+      isWorking,
+      attendanceRecord: mappedAtt,
+      sessions,
+      activeSession,
+      completedSessionsCount: completedSessions.length,
+      totalMinutesToday,
+      totalHoursToday,
+      totalDurationText
+    };
+  }
+
+  public async getMyWorkStatus(actor: any, requestedDate?: string): Promise<any> {
+    this.assertDbConnected();
+    const workDate = this.normalizeWorkDate(requestedDate);
+    const employee = await this.resolveCanonicalAttendanceEmployee(actor);
+    const { attendanceRow, sessionRows } = await this.fetchEmployeeAttendanceAndSessionsTx(
+      this.pool!,
+      employee,
+      workDate,
+      false
+    );
+
+    let sessions = sessionRows.map(r => this.mapWorkSessionRow(r));
+
+    // Backward compatibility: if an older attendance record exists for today without solar_work_sessions rows, expose it cleanly
+    if (sessions.length === 0 && attendanceRow && attendanceRow.check_in_time) {
+      const legacyStartTs =
+        attendanceRow.work_start_at ||
+        (attendanceRow.created_at ? new Date(attendanceRow.created_at).toISOString() : new Date().toISOString());
+      const isLegacyWorking = !attendanceRow.check_out_time;
+      const legacyEndTs = isLegacyWorking
+        ? null
+        : (attendanceRow.work_end_at || new Date().toISOString());
+      const legacyDur = !isLegacyWorking && legacyEndTs
+        ? this.computeDurationBetweenTimestamps(legacyStartTs, legacyEndTs)
+        : { minutes: Math.round((Number(attendanceRow.total_hours) || 0) * 60), hours: Number(attendanceRow.total_hours) || 0, text: attendanceRow.total_duration_text || '' };
+
+      sessions = [{
+        id: attendanceRow.active_session_id || `ws-legacy-${attendanceRow.id}`,
+        attendanceId: attendanceRow.id,
+        employeeId: attendanceRow.employee_id,
+        authUid: attendanceRow.auth_uid || employee.authUid,
+        employeeCode: attendanceRow.employee_code || employee.employeeCode,
+        employeeEmail: attendanceRow.employee_email || employee.employeeEmail,
+        employeeName: attendanceRow.employee_name || employee.employeeName,
+        workDate,
+        sessionNumber: 1,
+        status: isLegacyWorking ? 'WORKING' : 'COMPLETED',
+        startTime: attendanceRow.check_in_time,
+        endTime: attendanceRow.check_out_time || null,
+        startTimestamp: legacyStartTs,
+        endTimestamp: legacyEndTs,
+        durationMinutes: legacyDur.minutes,
+        durationHours: legacyDur.hours,
+        durationText: attendanceRow.total_duration_text || legacyDur.text,
+        startGps: this.parseGpsPayload(attendanceRow.check_in_gps_json),
+        endGps: this.parseGpsPayload(attendanceRow.check_out_gps_json),
+        siteLocation: attendanceRow.site_location || '',
+        siteProjectId: attendanceRow.site_project_id || '',
+        siteProjectTitle: attendanceRow.site_project_title || ''
+      }];
+    }
+
+    return this.buildWorkStatusPayload(employee, workDate, attendanceRow, sessions);
+  }
+
+  public async startWorkSession(actor: any, payload: any = {}): Promise<any> {
+    this.assertDbConnected();
+    const workDate = this.normalizeWorkDate(payload?.workDate || payload?.date);
+    const gpsObj = this.parseGpsPayload(payload?.gps || payload?.checkInGPS || payload?.checkInGps);
+    const siteLocation = String(payload?.siteLocation || gpsObj?.locationName || 'Field / Office Location').trim();
+    const siteProjectId = String(payload?.siteProjectId || '').trim();
+    const siteProjectTitle = String(payload?.siteProjectTitle || '').trim();
+
+    const now = new Date();
+    const startTimestamp = now.toISOString();
+    const startTime = this.formatIstTimeString(now);
+
+    const conn = await this.pool!.getConnection();
+    try {
+      await conn.beginTransaction();
+      const employee = await this.resolveCanonicalAttendanceEmployee(actor, conn);
+      const { attendanceRow, sessionRows } = await this.fetchEmployeeAttendanceAndSessionsTx(
+        conn,
+        employee,
+        workDate,
+        true
+      );
+
+      let mappedSessions = sessionRows.map(r => this.mapWorkSessionRow(r));
+
+      // Check for any existing active WORKING session (or legacy unchecked-out attendance row)
+      const activeWs = mappedSessions.find(s => s.status === 'WORKING');
+      const legacyOpen = mappedSessions.length === 0 && attendanceRow && attendanceRow.check_in_time && !attendanceRow.check_out_time;
+
+      if (activeWs || legacyOpen) {
+        await conn.rollback();
+        const err: any = new Error('A work session is already active. Please click Stop Work before starting another session.');
+        err.statusCode = 409;
+        err.code = 'SESSION_ALREADY_ACTIVE';
+        throw err;
+      }
+
+      const attendanceId = attendanceRow?.id || `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const maxNum = mappedSessions.reduce((m, s) => Math.max(m, Number(s.sessionNumber) || 0), 0);
+      const nextSessionNumber = maxNum + 1;
+      const sessionId = `ws-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+      await conn.query(
+        `INSERT INTO \`solar_work_sessions\` (
+          \`id\`, \`attendance_id\`, \`employee_id\`, \`auth_uid\`, \`employee_code\`, \`employee_email\`, \`employee_name\`,
+          \`work_date\`, \`session_number\`, \`status\`, \`start_time\`, \`end_time\`, \`start_timestamp\`, \`end_timestamp\`,
+          \`duration_minutes\`, \`duration_hours\`, \`duration_text\`, \`start_gps_json\`, \`end_gps_json\`,
+          \`site_location\`, \`site_project_id\`, \`site_project_title\`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'WORKING', ?, NULL, ?, NULL, 0, 0.00, '', ?, NULL, ?, ?, ?)`,
+        [
+          sessionId,
+          attendanceId,
+          employee.employeeId,
+          employee.authUid,
+          employee.employeeCode,
+          employee.employeeEmail,
+          employee.employeeName,
+          workDate,
+          nextSessionNumber,
+          startTime,
+          startTimestamp,
+          gpsObj ? JSON.stringify(gpsObj) : null,
+          siteLocation,
+          siteProjectId,
+          siteProjectTitle
+        ]
+      );
+
+      const newSession = {
+        id: sessionId,
+        attendanceId,
+        employeeId: employee.employeeId,
+        authUid: employee.authUid,
+        employeeCode: employee.employeeCode,
+        employeeEmail: employee.employeeEmail,
+        employeeName: employee.employeeName,
+        workDate,
+        sessionNumber: nextSessionNumber,
+        status: 'WORKING' as const,
+        startTime,
+        endTime: null,
+        startTimestamp,
+        endTimestamp: null,
+        durationMinutes: 0,
+        durationHours: 0,
+        durationText: '',
+        startGps: gpsObj,
+        endGps: null,
+        siteLocation,
+        siteProjectId,
+        siteProjectTitle
+      };
+      mappedSessions = [...mappedSessions, newSession];
+
+      // Preserve existing fuel expense while optionally attaching initial odometer if provided
+      const existingFuel = attendanceRow
+        ? this.normalizeAttendanceFuelExpense(attendanceRow.fuel_expense_json, {
+            fuel_approval_status: attendanceRow.fuel_approval_status,
+            fuel_approved_by_id: attendanceRow.fuel_approved_by_id,
+            fuel_approved_by: attendanceRow.fuel_approved_by,
+            fuel_approved_at: attendanceRow.fuel_approved_at,
+            fuel_rejection_reason: attendanceRow.fuel_rejection_reason
+          })
+        : undefined;
+      let nextFuel = existingFuel;
+      if (!nextFuel && payload?.fuelExpense && typeof payload.fuelExpense === 'object') {
+        nextFuel = {
+          ...payload.fuelExpense,
+          approvalStatus: 'PENDING',
+          submittedAt: startTimestamp
+        };
+      }
+
+      const totalCompletedMins = mappedSessions
+        .filter(s => s.status === 'COMPLETED')
+        .reduce((sum, s) => sum + (Number(s.durationMinutes) || 0), 0);
+      const totalHours = parseFloat((totalCompletedMins / 60).toFixed(2));
+      const totalDurationText = totalCompletedMins > 0 ? this.formatDurationMinutesText(totalCompletedMins) : '';
+
+      const firstCheckInTime = attendanceRow?.check_in_time || startTime;
+      const firstWorkStartAt = attendanceRow?.work_start_at || startTimestamp;
+      const initialGpsJson = attendanceRow?.check_in_gps_json || (gpsObj ? JSON.stringify(gpsObj) : null);
+
+      await conn.query(
+        `INSERT INTO \`solar_attendance\` (
+          \`id\`, \`employee_id\`, \`employee_name\`, \`auth_uid\`, \`employee_code\`, \`employee_email\`,
+          \`attendance_date\`, \`check_in_time\`, \`check_out_time\`,
+          \`work_start_at\`, \`work_end_at\`, \`active_session_id\`,
+          \`total_hours\`, \`total_duration_text\`, \`sessions_json\`,
+          \`check_in_gps_json\`, \`check_out_gps_json\`, \`site_location\`,
+          \`site_project_id\`, \`site_project_title\`, \`status\`,
+          \`fuel_expense_json\`, \`fuel_approval_status\`, \`fuel_approved_by_id\`,
+          \`fuel_approved_by\`, \`fuel_approved_at\`, \`fuel_rejection_reason\`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'PRESENT', ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          \`employee_id\` = VALUES(\`employee_id\`),
+          \`employee_name\` = VALUES(\`employee_name\`),
+          \`auth_uid\` = VALUES(\`auth_uid\`),
+          \`employee_code\` = VALUES(\`employee_code\`),
+          \`employee_email\` = VALUES(\`employee_email\`),
+          \`check_in_time\` = VALUES(\`check_in_time\`),
+          \`check_out_time\` = NULL,
+          \`work_start_at\` = VALUES(\`work_start_at\`),
+          \`work_end_at\` = NULL,
+          \`active_session_id\` = VALUES(\`active_session_id\`),
+          \`total_hours\` = VALUES(\`total_hours\`),
+          \`total_duration_text\` = VALUES(\`total_duration_text\`),
+          \`sessions_json\` = VALUES(\`sessions_json\`),
+          \`site_location\` = COALESCE(NULLIF(VALUES(\`site_location\`), ''), \`site_location\`),
+          \`fuel_expense_json\` = COALESCE(VALUES(\`fuel_expense_json\`), \`fuel_expense_json\`)`,
+        [
+          attendanceId,
+          employee.employeeId,
+          employee.employeeName,
+          employee.authUid,
+          employee.employeeCode,
+          employee.employeeEmail,
+          workDate,
+          firstCheckInTime,
+          firstWorkStartAt,
+          sessionId,
+          totalHours,
+          totalDurationText,
+          JSON.stringify(mappedSessions),
+          initialGpsJson,
+          siteLocation,
+          siteProjectId,
+          siteProjectTitle,
+          nextFuel ? JSON.stringify(nextFuel) : null,
+          nextFuel ? (nextFuel.approvalStatus || 'PENDING') : null,
+          nextFuel?.approvedById || null,
+          nextFuel?.approvedBy || null,
+          nextFuel?.approvedAt || null,
+          nextFuel?.rejectionReason || null
+        ]
+      );
+
+      const [updatedAttRows]: any = await conn.query('SELECT * FROM `solar_attendance` WHERE `id` = ? LIMIT 1', [attendanceId]);
+      await conn.commit();
+
+      const updatedAttRow = Array.isArray(updatedAttRows) && updatedAttRows[0] ? updatedAttRows[0] : null;
+      const statusPayload = this.buildWorkStatusPayload(employee, workDate, updatedAttRow, mappedSessions);
+      if (statusPayload.attendanceRecord) {
+        const items = this.getFallbackItems('attendance');
+        const idx = items.findIndex(a => a.id === statusPayload.attendanceRecord.id);
+        if (idx >= 0) items[idx] = statusPayload.attendanceRecord;
+        else items.unshift(statusPayload.attendanceRecord);
+        this.setFallbackItems('attendance', items);
+      }
+
+      return {
+        ...statusPayload,
+        action: 'STARTED',
+        session: newSession
+      };
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
+  }
+
+  public async stopWorkSession(actor: any, payload: any = {}): Promise<any> {
+    this.assertDbConnected();
+    const workDate = this.normalizeWorkDate(payload?.workDate || payload?.date);
+    const requestedSessionId = String(payload?.sessionId || '').trim();
+    const gpsObj = this.parseGpsPayload(payload?.gps || payload?.checkOutGPS || payload?.checkOutGps);
+    const now = new Date();
+    const endTimestamp = now.toISOString();
+    const endTime = this.formatIstTimeString(now);
+
+    const conn = await this.pool!.getConnection();
+    try {
+      await conn.beginTransaction();
+      const employee = await this.resolveCanonicalAttendanceEmployee(actor, conn);
+      const { attendanceRow, sessionRows } = await this.fetchEmployeeAttendanceAndSessionsTx(
+        conn,
+        employee,
+        workDate,
+        true
+      );
+
+      let mappedSessions = sessionRows.map(r => this.mapWorkSessionRow(r));
+      let activeWs = requestedSessionId
+        ? mappedSessions.find(s => s.id === requestedSessionId && s.status === 'WORKING')
+        : mappedSessions.find(s => s.status === 'WORKING');
+
+      // Auto-heal legacy open attendance record (check_in_time present without solar_work_sessions row)
+      if (!activeWs && attendanceRow && attendanceRow.check_in_time && !attendanceRow.check_out_time && mappedSessions.length === 0) {
+        const legacyId = attendanceRow.active_session_id || `ws-${Date.now()}-leg`;
+        const legacyStartTs = attendanceRow.work_start_at ||
+          (attendanceRow.created_at ? new Date(attendanceRow.created_at).toISOString() : new Date(now.getTime() - 60000).toISOString());
+        await conn.query(
+          `INSERT INTO \`solar_work_sessions\` (
+            \`id\`, \`attendance_id\`, \`employee_id\`, \`auth_uid\`, \`employee_code\`, \`employee_email\`, \`employee_name\`,
+            \`work_date\`, \`session_number\`, \`status\`, \`start_time\`, \`end_time\`, \`start_timestamp\`, \`end_timestamp\`,
+            \`duration_minutes\`, \`duration_hours\`, \`duration_text\`, \`start_gps_json\`, \`site_location\`, \`site_project_id\`, \`site_project_title\`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 'WORKING', ?, NULL, ?, NULL, 0, 0.00, '', ?, ?, ?, ?)`,
+          [
+            legacyId,
+            attendanceRow.id,
+            attendanceRow.employee_id || employee.employeeId,
+            attendanceRow.auth_uid || employee.authUid,
+            attendanceRow.employee_code || employee.employeeCode,
+            attendanceRow.employee_email || employee.employeeEmail,
+            attendanceRow.employee_name || employee.employeeName,
+            workDate,
+            attendanceRow.check_in_time,
+            legacyStartTs,
+            attendanceRow.check_in_gps_json || null,
+            attendanceRow.site_location || '',
+            attendanceRow.site_project_id || '',
+            attendanceRow.site_project_title || ''
+          ]
+        );
+        activeWs = {
+          id: legacyId,
+          attendanceId: attendanceRow.id,
+          employeeId: attendanceRow.employee_id || employee.employeeId,
+          authUid: employee.authUid,
+          employeeCode: employee.employeeCode,
+          employeeEmail: employee.employeeEmail,
+          employeeName: employee.employeeName,
+          workDate,
+          sessionNumber: 1,
+          status: 'WORKING',
+          startTime: attendanceRow.check_in_time,
+          endTime: null,
+          startTimestamp: legacyStartTs,
+          endTimestamp: null,
+          durationMinutes: 0,
+          durationHours: 0,
+          durationText: '',
+          startGps: this.parseGpsPayload(attendanceRow.check_in_gps_json),
+          endGps: null,
+          siteLocation: attendanceRow.site_location || '',
+          siteProjectId: attendanceRow.site_project_id || '',
+          siteProjectTitle: attendanceRow.site_project_title || ''
+        };
+        mappedSessions = [activeWs];
+      }
+
+      if (!activeWs) {
+        await conn.rollback();
+        const err: any = new Error('No active work session found to stop.');
+        err.statusCode = 409;
+        err.code = 'SESSION_NOT_ACTIVE';
+        throw err;
+      }
+
+      const dur = this.computeDurationBetweenTimestamps(activeWs.startTimestamp, endTimestamp);
+      await conn.query(
+        `UPDATE \`solar_work_sessions\`
+         SET \`status\` = 'COMPLETED',
+             \`end_time\` = ?,
+             \`end_timestamp\` = ?,
+             \`duration_minutes\` = ?,
+             \`duration_hours\` = ?,
+             \`duration_text\` = ?,
+             \`end_gps_json\` = ?
+         WHERE \`id\` = ?`,
+        [
+          endTime,
+          endTimestamp,
+          dur.minutes,
+          dur.hours,
+          dur.text,
+          gpsObj ? JSON.stringify(gpsObj) : null,
+          activeWs.id
+        ]
+      );
+
+      const stoppedSession = {
+        ...activeWs,
+        status: 'COMPLETED' as const,
+        endTime,
+        endTimestamp,
+        durationMinutes: dur.minutes,
+        durationHours: dur.hours,
+        durationText: dur.text,
+        endGps: gpsObj
+      };
+      mappedSessions = mappedSessions.map(s => (s.id === activeWs!.id ? stoppedSession : s));
+
+      const totalMinutesToday = mappedSessions
+        .filter(s => s.status === 'COMPLETED')
+        .reduce((sum, s) => sum + (Number(s.durationMinutes) || 0), 0);
+      const totalHoursToday = parseFloat((totalMinutesToday / 60).toFixed(2));
+      const totalDurationText = this.formatDurationMinutesText(totalMinutesToday);
+
+      const attendanceId = attendanceRow?.id || activeWs.attendanceId;
+
+      // Preserve or update fuel expense safely
+      const existingFuel = attendanceRow
+        ? this.normalizeAttendanceFuelExpense(attendanceRow.fuel_expense_json, {
+            fuel_approval_status: attendanceRow.fuel_approval_status,
+            fuel_approved_by_id: attendanceRow.fuel_approved_by_id,
+            fuel_approved_by: attendanceRow.fuel_approved_by,
+            fuel_approved_at: attendanceRow.fuel_approved_at,
+            fuel_rejection_reason: attendanceRow.fuel_rejection_reason
+          })
+        : undefined;
+      let nextFuel = existingFuel;
+      if (payload?.fuelExpense && typeof payload.fuelExpense === 'object' && existingFuel?.approvalStatus !== 'APPROVED') {
+        nextFuel = {
+          ...existingFuel,
+          ...payload.fuelExpense,
+          approvalStatus: existingFuel?.approvalStatus === 'REJECTED' ? 'PENDING' : (existingFuel?.approvalStatus || 'PENDING'),
+          updatedAt: endTimestamp
+        };
+      }
+
+      await conn.query(
+        `UPDATE \`solar_attendance\`
+         SET \`check_out_time\` = ?,
+             \`work_end_at\` = ?,
+             \`active_session_id\` = NULL,
+             \`total_hours\` = ?,
+             \`total_duration_text\` = ?,
+             \`sessions_json\` = ?,
+             \`check_out_gps_json\` = COALESCE(?, \`check_out_gps_json\`),
+             \`fuel_expense_json\` = COALESCE(?, \`fuel_expense_json\`),
+             \`fuel_approval_status\` = COALESCE(?, \`fuel_approval_status\`)
+         WHERE \`id\` = ?`,
+        [
+          endTime,
+          endTimestamp,
+          totalHoursToday,
+          totalDurationText,
+          JSON.stringify(mappedSessions),
+          gpsObj ? JSON.stringify(gpsObj) : null,
+          nextFuel ? JSON.stringify(nextFuel) : null,
+          nextFuel ? (nextFuel.approvalStatus || 'PENDING') : null,
+          attendanceId
+        ]
+      );
+
+      const [updatedAttRows]: any = await conn.query('SELECT * FROM `solar_attendance` WHERE `id` = ? LIMIT 1', [attendanceId]);
+      await conn.commit();
+
+      const updatedAttRow = Array.isArray(updatedAttRows) && updatedAttRows[0] ? updatedAttRows[0] : null;
+      const statusPayload = this.buildWorkStatusPayload(employee, workDate, updatedAttRow, mappedSessions);
+      if (statusPayload.attendanceRecord) {
+        const items = this.getFallbackItems('attendance');
+        const idx = items.findIndex(a => a.id === statusPayload.attendanceRecord.id);
+        if (idx >= 0) items[idx] = statusPayload.attendanceRecord;
+        else items.unshift(statusPayload.attendanceRecord);
+        this.setFallbackItems('attendance', items);
+      }
+
+      return {
+        ...statusPayload,
+        action: 'STOPPED',
+        session: stoppedSession
+      };
+    } catch (err) {
+      await conn.rollback().catch(() => {});
+      throw err;
+    } finally {
+      conn.release();
+    }
   }
 
   // ==========================================================

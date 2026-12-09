@@ -606,16 +606,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       setSettings(storageService.getSettings());
       setBootstrapStatus(storageService.bootstrapStatus);
       setBootstrapError(storageService.bootstrapError);
-      setSyncError(storageService.lastSyncError);
+      setSyncError(storageService.bootstrapStatus === 'ready' ? null : storageService.lastSyncError);
       setRefreshTrigger(prev => prev + 1);
     };
 
     const handleStorageError = (ev: Event) => {
       const detail = (ev as CustomEvent)?.detail;
-      const errMsg = detail?.error || storageService.lastSyncError || storageService.bootstrapError || 'MySQL synchronization error';
+      const collection = String(detail?.collection || '').toLowerCase();
+      if (collection !== 'bootstrap') {
+        return;
+      }
+      const errMsg = detail?.error || storageService.bootstrapError || 'MySQL synchronization error';
       setBootstrapStatus(storageService.bootstrapStatus);
       setBootstrapError(storageService.bootstrapError);
-      setSyncError(errMsg);
+      if (storageService.bootstrapStatus === 'error') {
+        setSyncError(errMsg);
+      }
     };
 
     window.addEventListener('solarpulse_storage_updated', handleStorageUpdate);

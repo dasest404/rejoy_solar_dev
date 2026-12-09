@@ -74,21 +74,21 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onCloseMobile }) => {
   };
 
   const navItemClass = (isActive: boolean) =>
-    `w-full flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-colors select-none ${
+    `w-full min-h-[44px] lg:min-h-[36px] flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-colors select-none cursor-pointer ${
       isActive
         ? 'bg-amber-500 text-white shadow-xs'
         : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/80'
     }`;
 
   const subNavItemClass = (isActive: boolean) =>
-    `w-full flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-colors select-none ${
+    `w-full min-h-[44px] lg:min-h-[36px] flex items-center gap-3 px-3 py-2 rounded-lg text-xs font-medium transition-colors select-none cursor-pointer ${
       isActive
         ? 'bg-amber-500 text-white shadow-xs'
         : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/80'
     }`;
 
   const parentNavItemClass = (isExactActive: boolean, _isChildActive: boolean) =>
-    `w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer select-none ${
+    `w-full min-h-[44px] lg:min-h-[36px] flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer select-none ${
       isExactActive
         ? 'bg-amber-500 text-white shadow-xs'
         : 'text-slate-600 hover:text-slate-900 hover:bg-slate-100/80'
@@ -106,11 +106,11 @@ export const Sidebar: React.FC<SidebarProps> = ({ isOpen, onCloseMobile }) => {
 
       {/* Main Sidebar */}
       <aside
-        className={`fixed top-16 bottom-0 left-0 z-40 w-64 bg-white border-r border-slate-200/80 overflow-y-auto transition-transform duration-200 ease-in-out lg:translate-x-0 ${
+        className={`fixed top-16 bottom-0 left-0 z-40 w-64 max-w-[85vw] bg-white border-r border-slate-200/80 overflow-y-auto transition-transform duration-200 ease-in-out lg:translate-x-0 ${
           isOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
-        <div className="p-3.5 space-y-5">
+        <div className="p-3.5 pb-20 lg:pb-6 space-y-5">
           {/* If customer role, only show Customer Portal options */}
           {isCustomer ? (
             <div className="space-y-1">

@@ -86,6 +86,13 @@ function formatDateDisplay(iso?: string | null): string {
   }
 }
 
+function getLocalDateYYYYMMDD(d: Date = new Date()): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
 function computeRequestedDays(startDate: string, endDate: string, isHalfDay: boolean): number {
   if (!startDate) return 0;
   if (isHalfDay) return 0.5;
@@ -132,8 +139,8 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
   const [applyForm, setApplyForm] = useState({
     employeeId: '',
     leaveType: 'CASUAL' as LeaveType,
-    startDate: new Date().toISOString().slice(0, 10),
-    endDate: new Date().toISOString().slice(0, 10),
+    startDate: getLocalDateYYYYMMDD(),
+    endDate: getLocalDateYYYYMMDD(),
     isHalfDay: false,
     halfDaySession: 'FIRST_HALF' as 'FIRST_HALF' | 'SECOND_HALF',
     reason: ''
@@ -184,14 +191,6 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
   useEffect(() => {
     loadLeaveData(false);
   }, [loadLeaveData, refreshTrigger]);
-
-  useEffect(() => {
-    const handleStorageUpdate = () => {
-      loadLeaveData(true);
-    };
-    window.addEventListener('solarpulse_storage_updated', handleStorageUpdate);
-    return () => window.removeEventListener('solarpulse_storage_updated', handleStorageUpdate);
-  }, [loadLeaveData]);
 
   // Open Apply Modal when triggered from parent HrmsView header button
   useEffect(() => {
@@ -274,7 +273,7 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
   }, [activeApplyBalance, applyForm.leaveType]);
 
   const handleOpenApplyModal = () => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getLocalDateYYYYMMDD();
     setApplyForm({
       employeeId: myEmployee?.employeeId || activeEmployeesForApply[0]?.id || '',
       leaveType: 'CASUAL',
@@ -445,7 +444,7 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
               aria-label="Select Leave Year"
               value={selectedYear}
               onChange={e => setSelectedYear(Number(e.target.value))}
-              className="text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 focus:outline-hidden focus:ring-2 focus:ring-amber-500 text-slate-800 cursor-pointer"
+              className="min-h-[44px] sm:min-h-0 text-xs font-bold border border-slate-200 rounded-xl px-3 py-1.5 bg-slate-50 focus:outline-hidden focus:ring-2 focus:ring-amber-500 text-slate-800 cursor-pointer tabular-nums"
             >
               {[currentYear - 1, currentYear, currentYear + 1].map(yr => (
                 <option key={yr} value={yr}>
@@ -459,7 +458,7 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
             type="button"
             onClick={() => loadLeaveData(false)}
             disabled={isLoading}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl shadow-2xs transition-colors cursor-pointer disabled:opacity-50"
+            className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl shadow-2xs transition-colors cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-3.5 h-3.5 text-slate-500 ${isLoading ? 'animate-spin' : ''}`} />
             <span>Refresh</span>
@@ -469,9 +468,9 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
             <button
               type="button"
               onClick={handleOpenApplyModal}
-              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-2xs transition-colors cursor-pointer"
+              className="flex-1 sm:flex-initial min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-1.5 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-2xs transition-colors cursor-pointer"
             >
-              <CalendarPlus className="w-3.5 h-3.5" />
+              <CalendarPlus className="w-3.5 h-3.5 shrink-0" />
               <span>Apply for Leave</span>
             </button>
           )}
@@ -480,7 +479,7 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
 
       {/* Error State Banner */}
       {loadError && (
-        <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex items-center justify-between gap-3 text-xs text-rose-800">
+        <div className="p-3.5 bg-rose-50 border border-rose-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-rose-800">
           <div className="flex items-center gap-2">
             <AlertCircle className="w-4 h-4 text-rose-600 shrink-0" />
             <span>{loadError}</span>
@@ -488,7 +487,7 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
           <button
             type="button"
             onClick={() => loadLeaveData(false)}
-            className="px-2.5 py-1 font-bold bg-white border border-rose-200 rounded-lg text-rose-700 hover:bg-rose-100 cursor-pointer shrink-0"
+            className="min-h-[44px] sm:min-h-0 px-3 py-1 font-bold bg-white border border-rose-200 rounded-lg text-rose-700 hover:bg-rose-100 cursor-pointer shrink-0 self-end sm:self-auto"
           >
             Retry
           </button>
@@ -505,11 +504,11 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
                 CL
               </span>
             </div>
-            <div className="mt-1.5 flex items-baseline gap-1.5">
+            <div className="mt-1.5 flex items-baseline gap-1.5 tabular-nums">
               <span className="text-xl font-black text-slate-900">{myBalance.casualRemaining}</span>
               <span className="text-xs text-slate-400 font-semibold">/ {myBalance.casualTotal} days left</span>
             </div>
-            <p className="text-[10px] text-slate-500 mt-1">
+            <p className="text-[10px] text-slate-500 mt-1 tabular-nums">
               Used: {myBalance.casualUsed}d {myBalance.casualPending > 0 ? `• Pending: ${myBalance.casualPending}d` : ''}
             </p>
           </div>
@@ -521,11 +520,11 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
                 SL
               </span>
             </div>
-            <div className="mt-1.5 flex items-baseline gap-1.5">
+            <div className="mt-1.5 flex items-baseline gap-1.5 tabular-nums">
               <span className="text-xl font-black text-slate-900">{myBalance.sickRemaining}</span>
               <span className="text-xs text-slate-400 font-semibold">/ {myBalance.sickTotal} days left</span>
             </div>
-            <p className="text-[10px] text-slate-500 mt-1">
+            <p className="text-[10px] text-slate-500 mt-1 tabular-nums">
               Used: {myBalance.sickUsed}d {myBalance.sickPending > 0 ? `• Pending: ${myBalance.sickPending}d` : ''}
             </p>
           </div>
@@ -537,11 +536,11 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
                 EL
               </span>
             </div>
-            <div className="mt-1.5 flex items-baseline gap-1.5">
+            <div className="mt-1.5 flex items-baseline gap-1.5 tabular-nums">
               <span className="text-xl font-black text-slate-900">{myBalance.earnedRemaining}</span>
               <span className="text-xs text-slate-400 font-semibold">/ {myBalance.earnedTotal} days left</span>
             </div>
-            <p className="text-[10px] text-slate-500 mt-1">
+            <p className="text-[10px] text-slate-500 mt-1 tabular-nums">
               Used: {myBalance.earnedUsed}d {myBalance.earnedPending > 0 ? `• Pending: ${myBalance.earnedPending}d` : ''}
             </p>
           </div>
@@ -553,11 +552,11 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
                 Quota
               </span>
             </div>
-            <div className="mt-1.5 flex items-baseline gap-1.5">
+            <div className="mt-1.5 flex items-baseline gap-1.5 tabular-nums">
               <span className="text-xl font-black text-amber-900">{myBalance.totalRemaining}</span>
               <span className="text-xs text-amber-700 font-semibold">/ {myBalance.totalAllocated} days</span>
             </div>
-            <p className="text-[10px] text-amber-700 mt-1">
+            <p className="text-[10px] text-amber-700 mt-1 tabular-nums">
               Paid Used: {myBalance.totalUsed}d • Unpaid (LWP): {myBalance.unpaidUsed}d
             </p>
           </div>
@@ -565,18 +564,18 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
       )}
 
       {/* Sub-Tabs & Filters */}
-      <div className="bg-white p-3.5 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="bg-white p-3 sm:p-3.5 rounded-2xl border border-slate-200/80 shadow-2xs flex flex-col xl:flex-row xl:items-center justify-between gap-3 min-w-0">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 min-w-0">
           {canReviewLeaves && (
-            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl">
+            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl overflow-x-auto max-w-full">
               <button
                 type="button"
                 onClick={() => setSubTab('APPLICATIONS')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                className={`min-h-[40px] sm:min-h-0 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums ${
                   subTab === 'APPLICATIONS' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                <FileText className="w-3.5 h-3.5 text-amber-700" />
+                <FileText className="w-3.5 h-3.5 text-amber-700 shrink-0" />
                 <span>Leave Applications ({leaves.length})</span>
                 {pendingCount > 0 && (
                   <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-amber-600 text-white font-bold">
@@ -587,24 +586,24 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
               <button
                 type="button"
                 onClick={() => setSubTab('BALANCES')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 ${
+                className={`min-h-[40px] sm:min-h-0 px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5 whitespace-nowrap shrink-0 tabular-nums ${
                   subTab === 'BALANCES' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                <Users className="w-3.5 h-3.5 text-emerald-700" />
+                <Users className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
                 <span>Team Leave Balances ({balances.length})</span>
               </button>
             </div>
           )}
 
           {subTab === 'APPLICATIONS' && (
-            <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs">
+            <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-xl text-xs overflow-x-auto max-w-full">
               {(['ALL', 'PENDING', 'APPROVED', 'REJECTED', 'CANCELLED'] as const).map(st => (
                 <button
                   key={st}
                   type="button"
                   onClick={() => setStatusFilter(st)}
-                  className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
+                  className={`min-h-[40px] sm:min-h-0 px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer whitespace-nowrap shrink-0 ${
                     statusFilter === st ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -615,13 +614,13 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2">
           {subTab === 'APPLICATIONS' && (
             <select
               aria-label="Filter by Leave Type"
               value={typeFilter}
               onChange={e => setTypeFilter(e.target.value as any)}
-              className="text-xs font-semibold border border-slate-200 rounded-xl px-3 py-1.5 bg-white focus:outline-hidden focus:ring-2 focus:ring-amber-500 cursor-pointer"
+              className="min-h-[44px] sm:min-h-0 text-xs font-semibold border border-slate-200 rounded-xl px-3 py-1.5 bg-white focus:outline-hidden focus:ring-2 focus:ring-amber-500 cursor-pointer"
             >
               <option value="ALL">All Leave Types</option>
               <option value="CASUAL">Casual Leave</option>
@@ -640,7 +639,7 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
                 ? 'Filter by employee, reason, remarks...'
                 : 'Filter team member, code, dept...'
             }
-            className="text-xs border border-slate-200 rounded-xl px-3 py-1.5 bg-white w-full sm:w-64 focus:outline-hidden focus:ring-2 focus:ring-amber-500"
+            className="min-h-[44px] sm:min-h-0 text-xs border border-slate-200 rounded-xl px-3 py-1.5 bg-white w-full sm:w-64 focus:outline-hidden focus:ring-2 focus:ring-amber-500"
           />
         </div>
       </div>
@@ -648,7 +647,162 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
       {/* CONTENT AREA */}
       {subTab === 'APPLICATIONS' ? (
         <div className="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
-          <div className="overflow-x-auto">
+          {/* Mobile Cards (< md) */}
+          <div className="md:hidden divide-y divide-slate-100">
+            {isLoading && filteredLeaves.length === 0 ? (
+              <div className="py-10 px-4 text-center text-xs text-slate-400">
+                Loading leave applications from MySQL...
+              </div>
+            ) : filteredLeaves.length === 0 ? (
+              <div className="py-10 px-4 text-center space-y-2">
+                <div className="w-10 h-10 rounded-xl bg-amber-50 border border-amber-200 text-amber-600 flex items-center justify-center mx-auto">
+                  <Calendar className="w-5 h-5" />
+                </div>
+                <p className="font-bold text-slate-800 text-sm">No Leave Applications Found</p>
+                <p className="text-xs text-slate-500">
+                  {statusFilter !== 'ALL' || typeFilter !== 'ALL' || combinedSearch
+                    ? 'No leave records matched your selected filters.'
+                    : `No leave requests recorded for ${selectedYear} yet.`}
+                </p>
+                {canApplyLeave && (
+                  <button
+                    type="button"
+                    onClick={handleOpenApplyModal}
+                    className="mt-2 min-h-[44px] inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-2xs cursor-pointer"
+                  >
+                    <CalendarPlus className="w-3.5 h-3.5" />
+                    <span>Apply for Leave</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              filteredLeaves.map(lv => {
+                const isOwnPending =
+                  lv.status === 'PENDING' &&
+                  (lv.employeeId === myEmployee?.employeeId ||
+                    lv.employeeId === currentUser?.id);
+
+                return (
+                  <div key={lv.id} className="p-4 space-y-2.5 text-xs">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-bold text-slate-900 truncate">{lv.employeeName}</div>
+                        <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-1.5 mt-0.5">
+                          <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-700">
+                            {lv.employeeCode || lv.employeeId}
+                          </span>
+                          <span>•</span>
+                          <span>{lv.department || 'Operations'}</span>
+                        </div>
+                      </div>
+                      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border shrink-0 ${getLeaveStatusBadge(lv.status)}`}>
+                        {lv.status === 'APPROVED' && <CheckCircle2 className="w-3 h-3" />}
+                        {lv.status === 'REJECTED' && <XCircle className="w-3 h-3" />}
+                        {lv.status === 'PENDING' && <Clock className="w-3 h-3" />}
+                        {lv.status === 'CANCELLED' && <Ban className="w-3 h-3" />}
+                        <span>{lv.status}</span>
+                      </span>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/70">
+                      <div className="flex items-center gap-1.5">
+                        <span className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${getLeaveTypeBadge(lv.leaveType)}`}>
+                          {LEAVE_TYPE_SHORT[lv.leaveType] || lv.leaveType}
+                        </span>
+                        {lv.isHalfDay && (
+                          <span className="text-[10px] text-indigo-700 font-semibold">
+                            Half Day ({lv.halfDaySession === 'SECOND_HALF' ? '2nd' : '1st'})
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-right tabular-nums">
+                        <div className="font-semibold text-slate-800">
+                          {lv.startDate === lv.endDate
+                            ? formatDateDisplay(lv.startDate)
+                            : `${formatDateDisplay(lv.startDate)} → ${formatDateDisplay(lv.endDate)}`}
+                        </div>
+                        <div className="text-[11px] font-bold text-amber-800">
+                          {lv.totalDays} {lv.totalDays === 1 ? 'day' : 'days'}
+                        </div>
+                      </div>
+                    </div>
+
+                    <p className="text-slate-700 leading-relaxed break-words">
+                      <span className="font-semibold text-slate-500">Reason: </span>
+                      {lv.reason}
+                    </p>
+
+                    {(lv.reviewedBy || lv.adminRemarks) && (
+                      <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] space-y-1">
+                        {lv.reviewedBy && (
+                          <div className="font-semibold text-slate-700 flex items-center gap-1">
+                            <UserCheck className="w-3 h-3 text-slate-400 shrink-0" />
+                            <span>Reviewed by {lv.reviewedBy}</span>
+                          </div>
+                        )}
+                        {lv.adminRemarks && (
+                          <p className="text-slate-600">{lv.adminRemarks}</p>
+                        )}
+                      </div>
+                    )}
+
+                    {(canReviewLeaves || isOwnPending) && (
+                      <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {canReviewLeaves && lv.status === 'PENDING' && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenReviewModal(lv, 'APPROVE')}
+                              className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 rounded-lg cursor-pointer"
+                            >
+                              <CheckCircle2 className="w-3.5 h-3.5" />
+                              <span>Approve</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleOpenReviewModal(lv, 'REJECT')}
+                              className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-bold text-rose-700 bg-rose-50 hover:bg-rose-100 border border-rose-200 rounded-lg cursor-pointer"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              <span>Reject</span>
+                            </button>
+                          </>
+                        )}
+
+                        {canReviewLeaves && (lv.status === 'APPROVED' || lv.status === 'REJECTED') && (
+                          <button
+                            type="button"
+                            onClick={() => handleOpenReviewModal(lv, lv.status === 'APPROVED' ? 'REJECT' : 'APPROVE')}
+                            className="flex-1 min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg cursor-pointer"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5" />
+                            <span>Update</span>
+                          </button>
+                        )}
+
+                        {(isOwnPending || (canReviewLeaves && lv.status !== 'CANCELLED')) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCancelTarget(lv);
+                              setCancelReason('');
+                            }}
+                            className="min-h-[44px] inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-600 hover:text-rose-700 bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-200 rounded-lg cursor-pointer"
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                            <span>Cancel</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* Desktop Table (>= md) */}
+          <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 text-slate-500 font-bold uppercase tracking-wider border-b border-slate-200">
                 <tr>
@@ -842,7 +996,51 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
       ) : (
         /* TEAM LEAVE BALANCES REGISTER (Admin / HR Manager) */
         <div className="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
-          <div className="overflow-x-auto">
+          {/* Mobile Cards (< md) */}
+          <div className="md:hidden divide-y divide-slate-100">
+            {filteredBalances.length === 0 ? (
+              <div className="py-10 px-4 text-center text-xs text-slate-400">
+                No employee leave balance records found for {selectedYear}.
+              </div>
+            ) : (
+              filteredBalances.map(b => (
+                <div key={b.id} className="p-4 space-y-2.5 text-xs">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-bold text-slate-900 truncate">{b.employeeName}</div>
+                      <div className="text-[11px] text-slate-500 truncate">
+                        {b.employeeCode || b.employeeId} • {b.department || '-'}
+                      </div>
+                    </div>
+                    <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-black bg-emerald-50 text-emerald-800 border border-emerald-200 tabular-nums shrink-0">
+                      {b.totalRemaining} / {b.totalAllocated} d
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-4 gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/70 text-center tabular-nums">
+                    <div>
+                      <span className="text-[10px] font-bold text-sky-700 block">CL</span>
+                      <span className="font-bold text-slate-900">{b.casualRemaining}/{b.casualTotal}</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold text-rose-700 block">SL</span>
+                      <span className="font-bold text-slate-900">{b.sickRemaining}/{b.sickTotal}</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold text-emerald-700 block">EL</span>
+                      <span className="font-bold text-slate-900">{b.earnedRemaining}/{b.earnedTotal}</span>
+                    </div>
+                    <div>
+                      <span className="text-[10px] font-bold text-slate-500 block">LWP</span>
+                      <span className="font-bold text-slate-700">{b.unpaidUsed}d</span>
+                    </div>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+
+          {/* Desktop Table (>= md) */}
+          <div className="hidden md:block overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 text-slate-500 font-bold uppercase tracking-wider border-b border-slate-200">
                 <tr>
@@ -1093,19 +1291,19 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
                 />
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={() => setIsApplyModalOpen(false)}
                   disabled={isSubmittingApply}
-                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl cursor-pointer disabled:opacity-50"
+                  className="min-h-[44px] sm:min-h-0 px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl cursor-pointer disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={isSubmittingApply}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-2xs cursor-pointer disabled:opacity-50"
+                  className="min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 rounded-xl shadow-2xs cursor-pointer disabled:opacity-50"
                 >
                   <CalendarPlus className="w-3.5 h-3.5" />
                   <span>{isSubmittingApply ? 'Submitting...' : 'Submit Leave Request'}</span>
@@ -1124,7 +1322,7 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
           aria-labelledby="review-leave-modal-title"
           className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in"
         >
-          <div className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col">
+          <div className="w-full max-w-lg bg-white rounded-2xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[90vh]">
             <div className="flex items-center justify-between px-5 py-4 border-b border-slate-200 bg-slate-50/80">
               <div className="flex items-center gap-2.5">
                 <div className="w-8 h-8 rounded-lg bg-indigo-100 border border-indigo-200 text-indigo-800 flex items-center justify-center">
@@ -1149,7 +1347,7 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSubmitReview} className="p-5 space-y-4">
+            <form onSubmit={handleSubmitReview} className="p-5 space-y-4 overflow-y-auto">
               {reviewError && (
                 <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl flex items-start gap-2 text-xs text-rose-800">
                   <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
@@ -1162,11 +1360,11 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
                   <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${getLeaveTypeBadge(reviewTarget.leaveType)}`}>
                     {LEAVE_TYPE_LABELS[reviewTarget.leaveType]}
                   </span>
-                  <span className="font-black text-slate-900">
+                  <span className="font-black text-slate-900 tabular-nums">
                     {reviewTarget.totalDays} {reviewTarget.totalDays === 1 ? 'Day' : 'Days'}
                   </span>
                 </div>
-                <div className="text-slate-700 font-semibold">
+                <div className="text-slate-700 font-semibold tabular-nums">
                   {reviewTarget.startDate === reviewTarget.endDate
                     ? formatDateDisplay(reviewTarget.startDate)
                     : `${formatDateDisplay(reviewTarget.startDate)} → ${formatDateDisplay(reviewTarget.endDate)}`}
@@ -1177,7 +1375,7 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
                   {reviewTarget.reason}
                 </p>
                 {reviewApplicantBalance && reviewTarget.leaveType !== 'UNPAID' && (
-                  <p className="text-[11px] text-slate-500">
+                  <p className="text-[11px] text-slate-500 tabular-nums">
                     Current {LEAVE_TYPE_SHORT[reviewTarget.leaveType]} Balance Remaining:{' '}
                     <span className="font-bold text-slate-900">
                       {reviewTarget.leaveType === 'CASUAL'
@@ -1197,7 +1395,7 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setReviewAction('APPROVE')}
-                    className={`py-2.5 px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    className={`min-h-[44px] py-2.5 px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                       reviewAction === 'APPROVE'
                         ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
                         : 'bg-white text-slate-700 border-slate-200 hover:bg-emerald-50'
@@ -1209,7 +1407,7 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
                   <button
                     type="button"
                     onClick={() => setReviewAction('REJECT')}
-                    className={`py-2.5 px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
+                    className={`min-h-[44px] py-2.5 px-3 rounded-xl text-xs font-bold border flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
                       reviewAction === 'REJECT'
                         ? 'bg-rose-600 text-white border-rose-600 shadow-2xs'
                         : 'bg-white text-slate-700 border-slate-200 hover:bg-rose-50'
@@ -1238,19 +1436,19 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
                 />
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2 pt-2 border-t border-slate-100">
                 <button
                   type="button"
                   onClick={() => setReviewTarget(null)}
                   disabled={isSubmittingReview}
-                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl cursor-pointer disabled:opacity-50"
+                  className="min-h-[44px] sm:min-h-0 px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl cursor-pointer disabled:opacity-50"
                 >
                   Close
                 </button>
                 <button
                   type="submit"
                   disabled={isSubmittingReview}
-                  className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs font-bold text-white rounded-xl shadow-2xs cursor-pointer disabled:opacity-50 ${
+                  className={`min-h-[44px] sm:min-h-0 inline-flex items-center justify-center gap-1.5 px-4 py-2 text-xs font-bold text-white rounded-xl shadow-2xs cursor-pointer disabled:opacity-50 ${
                     reviewAction === 'APPROVE'
                       ? 'bg-emerald-600 hover:bg-emerald-700'
                       : 'bg-rose-600 hover:bg-rose-700'
@@ -1283,7 +1481,7 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
               <button
                 type="button"
                 onClick={() => setCancelTarget(null)}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 cursor-pointer"
+                className="min-h-[44px] min-w-[44px] sm:min-h-0 sm:min-w-0 flex items-center justify-center p-1 rounded-lg text-slate-400 hover:text-slate-600 cursor-pointer"
                 aria-label="Close"
               >
                 <X className="w-4 h-4" />
@@ -1306,22 +1504,22 @@ export const LeaveManagementView: React.FC<LeaveManagementViewProps> = ({
                   value={cancelReason}
                   onChange={e => setCancelReason(e.target.value)}
                   placeholder="e.g. Plans changed, reporting to duty"
-                  className="w-full text-xs border border-slate-200 rounded-xl p-2.5 bg-white focus:outline-hidden focus:ring-2 focus:ring-amber-500"
+                  className="w-full min-h-[44px] sm:min-h-0 text-xs border border-slate-200 rounded-xl p-2.5 bg-white focus:outline-hidden focus:ring-2 focus:ring-amber-500"
                 />
               </div>
-              <div className="flex items-center justify-end gap-2">
+              <div className="flex flex-col-reverse sm:flex-row sm:items-center justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => setCancelTarget(null)}
                   disabled={isSubmittingCancel}
-                  className="px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl cursor-pointer"
+                  className="min-h-[44px] sm:min-h-0 px-4 py-2 text-xs font-semibold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-xl cursor-pointer"
                 >
                   Keep Request
                 </button>
                 <button
                   type="submit"
                   disabled={isSubmittingCancel}
-                  className="px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl cursor-pointer disabled:opacity-50"
+                  className="min-h-[44px] sm:min-h-0 px-4 py-2 text-xs font-bold text-white bg-rose-600 hover:bg-rose-700 rounded-xl cursor-pointer disabled:opacity-50"
                 >
                   {isSubmittingCancel ? 'Cancelling...' : 'Confirm Cancel'}
                 </button>

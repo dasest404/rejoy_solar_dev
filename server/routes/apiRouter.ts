@@ -2199,6 +2199,63 @@ apiRouter.get('/uploads/employees/:employeeId/:category/:filename', (req: Reques
 });
 
 // Attendance
+apiRouter.get('/attendance/my-status', async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot track employee work sessions.' });
+    }
+    const requestedDate = typeof req.query?.date === 'string' ? req.query.date : undefined;
+    const status = await dbManager.getMyWorkStatus(user, requestedDate);
+    res.json({ success: true, data: status });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to fetch current work status');
+  }
+});
+
+apiRouter.post('/attendance/start-work', async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot start work sessions.' });
+    }
+    const result = await dbManager.startWorkSession(user, req.body || {});
+    res.status(201).json({
+      success: true,
+      message: 'Work session started.',
+      data: result
+    });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to start work session');
+  }
+});
+
+apiRouter.post('/attendance/stop-work', async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot stop work sessions.' });
+    }
+    const result = await dbManager.stopWorkSession(user, req.body || {});
+    res.json({
+      success: true,
+      message: 'Work session stopped.',
+      data: result
+    });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to stop work session');
+  }
+});
+
 apiRouter.get('/attendance', async (req: Request, res: Response) => {
   try {
     const user = (req as any).user;

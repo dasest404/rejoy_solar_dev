@@ -614,6 +614,37 @@ export interface DailyFuelExpense {
   updatedAt?: string;
 }
 
+export interface WorkSessionGps {
+  latitude: number;
+  longitude: number;
+  locationName: string;
+}
+
+export interface WorkSession {
+  id: string;
+  attendanceId: string;
+  employeeId: string;
+  authUid?: string;
+  employeeCode?: string;
+  employeeEmail?: string;
+  employeeName: string;
+  workDate: string;
+  sessionNumber: number;
+  status: 'WORKING' | 'COMPLETED';
+  startTime: string;
+  endTime?: string | null;
+  startTimestamp: string;
+  endTimestamp?: string | null;
+  durationMinutes: number;
+  durationHours: number;
+  durationText: string;
+  startGps?: WorkSessionGps | null;
+  endGps?: WorkSessionGps | null;
+  siteLocation?: string;
+  siteProjectId?: string;
+  siteProjectTitle?: string;
+}
+
 export interface AttendanceRecord {
   id: string;
   employeeId: string;
@@ -624,38 +655,52 @@ export interface AttendanceRecord {
   date: string;
   attendanceDate?: string;
   checkInTime: string;
-  checkOutTime?: string;
-  gpsCheckIn?: {
-    latitude: number;
-    longitude: number;
-    locationName: string;
-  };
-  checkInGps?: string | {
-    latitude: number;
-    longitude: number;
-    locationName: string;
-  };
+  checkOutTime?: string | null;
+  workStartAt?: string | null;
+  workEndAt?: string | null;
+  activeSessionId?: string | null;
+  sessions?: WorkSession[];
+  gpsCheckIn?: WorkSessionGps;
+  checkInGPS?: WorkSessionGps;
+  checkInGps?: string | WorkSessionGps;
   siteLocation?: string;
-  gpsCheckOut?: {
-    latitude: number;
-    longitude: number;
-    locationName: string;
-  };
+  gpsCheckOut?: WorkSessionGps;
+  checkOutGPS?: WorkSessionGps;
   siteProjectId?: string;
   siteProjectTitle?: string;
   status: 'PRESENT' | 'LATE' | 'HALF DAY' | 'FIELD VISIT' | 'ABSENT';
   totalHours?: number;
   totalDurationText?: string;
-  checkOutGps?: string | {
-    latitude: number;
-    longitude: number;
-    locationName: string;
-  };
+  checkOutGps?: string | WorkSessionGps;
   fuelExpense?: DailyFuelExpense;
   reimbursedInPayslipId?: string;
   reimbursementStatus?: 'PENDING' | 'REIMBURSED';
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface WorkStatusResponse {
+  employee: {
+    employeeId: string;
+    authUid?: string;
+    employeeCode: string;
+    employeeEmail?: string;
+    employeeName: string;
+    department?: string;
+    designation?: string;
+  };
+  workDate: string;
+  state: 'NOT_STARTED' | 'WORKING' | 'READY_FOR_NEXT';
+  isWorking: boolean;
+  attendanceRecord: AttendanceRecord | null;
+  sessions: WorkSession[];
+  activeSession: WorkSession | null;
+  completedSessionsCount: number;
+  totalMinutesToday: number;
+  totalHoursToday: number;
+  totalDurationText: string;
+  action?: 'STARTED' | 'STOPPED';
+  session?: WorkSession | null;
 }
 
 export interface AdditionalExpenseItem {

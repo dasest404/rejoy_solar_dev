@@ -940,6 +940,49 @@ class ApiClient {
     return await this.handleResponse(res);
   }
 
+  async getMyWorkStatus(workDate?: string): Promise<any> {
+    const qs = workDate ? `?date=${encodeURIComponent(workDate)}` : '';
+    const res = await this.request(`${this.baseUrl}/attendance/my-status${qs}`, {
+      headers: this.getAuthHeaders()
+    });
+    return await this.handleResponse(res);
+  }
+
+  async startWork(payload: {
+    workDate: string;
+    startTime?: string;
+    startTimestamp?: string;
+    gps?: { latitude: number; longitude: number; locationName: string } | null;
+    siteLocation?: string;
+    siteProjectId?: string;
+    siteProjectTitle?: string;
+    fuelExpense?: any;
+  }): Promise<any> {
+    const res = await this.request(`${this.baseUrl}/attendance/start-work`, {
+      method: 'POST',
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    return await this.handleResponse(res);
+  }
+
+  async stopWork(payload: {
+    workDate: string;
+    sessionId?: string;
+    endTime?: string;
+    endTimestamp?: string;
+    gps?: { latitude: number; longitude: number; locationName: string } | null;
+    siteLocation?: string;
+    fuelExpense?: any;
+  }): Promise<any> {
+    const res = await this.request(`${this.baseUrl}/attendance/stop-work`, {
+      method: 'POST',
+      headers: this.getAuthHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(payload)
+    });
+    return await this.handleResponse(res);
+  }
+
   async updateFuelApproval(
     attendanceId: string,
     approvalStatus: 'APPROVED' | 'REJECTED',
