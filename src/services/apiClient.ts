@@ -3,7 +3,16 @@
  * Provides unified async communication with /api/* endpoints
  */
 
-import type { CustomerInvoiceBomLookupResult, Creditor, BankAccount, SuspenseEntry } from '../types/solar';
+import type {
+  CustomerInvoiceBomLookupResult,
+  Creditor,
+  BankAccount,
+  SuspenseEntry,
+  AttendanceRecord,
+  DailyAttendanceQuery,
+  DailyAttendanceResponse,
+  AttendanceFilterOptionsResponse
+} from '../types/solar';
 import type { BankRegisterResult } from '../components/finance/accountingUtils';
 
 export type ApiErrorCategory = 'AUTH' | 'DB' | 'NETWORK' | 'TIMEOUT' | 'SERVER';
@@ -924,6 +933,103 @@ class ApiClient {
   }
 
   // --- Attendance ---
+  async getAttendanceFilterOptions(signal?: AbortSignal): Promise<AttendanceFilterOptionsResponse> {
+    const res = await this.request(`${this.baseUrl}/attendance/filter-options`, {
+      headers: this.getAuthHeaders(),
+      signal
+    });
+    const data = await this.handleResponse<AttendanceFilterOptionsResponse>(res);
+    return {
+      employees: Array.isArray(data?.employees) ? data.employees : [],
+      departments: Array.isArray(data?.departments) ? data.departments : []
+    };
+  }
+
+  async getDailyAttendance(
+    query: DailyAttendanceQuery = {},
+    signal?: AbortSignal
+  ): Promise<DailyAttendanceResponse> {
+    const params = new URLSearchParams();
+    if (query.date) params.set('date', query.date);
+    if (query.dateFrom) params.set('dateFrom', query.dateFrom);
+    if (query.dateTo) params.set('dateTo', query.dateTo);
+    if (query.employeeId && query.employeeId !== 'ALL') params.set('employeeId', query.employeeId);
+    if (query.department && query.department !== 'ALL') params.set('department', query.department);
+    if (query.status && query.status !== 'ALL') params.set('status', query.status);
+    if (query.search) params.set('search', query.search);
+    if (query.sortBy) params.set('sortBy', query.sortBy);
+    if (query.sortDir) params.set('sortDir', query.sortDir);
+    if (query.page) params.set('page', String(query.page));
+    if (query.limit) params.set('limit', String(query.limit));
+
+    const qs = params.toString();
+    const res = await this.request(`${this.baseUrl}/attendance/daily${qs ? `?${qs}` : ''}`, {
+      headers: this.getAuthHeaders(),
+      signal
+    });
+    const respReqId = res.headers.get('X-Request-Id') || undefined;
+    let json: any = {};
+    try {
+      json = await res.json();
+    } catch {
+      if (!res.ok) {
+        throw this.buildApiError(`HTTP ${res.status}: ${res.statusText || 'Server error'}`, {
+          status: res.status,
+          requestId: respReqId
+        });
+      }
+    }
+    if (!res.ok || json?.success === false) {
+      throw this.buildApiError(json?.error || json?.message || `Failed to load daily attendance (HTTP ${res.status})`, {
+        status: res.status,
+        code: json?.code,
+        requestId: json?.requestId || respReqId
+      });
+    }
+    const items: AttendanceRecord[] = Array.isArray(json?.data) ? json.data : [];
+    const limit = Number(json?.pagination?.limit) || query.limit || 20;
+    const totalCount = Number(json?.pagination?.totalCount) || items.length;
+    return {
+      items,
+      pagination: {
+        page: Number(json?.pagination?.page) || query.page || 1,
+        limit,
+        totalCount,
+        totalPages: Number(json?.pagination?.totalPages) || Math.max(1, Math.ceil(totalCount / Math.max(1, limit)))
+      },
+      summary: json?.summary || {
+        totalForFilter: totalCount,
+        presentCount: 0,
+        fieldVisitCount: 0,
+        lateCount: 0,
+        halfDayCount: 0,
+        absentCount: 0,
+        activeInFieldCount: 0,
+        verifiedGpsCount: 0,
+        fuelClaimsCount: 0,
+        latestAttendanceDate: null
+      },
+      appliedFilters: json?.appliedFilters || {
+        date: query.date || '',
+        employeeId: query.employeeId || '',
+        department: query.department || '',
+        status: query.status || '',
+        search: query.search || '',
+        sortBy: query.sortBy || 'check_in_time',
+        sortDir: query.sortDir || 'DESC'
+      },
+      queryTimeMs: Number(json?.queryTimeMs || 0)
+    };
+  }
+
+  async getAttendanceById(id: string, signal?: AbortSignal): Promise<AttendanceRecord> {
+    const res = await this.request(`${this.baseUrl}/attendance/${encodeURIComponent(id)}`, {
+      headers: this.getAuthHeaders(),
+      signal
+    });
+    return await this.handleResponse<AttendanceRecord>(res);
+  }
+
   async getAttendance(): Promise<any[]> {
     const res = await this.request(`${this.baseUrl}/attendance`, {
       headers: this.getAuthHeaders()

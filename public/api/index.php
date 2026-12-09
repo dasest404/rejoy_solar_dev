@@ -384,6 +384,10 @@ function ensureRequiredTables($pdo, $force = false) {
             'total_hours' => "DECIMAL(8,2) NOT NULL DEFAULT 0.00",
             'total_duration_text' => "VARCHAR(64) DEFAULT ''",
             'sessions_json' => "LONGTEXT DEFAULT NULL",
+            'check_in_lat' => "DECIMAL(10,6) DEFAULT NULL",
+            'check_in_lng' => "DECIMAL(10,6) DEFAULT NULL",
+            'check_out_lat' => "DECIMAL(10,6) DEFAULT NULL",
+            'check_out_lng' => "DECIMAL(10,6) DEFAULT NULL",
             'site_location' => "VARCHAR(255) DEFAULT ''",
             'fuel_expense_json' => "LONGTEXT DEFAULT NULL",
             'fuel_approval_status' => "VARCHAR(32) DEFAULT NULL",
@@ -399,6 +403,7 @@ function ensureRequiredTables($pdo, $force = false) {
                 $pdo->exec("ALTER TABLE `solar_attendance` ADD COLUMN `$c` $def");
             }
         }
+        backfillAttendanceGpsCoordinatesPhp($pdo);
     } catch (Exception $e) {}
 
     // Auto-migrate missing columns on solar_payslips
@@ -1356,6 +1361,12 @@ function ensureRequiredTables($pdo, $force = false) {
             ['solar_purchase_orders', 'idx_po_created', '`created_at`'],
             ['solar_attendance', 'idx_att_date', '`attendance_date`'],
             ['solar_attendance', 'idx_att_emp_date', '`employee_id`, `attendance_date`'],
+            ['solar_attendance', 'idx_att_date_status_checkin', '`attendance_date`, `status`, `check_in_time`'],
+            ['solar_attendance', 'idx_att_emp_date_status', '`employee_id`, `attendance_date`, `status`'],
+            ['solar_attendance', 'idx_att_emp_code', '`employee_code`'],
+            ['solar_attendance', 'idx_att_gps_coords', '`attendance_date`, `check_in_lat`, `check_in_lng`'],
+            ['solar_attendance', 'idx_att_fuel_status', '`fuel_approval_status`, `attendance_date`'],
+            ['solar_work_sessions', 'idx_ws_date_status', '`work_date`, `status`'],
             ['solar_leaves', 'idx_leaves_emp_status', '`employee_id`, `status`'],
             ['solar_stock_movements', 'idx_sm_ts', '`timestamp`'],
             ['solar_service_tickets', 'idx_st_created', '`created_at`'],
@@ -7100,18 +7111,145 @@ function normalizeAttendanceFuelExpensePhp($fuelRaw, $row = []) {
     return $fuel;
 }
 
-function mapAttendanceRowPhp($r) {
-    $fuelExpense = normalizeAttendanceFuelExpensePhp($r['fuel_expense_json'] ?? null, $r);
+function resolveEmployeeTableNamePhp($pdo) {
+    static $cached = null;
+    if ($cached !== null) return $cached;
+    try {
+        $chk = $pdo->query("SHOW TABLES LIKE 'solar_employee'")->fetchAll();
+        $cached = !empty($chk) ? 'solar_employee' : 'solar_employees';
+    } catch (Exception $e) {
+        $cached = 'solar_employees';
+    }
+    return $cached;
+}
+
+function extractGpsCoordsPhp($raw) {
+    if ($raw === null || $raw === '') {
+        return ['lat' => null, 'lng' => null, 'obj' => null];
+    }
+    $parsed = $raw;
+    if (is_string($raw)) {
+        $trimmed = trim($raw);
+        if ($trimmed === '') return ['lat' => null, 'lng' => null, 'obj' => null];
+        $decoded = json_decode($trimmed, true);
+        if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {
+            $parsed = $decoded;
+        } else {
+            if (preg_match('/(-?\d+(?:\.\d+)?)\s*°?\s*,\s*(-?\d+(?:\.\d+)?)/', $trimmed, $m)) {
+                $lat = floatval($m[1]);
+                $lng = floatval($m[2]);
+                if (is_finite($lat) && is_finite($lng) && abs($lat) <= 90 && abs($lng) <= 180) {
+                    return [
+                        'lat' => round($lat, 6),
+                        'lng' => round($lng, 6),
+                        'obj' => ['latitude' => $lat, 'longitude' => $lng, 'locationName' => '']
+                    ];
+                }
+            }
+            return ['lat' => null, 'lng' => null, 'obj' => null];
+        }
+    }
+    if (is_array($parsed)) {
+        $latRaw = $parsed['latitude'] ?? $parsed['lat'] ?? null;
+        $lngRaw = $parsed['longitude'] ?? $parsed['lng'] ?? null;
+        $hasLat = $latRaw !== null && $latRaw !== '' && is_numeric($latRaw);
+        $hasLng = $lngRaw !== null && $lngRaw !== '' && is_numeric($lngRaw);
+        $lat = $hasLat ? floatval($latRaw) : null;
+        $lng = $hasLng ? floatval($lngRaw) : null;
+        $valid = $lat !== null && $lng !== null && is_finite($lat) && is_finite($lng) && abs($lat) <= 90 && abs($lng) <= 180;
+        return [
+            'lat' => $valid ? round($lat, 6) : null,
+            'lng' => $valid ? round($lng, 6) : null,
+            'obj' => $parsed
+        ];
+    }
+    return ['lat' => null, 'lng' => null, 'obj' => null];
+}
+
+function backfillAttendanceGpsCoordinatesPhp($pdo) {
+    try {
+        $stmt = $pdo->query(
+            "SELECT `id`, `check_in_gps_json`, `check_out_gps_json`, `check_in_lat`, `check_out_lat`
+             FROM `solar_attendance`
+             WHERE (`check_in_lat` IS NULL AND `check_in_gps_json` IS NOT NULL AND `check_in_gps_json` != '')
+                OR (`check_out_lat` IS NULL AND `check_out_gps_json` IS NOT NULL AND `check_out_gps_json` != '')
+             LIMIT 1000"
+        );
+        $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+        if (empty($rows)) return;
+        $up = $pdo->prepare(
+            "UPDATE `solar_attendance`
+             SET `check_in_lat` = COALESCE(`check_in_lat`, ?),
+                 `check_in_lng` = COALESCE(`check_in_lng`, ?),
+                 `check_out_lat` = COALESCE(`check_out_lat`, ?),
+                 `check_out_lng` = COALESCE(`check_out_lng`, ?)
+             WHERE `id` = ?"
+        );
+        foreach ($rows as $r) {
+            $inC = $r['check_in_lat'] === null ? extractGpsCoordsPhp($r['check_in_gps_json'] ?? null) : ['lat' => null, 'lng' => null];
+            $outC = $r['check_out_lat'] === null ? extractGpsCoordsPhp($r['check_out_gps_json'] ?? null) : ['lat' => null, 'lng' => null];
+            if ($inC['lat'] !== null || $outC['lat'] !== null) {
+                $up->execute([$inC['lat'], $inC['lng'], $outC['lat'], $outC['lng'], $r['id']]);
+            }
+        }
+    } catch (Exception $e) {}
+}
+
+function stripHeavyFuelImagesPhp($fuel) {
+    if (!is_array($fuel)) return $fuel;
+    $clone = $fuel;
+    $initImg = isset($clone['initialOdometerImageUrl']) && is_string($clone['initialOdometerImageUrl']) ? $clone['initialOdometerImageUrl'] : '';
+    $finalImg = isset($clone['finalOdometerImageUrl']) && is_string($clone['finalOdometerImageUrl']) ? $clone['finalOdometerImageUrl'] : '';
+    if ($initImg !== '') {
+        $clone['hasInitialOdometerImage'] = true;
+        if (str_starts_with($initImg, 'data:')) {
+            unset($clone['initialOdometerImageUrl']);
+        }
+    }
+    if ($finalImg !== '') {
+        $clone['hasFinalOdometerImage'] = true;
+        if (str_starts_with($finalImg, 'data:')) {
+            unset($clone['finalOdometerImageUrl']);
+        }
+    }
+    return $clone;
+}
+
+function mapAttendanceRowPhp($r, $summaryOnly = false) {
+    $rawFuelExpense = normalizeAttendanceFuelExpensePhp($r['fuel_expense_json'] ?? null, $r);
+    $fuelExpense = $summaryOnly ? stripHeavyFuelImagesPhp($rawFuelExpense) : $rawFuelExpense;
     $rawDate = trim((string)($r['attendance_date'] ?? ''));
     $formattedDate = str_contains($rawDate, 'T') ? explode('T', $rawDate)[0] : substr($rawDate, 0, 10);
 
-    $checkInGps = !empty($r['check_in_gps_json']) ? json_decode($r['check_in_gps_json'], true) : null;
-    $checkOutGps = !empty($r['check_out_gps_json']) ? json_decode($r['check_out_gps_json'], true) : null;
+    $inParsed = extractGpsCoordsPhp($r['check_in_gps_json'] ?? null);
+    $outParsed = extractGpsCoordsPhp($r['check_out_gps_json'] ?? null);
+
+    $checkInGps = $inParsed['obj'];
+    if ($checkInGps === null && isset($r['check_in_lat'], $r['check_in_lng']) && $r['check_in_lat'] !== null && $r['check_in_lng'] !== null) {
+        $checkInGps = [
+            'latitude' => (float)$r['check_in_lat'],
+            'longitude' => (float)$r['check_in_lng'],
+            'locationName' => $r['site_location'] ?? ''
+        ];
+    }
+    $checkOutGps = $outParsed['obj'];
+    if ($checkOutGps === null && isset($r['check_out_lat'], $r['check_out_lng']) && $r['check_out_lat'] !== null && $r['check_out_lng'] !== null) {
+        $checkOutGps = [
+            'latitude' => (float)$r['check_out_lat'],
+            'longitude' => (float)$r['check_out_lng'],
+            'locationName' => $r['site_location'] ?? ''
+        ];
+    }
+
     $sessions = null;
-    if (!empty($r['sessions_json'])) {
+    if (!$summaryOnly && !empty($r['sessions_json'])) {
         $decodedSessions = json_decode($r['sessions_json'], true);
         if (is_array($decodedSessions)) $sessions = $decodedSessions;
     }
+
+    $sessionsCount = isset($r['sessions_count'])
+        ? intval($r['sessions_count'])
+        : (is_array($sessions) ? count($sessions) : 0);
 
     $res = [
         'id' => $r['id'],
@@ -7126,6 +7264,11 @@ function mapAttendanceRowPhp($r) {
         'activeSessionId' => !empty($r['active_session_id']) ? $r['active_session_id'] : null,
         'totalHours' => isset($r['total_hours']) && $r['total_hours'] !== null ? (float)$r['total_hours'] : null,
         'totalDurationText' => !empty($r['total_duration_text']) ? $r['total_duration_text'] : null,
+        'sessionsCount' => $sessionsCount,
+        'checkInLat' => isset($r['check_in_lat']) && $r['check_in_lat'] !== null ? (float)$r['check_in_lat'] : $inParsed['lat'],
+        'checkInLng' => isset($r['check_in_lng']) && $r['check_in_lng'] !== null ? (float)$r['check_in_lng'] : $inParsed['lng'],
+        'checkOutLat' => isset($r['check_out_lat']) && $r['check_out_lat'] !== null ? (float)$r['check_out_lat'] : $outParsed['lat'],
+        'checkOutLng' => isset($r['check_out_lng']) && $r['check_out_lng'] !== null ? (float)$r['check_out_lng'] : $outParsed['lng'],
         'checkInGps' => $checkInGps,
         'checkInGPS' => $checkInGps,
         'checkOutGps' => $checkOutGps,
@@ -7139,10 +7282,254 @@ function mapAttendanceRowPhp($r) {
         'updatedAt' => $r['updated_at'] ?? null
     ];
     if (!empty($r['auth_uid'])) $res['authUid'] = $r['auth_uid'];
-    if (!empty($r['employee_code'])) $res['employeeCode'] = $r['employee_code'];
+    if (!empty($r['emp_code_master']) || !empty($r['employee_code'])) {
+        $res['employeeCode'] = !empty($r['emp_code_master']) ? $r['emp_code_master'] : $r['employee_code'];
+    }
     if (!empty($r['employee_email'])) $res['employeeEmail'] = $r['employee_email'];
+    if (!empty($r['emp_department'])) $res['department'] = $r['emp_department'];
+    if (!empty($r['emp_designation'])) $res['designation'] = $r['emp_designation'];
+    if (!empty($r['emp_phone'])) $res['employeePhone'] = $r['emp_phone'];
+    if (isset($r['emp_is_field_worker']) && $r['emp_is_field_worker'] !== null) {
+        $res['isFieldWorker'] = (bool)$r['emp_is_field_worker'];
+    }
     if ($sessions !== null) $res['sessions'] = $sessions;
     return $res;
+}
+
+function getAttendanceFilterOptionsPhp($pdo) {
+    $empTbl = resolveEmployeeTableNamePhp($pdo);
+    $stmt = $pdo->query(
+        "SELECT `id`, `employee_code`, `name`, `department`, `designation`, `current_site_location`, `is_field_worker`
+         FROM `{$empTbl}`
+         WHERE `status` != 'TERMINATED' OR `status` IS NULL
+         ORDER BY `name` ASC"
+    );
+    $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
+    $employees = [];
+    $deptMap = [];
+    foreach ($rows as $r) {
+        $dept = trim((string)($r['department'] ?? '')) ?: 'Operations';
+        $deptMap[$dept] = true;
+        $employees[] = [
+            'id' => (string)$r['id'],
+            'employeeCode' => (string)($r['employee_code'] ?? $r['id'] ?? ''),
+            'name' => (string)($r['name'] ?? 'Employee'),
+            'department' => $dept,
+            'designation' => (string)($r['designation'] ?? ''),
+            'currentSiteLocation' => (string)($r['current_site_location'] ?? ''),
+            'isFieldWorker' => (bool)($r['is_field_worker'] ?? false)
+        ];
+    }
+    $departments = array_keys($deptMap);
+    sort($departments, SORT_STRING | SORT_FLAG_CASE);
+    return ['employees' => $employees, 'departments' => $departments];
+}
+
+function getAttendanceByIdPhp($pdo, $id) {
+    $cleanId = trim((string)$id);
+    if ($cleanId === '') return null;
+    $empTbl = resolveEmployeeTableNamePhp($pdo);
+    $stmt = $pdo->prepare(
+        "SELECT a.*, e.`department` AS `emp_department`, e.`designation` AS `emp_designation`,
+                e.`employee_code` AS `emp_code_master`, e.`phone` AS `emp_phone`, e.`is_field_worker` AS `emp_is_field_worker`
+         FROM `solar_attendance` a
+         LEFT JOIN `{$empTbl}` e ON e.`id` = a.`employee_id`
+         WHERE a.`id` = ?
+         LIMIT 1"
+    );
+    $stmt->execute([$cleanId]);
+    $row = $stmt->fetch(PDO::FETCH_ASSOC);
+    if (!$row) return null;
+    $mapped = mapAttendanceRowPhp($row, false);
+    try {
+        $wsStmt = $pdo->prepare('SELECT * FROM `solar_work_sessions` WHERE `attendance_id` = ? ORDER BY `session_number` ASC, `created_at` ASC');
+        $wsStmt->execute([$cleanId]);
+        $wsRows = $wsStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+        if (!empty($wsRows)) {
+            $mapped['sessions'] = array_map('mapWorkSessionRowPhp', $wsRows);
+            $mapped['sessionsCount'] = count($mapped['sessions']);
+        }
+    } catch (Exception $e) {}
+    return $mapped;
+}
+
+function getDailyAttendancePagePhp($pdo, $query = []) {
+    $startedAt = microtime(true);
+    $empTbl = resolveEmployeeTableNamePhp($pdo);
+
+    $rawDate = trim((string)($query['date'] ?? ''));
+    $isAllDates = strtoupper($rawDate) === 'ALL';
+    $selectedDate = $isAllDates ? 'ALL' : (preg_match('/^\d{4}-\d{2}-\d{2}$/', $rawDate) ? $rawDate : getIstDatePhp());
+
+    $dateFrom = preg_match('/^\d{4}-\d{2}-\d{2}$/', trim((string)($query['dateFrom'] ?? ''))) ? trim((string)$query['dateFrom']) : '';
+    $dateTo = preg_match('/^\d{4}-\d{2}-\d{2}$/', trim((string)($query['dateTo'] ?? ''))) ? trim((string)$query['dateTo']) : '';
+    $employeeId = trim((string)($query['employeeId'] ?? ''));
+    $department = trim((string)($query['department'] ?? ''));
+    $status = strtoupper(trim((string)($query['status'] ?? '')));
+    $search = trim((string)($query['search'] ?? ''));
+
+    $page = max(1, intval($query['page'] ?? 1));
+    $limit = min(100, max(5, intval($query['limit'] ?? 20)));
+    $offset = ($page - 1) * $limit;
+
+    $sortMap = [
+        'attendance_date' => 'a.`attendance_date`',
+        'check_in_time' => 'a.`check_in_time`',
+        'employee_name' => 'a.`employee_name`',
+        'status' => 'a.`status`',
+        'total_hours' => 'a.`total_hours`',
+        'department' => 'e.`department`',
+        'created_at' => 'a.`created_at`'
+    ];
+    $sortKey = trim((string)($query['sortBy'] ?? 'check_in_time'));
+    $sortCol = $sortMap[$sortKey] ?? $sortMap['check_in_time'];
+    $sortDir = strtoupper(trim((string)($query['sortDir'] ?? 'DESC'))) === 'ASC' ? 'ASC' : 'DESC';
+
+    $whereParts = [];
+    $params = [];
+
+    if (!$isAllDates) {
+        $whereParts[] = 'a.`attendance_date` = ?';
+        $params[] = $selectedDate;
+    } else {
+        if ($dateFrom !== '') {
+            $whereParts[] = 'a.`attendance_date` >= ?';
+            $params[] = $dateFrom;
+        }
+        if ($dateTo !== '') {
+            $whereParts[] = 'a.`attendance_date` <= ?';
+            $params[] = $dateTo;
+        }
+    }
+
+    if ($employeeId !== '' && $employeeId !== 'ALL') {
+        $whereParts[] = "(a.`employee_id` = ? OR a.`auth_uid` = ? OR (a.`employee_code` != '' AND a.`employee_code` = ?))";
+        $params[] = $employeeId;
+        $params[] = $employeeId;
+        $params[] = $employeeId;
+    }
+
+    if ($department !== '' && $department !== 'ALL') {
+        $whereParts[] = "LOWER(COALESCE(e.`department`, '')) = ?";
+        $params[] = strtolower($department);
+    }
+
+    if ($status !== '' && $status !== 'ALL') {
+        if ($status === 'ACTIVE_IN_FIELD') {
+            $whereParts[] = "(a.`check_out_time` IS NULL OR a.`check_out_time` = '')";
+        } else {
+            $whereParts[] = "UPPER(COALESCE(a.`status`, 'PRESENT')) = ?";
+            $params[] = $status;
+        }
+    }
+
+    if ($search !== '') {
+        $like = '%' . strtolower($search) . '%';
+        $whereParts[] = "(LOWER(COALESCE(a.`employee_name`, '')) LIKE ?
+                          OR LOWER(COALESCE(a.`employee_code`, '')) LIKE ?
+                          OR LOWER(COALESCE(e.`employee_code`, '')) LIKE ?
+                          OR LOWER(COALESCE(a.`site_location`, '')) LIKE ?
+                          OR LOWER(COALESCE(a.`site_project_title`, '')) LIKE ?
+                          OR LOWER(COALESCE(e.`department`, '')) LIKE ?)";
+        array_push($params, $like, $like, $like, $like, $like, $like);
+    }
+
+    $whereClause = !empty($whereParts) ? ('WHERE ' . implode(' AND ', $whereParts)) : '';
+    $orderClause = $sortKey === 'attendance_date'
+        ? "ORDER BY {$sortCol} {$sortDir}, a.`check_in_time` {$sortDir}"
+        : "ORDER BY {$sortCol} {$sortDir}, a.`attendance_date` DESC, a.`created_at` DESC";
+
+    $joinSql = "FROM `solar_attendance` a LEFT JOIN `{$empTbl}` e ON e.`id` = a.`employee_id`";
+
+    $dataSql = "
+        SELECT
+            a.`id`, a.`employee_id`, a.`employee_name`, a.`auth_uid`, a.`employee_code`, a.`employee_email`,
+            a.`attendance_date`, a.`check_in_time`, a.`check_out_time`,
+            a.`work_start_at`, a.`work_end_at`, a.`active_session_id`, a.`total_hours`, a.`total_duration_text`,
+            COALESCE(JSON_LENGTH(a.`sessions_json`), 0) AS `sessions_count`,
+            a.`check_in_lat`, a.`check_in_lng`, a.`check_out_lat`, a.`check_out_lng`,
+            CASE WHEN a.`check_in_lat` IS NULL THEN a.`check_in_gps_json` ELSE NULL END AS `check_in_gps_json`,
+            CASE WHEN a.`check_out_lat` IS NULL THEN a.`check_out_gps_json` ELSE NULL END AS `check_out_gps_json`,
+            a.`site_location`, a.`site_project_id`, a.`site_project_title`, a.`status`,
+            a.`fuel_expense_json`, a.`fuel_approval_status`, a.`fuel_approved_by_id`, a.`fuel_approved_by`,
+            a.`fuel_approved_at`, a.`fuel_rejection_reason`, a.`created_at`, a.`updated_at`,
+            e.`department` AS `emp_department`, e.`designation` AS `emp_designation`,
+            e.`employee_code` AS `emp_code_master`, e.`phone` AS `emp_phone`, e.`is_field_worker` AS `emp_is_field_worker`
+        {$joinSql}
+        {$whereClause}
+        {$orderClause}
+        LIMIT ? OFFSET ?
+    ";
+    $dataStmt = $pdo->prepare($dataSql);
+    $execParams = $params;
+    $idx = 1;
+    foreach ($execParams as $p) {
+        $dataStmt->bindValue($idx++, $p);
+    }
+    $dataStmt->bindValue($idx++, $limit, PDO::PARAM_INT);
+    $dataStmt->bindValue($idx++, $offset, PDO::PARAM_INT);
+    $dataStmt->execute();
+    $dataRows = $dataStmt->fetchAll(PDO::FETCH_ASSOC) ?: [];
+
+    $summarySql = "
+        SELECT
+            COUNT(*) AS totalCount,
+            SUM(CASE WHEN UPPER(COALESCE(a.`status`, 'PRESENT')) = 'PRESENT' THEN 1 ELSE 0 END) AS presentCount,
+            SUM(CASE WHEN UPPER(COALESCE(a.`status`, '')) = 'FIELD VISIT' THEN 1 ELSE 0 END) AS fieldVisitCount,
+            SUM(CASE WHEN UPPER(COALESCE(a.`status`, '')) = 'LATE' THEN 1 ELSE 0 END) AS lateCount,
+            SUM(CASE WHEN UPPER(COALESCE(a.`status`, '')) = 'HALF DAY' THEN 1 ELSE 0 END) AS halfDayCount,
+            SUM(CASE WHEN UPPER(COALESCE(a.`status`, '')) = 'ABSENT' THEN 1 ELSE 0 END) AS absentCount,
+            SUM(CASE WHEN a.`check_out_time` IS NULL OR a.`check_out_time` = '' THEN 1 ELSE 0 END) AS activeInFieldCount,
+            SUM(CASE WHEN (a.`check_in_lat` IS NOT NULL AND a.`check_in_lng` IS NOT NULL)
+                       OR (a.`check_in_gps_json` IS NOT NULL AND a.`check_in_gps_json` != '') THEN 1 ELSE 0 END) AS verifiedGpsCount,
+            SUM(CASE WHEN a.`fuel_expense_json` IS NOT NULL AND a.`fuel_expense_json` != '' THEN 1 ELSE 0 END) AS fuelClaimsCount
+        {$joinSql}
+        {$whereClause}
+    ";
+    $sumStmt = $pdo->prepare($summarySql);
+    $sumStmt->execute($params);
+    $sRow = $sumStmt->fetch(PDO::FETCH_ASSOC) ?: [];
+
+    $latestStmt = $pdo->query('SELECT MAX(`attendance_date`) AS latestDate FROM `solar_attendance`');
+    $latestRow = $latestStmt ? ($latestStmt->fetch(PDO::FETCH_ASSOC) ?: []) : [];
+    $latestDate = !empty($latestRow['latestDate']) ? substr((string)$latestRow['latestDate'], 0, 10) : null;
+
+    $totalCount = intval($sRow['totalCount'] ?? 0);
+    $totalPages = max(1, (int)ceil($totalCount / $limit));
+
+    $items = array_map(fn($r) => mapAttendanceRowPhp($r, true), $dataRows);
+
+    return [
+        'items' => $items,
+        'pagination' => [
+            'page' => $page,
+            'limit' => $limit,
+            'totalCount' => $totalCount,
+            'totalPages' => $totalPages
+        ],
+        'summary' => [
+            'totalForFilter' => $totalCount,
+            'presentCount' => intval($sRow['presentCount'] ?? 0),
+            'fieldVisitCount' => intval($sRow['fieldVisitCount'] ?? 0),
+            'lateCount' => intval($sRow['lateCount'] ?? 0),
+            'halfDayCount' => intval($sRow['halfDayCount'] ?? 0),
+            'absentCount' => intval($sRow['absentCount'] ?? 0),
+            'activeInFieldCount' => intval($sRow['activeInFieldCount'] ?? 0),
+            'verifiedGpsCount' => intval($sRow['verifiedGpsCount'] ?? 0),
+            'fuelClaimsCount' => intval($sRow['fuelClaimsCount'] ?? 0),
+            'latestAttendanceDate' => $latestDate
+        ],
+        'appliedFilters' => [
+            'date' => $selectedDate,
+            'employeeId' => $employeeId !== '' ? $employeeId : 'ALL',
+            'department' => $department !== '' ? $department : 'ALL',
+            'status' => $status !== '' ? $status : 'ALL',
+            'search' => $search,
+            'sortBy' => $sortKey,
+            'sortDir' => $sortDir
+        ],
+        'queryTimeMs' => (int)round((microtime(true) - $startedAt) * 1000)
+    ];
 }
 
 function mapWorkSessionRowPhp($r) {
@@ -7482,6 +7869,7 @@ function startWorkSessionPhp($pdo, $actor, $payload = []) {
         $firstCheckInTime = !empty($attendanceRow['check_in_time']) ? $attendanceRow['check_in_time'] : $startTime;
         $firstWorkStartAt = !empty($attendanceRow['work_start_at']) ? $attendanceRow['work_start_at'] : $startTimestamp;
         $initialGpsJson = !empty($attendanceRow['check_in_gps_json']) ? $attendanceRow['check_in_gps_json'] : ($gpsObj ? json_encode($gpsObj) : null);
+        $initialCoords = extractGpsCoordsPhp($initialGpsJson);
 
         $upAtt = $pdo->prepare(
             "INSERT INTO `solar_attendance` (
@@ -7489,11 +7877,11 @@ function startWorkSessionPhp($pdo, $actor, $payload = []) {
                 `attendance_date`, `check_in_time`, `check_out_time`,
                 `work_start_at`, `work_end_at`, `active_session_id`,
                 `total_hours`, `total_duration_text`, `sessions_json`,
-                `check_in_gps_json`, `check_out_gps_json`, `site_location`,
+                `check_in_gps_json`, `check_out_gps_json`, `check_in_lat`, `check_in_lng`, `site_location`,
                 `site_project_id`, `site_project_title`, `status`,
                 `fuel_expense_json`, `fuel_approval_status`, `fuel_approved_by_id`,
                 `fuel_approved_by`, `fuel_approved_at`, `fuel_rejection_reason`
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'PRESENT', ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'PRESENT', ?, ?, ?, ?, ?, ?)
             ON DUPLICATE KEY UPDATE
                 `employee_id` = VALUES(`employee_id`),
                 `employee_name` = VALUES(`employee_name`),
@@ -7508,6 +7896,8 @@ function startWorkSessionPhp($pdo, $actor, $payload = []) {
                 `total_hours` = VALUES(`total_hours`),
                 `total_duration_text` = VALUES(`total_duration_text`),
                 `sessions_json` = VALUES(`sessions_json`),
+                `check_in_lat` = COALESCE(`check_in_lat`, VALUES(`check_in_lat`)),
+                `check_in_lng` = COALESCE(`check_in_lng`, VALUES(`check_in_lng`)),
                 `site_location` = COALESCE(NULLIF(VALUES(`site_location`), ''), `site_location`),
                 `fuel_expense_json` = COALESCE(VALUES(`fuel_expense_json`), `fuel_expense_json`)"
         );
@@ -7526,6 +7916,8 @@ function startWorkSessionPhp($pdo, $actor, $payload = []) {
             $totalDurationText,
             json_encode($mappedSessions),
             $initialGpsJson,
+            $initialCoords['lat'],
+            $initialCoords['lng'],
             $siteLocation,
             $siteProjectId,
             $siteProjectTitle,
@@ -7693,6 +8085,7 @@ function stopWorkSessionPhp($pdo, $actor, $payload = []) {
             ]);
         }
 
+        $outCoordsPhp = extractGpsCoordsPhp($gpsObj);
         $pdo->prepare(
             "UPDATE `solar_attendance`
              SET `check_out_time` = ?,
@@ -7702,6 +8095,8 @@ function stopWorkSessionPhp($pdo, $actor, $payload = []) {
                  `total_duration_text` = ?,
                  `sessions_json` = ?,
                  `check_out_gps_json` = COALESCE(?, `check_out_gps_json`),
+                 `check_out_lat` = COALESCE(?, `check_out_lat`),
+                 `check_out_lng` = COALESCE(?, `check_out_lng`),
                  `fuel_expense_json` = COALESCE(?, `fuel_expense_json`),
                  `fuel_approval_status` = COALESCE(?, `fuel_approval_status`)
              WHERE `id` = ?"
@@ -7712,6 +8107,8 @@ function stopWorkSessionPhp($pdo, $actor, $payload = []) {
             $totalDurationText,
             json_encode($mappedSessions),
             $gpsObj ? json_encode($gpsObj) : null,
+            $outCoordsPhp['lat'],
+            $outCoordsPhp['lng'],
             $nextFuel ? json_encode($nextFuel) : null,
             $nextFuel ? ($nextFuel['approvalStatus'] ?? 'PENDING') : null,
             $attendanceId
@@ -7741,12 +8138,19 @@ function saveAttendanceToDb($pdo, $item) {
     $attDate = !empty($rawAttDate) ? substr((string)$rawAttDate, 0, 10) : getIstDatePhp();
     $checkInTime = $item['checkInTime'] ?? $item['check_in_time'] ?? '09:00 AM';
     $checkOutTime = $item['checkOutTime'] ?? $item['check_out_time'] ?? null;
-    $checkInGps = $item['checkInGPS'] ?? $item['checkInGps'] ?? $item['gpsCheckIn'] ?? $item['check_in_gps_json'] ?? null;
-    $checkInGpsParsed = is_string($checkInGps) ? (json_decode($checkInGps, true) ?: $checkInGps) : $checkInGps;
-    $checkInGpsJson = $checkInGps ? (is_string($checkInGps) ? $checkInGps : json_encode($checkInGps)) : null;
-    $checkOutGps = $item['checkOutGPS'] ?? $item['checkOutGps'] ?? $item['gpsCheckOut'] ?? $item['check_out_gps_json'] ?? null;
-    $checkOutGpsParsed = is_string($checkOutGps) ? (json_decode($checkOutGps, true) ?: $checkOutGps) : $checkOutGps;
-    $checkOutGpsJson = $checkOutGps ? (is_string($checkOutGps) ? $checkOutGps : json_encode($checkOutGps)) : null;
+    $checkInGps = $item['gpsCheckIn'] ?? $item['checkInGPS'] ?? $item['checkInGps'] ?? $item['check_in_gps_json'] ?? null;
+    $inExtracted = extractGpsCoordsPhp($checkInGps);
+    $checkInGpsParsed = $inExtracted['obj'];
+    $checkInGpsJson = $checkInGpsParsed ? json_encode($checkInGpsParsed) : ($checkInGps ? (is_string($checkInGps) ? $checkInGps : json_encode($checkInGps)) : null);
+    $inLatCol = isset($item['checkInLat']) && $item['checkInLat'] !== null ? (float)$item['checkInLat'] : $inExtracted['lat'];
+    $inLngCol = isset($item['checkInLng']) && $item['checkInLng'] !== null ? (float)$item['checkInLng'] : $inExtracted['lng'];
+
+    $checkOutGps = $item['gpsCheckOut'] ?? $item['checkOutGPS'] ?? $item['checkOutGps'] ?? $item['check_out_gps_json'] ?? null;
+    $outExtracted = extractGpsCoordsPhp($checkOutGps);
+    $checkOutGpsParsed = $outExtracted['obj'];
+    $checkOutGpsJson = $checkOutGpsParsed ? json_encode($checkOutGpsParsed) : ($checkOutGps ? (is_string($checkOutGps) ? $checkOutGps : json_encode($checkOutGps)) : null);
+    $outLatCol = isset($item['checkOutLat']) && $item['checkOutLat'] !== null ? (float)$item['checkOutLat'] : $outExtracted['lat'];
+    $outLngCol = isset($item['checkOutLng']) && $item['checkOutLng'] !== null ? (float)$item['checkOutLng'] : $outExtracted['lng'];
     $projId = $item['siteProjectId'] ?? $item['site_project_id'] ?? '';
     $projTitle = $item['siteProjectTitle'] ?? $item['site_project_title'] ?? '';
     $status = $item['status'] ?? 'PRESENT';
@@ -7823,11 +8227,12 @@ function saveAttendanceToDb($pdo, $item) {
             `id`, `employee_id`, `employee_name`, `auth_uid`, `employee_code`, `employee_email`,
             `attendance_date`, `check_in_time`, `check_out_time`,
             `work_start_at`, `work_end_at`, `active_session_id`, `total_hours`, `total_duration_text`, `sessions_json`,
-            `check_in_gps_json`, `check_out_gps_json`, `site_location`, `site_project_id`, `site_project_title`,
+            `check_in_gps_json`, `check_out_gps_json`, `check_in_lat`, `check_in_lng`, `check_out_lat`, `check_out_lng`,
+            `site_location`, `site_project_id`, `site_project_title`,
             `status`, `fuel_expense_json`,
             `fuel_approval_status`, `fuel_approved_by_id`, `fuel_approved_by`,
             `fuel_approved_at`, `fuel_rejection_reason`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
             `employee_id` = VALUES(`employee_id`),
             `employee_name` = VALUES(`employee_name`),
@@ -7845,6 +8250,10 @@ function saveAttendanceToDb($pdo, $item) {
             `sessions_json` = VALUES(`sessions_json`),
             `check_in_gps_json` = VALUES(`check_in_gps_json`),
             `check_out_gps_json` = VALUES(`check_out_gps_json`),
+            `check_in_lat` = VALUES(`check_in_lat`),
+            `check_in_lng` = VALUES(`check_in_lng`),
+            `check_out_lat` = VALUES(`check_out_lat`),
+            `check_out_lng` = VALUES(`check_out_lng`),
             `site_location` = VALUES(`site_location`),
             `site_project_id` = VALUES(`site_project_id`),
             `site_project_title` = VALUES(`site_project_title`),
@@ -7860,7 +8269,8 @@ function saveAttendanceToDb($pdo, $item) {
         $item['id'], $empId, $empName, $authUidCol, $empCodeCol, $empEmailCol,
         $attDate, $checkInTime, $checkOutTime,
         $workStartAtCol, $workEndAtCol, $activeSessionIdCol, $totalHoursCol, $totalDurationTextCol, $sessionsJsonCol,
-        $checkInGpsJson, $checkOutGpsJson, $siteLocCol, $projId, $projTitle,
+        $checkInGpsJson, $checkOutGpsJson, $inLatCol, $inLngCol, $outLatCol, $outLngCol,
+        $siteLocCol, $projId, $projTitle,
         $status, $fuelExpenseJson,
         $fuelStatusCol, $fuelApproverIdCol, $fuelApproverCol, $fuelApprovedAtCol, $fuelRejectionReasonCol
     ]);
@@ -17275,6 +17685,48 @@ if (($method === 'PUT' || $method === 'POST') && preg_match('#^/attendance/([^/]
     exit;
 }
 
+// GET /api/attendance/filter-options
+if ($method === 'GET' && in_array($cleanPath, ['/attendance/filter-options', '/attendance/filter-options/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Access denied: Customer accounts cannot access attendance records.']);
+        exit;
+    }
+    $options = getAttendanceFilterOptionsPhp($pdo);
+    header('Cache-Control: no-store');
+    http_response_code(200);
+    echo json_encode(['success' => true, 'data' => $options]);
+    exit;
+}
+
+// GET /api/attendance/daily
+if ($method === 'GET' && in_array($cleanPath, ['/attendance/daily', '/attendance/daily/'], true)) {
+    $pdo = getDbConnection($dbConfig);
+    ensureRequiredTables($pdo);
+    $actor = requireAuthUserPhp($pdo);
+    if (isCustomerUserPhp($actor)) {
+        http_response_code(403);
+        echo json_encode(['success' => false, 'message' => 'Access denied: Customer accounts cannot access attendance records.']);
+        exit;
+    }
+    $result = getDailyAttendancePagePhp($pdo, $_GET);
+    header('Cache-Control: no-store');
+    http_response_code(200);
+    echo json_encode([
+        'success' => true,
+        'count' => count($result['items']),
+        'data' => $result['items'],
+        'pagination' => $result['pagination'],
+        'summary' => $result['summary'],
+        'appliedFilters' => $result['appliedFilters'],
+        'queryTimeMs' => $result['queryTimeMs']
+    ]);
+    exit;
+}
+
 // GET|POST /api/attendance
 if (in_array($cleanPath, ['/attendance', '/attendance/'], true)) {
     $pdo = getDbConnection($dbConfig);
@@ -17287,9 +17739,40 @@ if (in_array($cleanPath, ['/attendance', '/attendance/'], true)) {
     }
 
     if ($method === 'GET') {
-        $stmt = $pdo->query('SELECT * FROM `solar_attendance` ORDER BY `attendance_date` DESC, `check_in_time` DESC');
+        $hasFilterQuery = (($_GET['paginated'] ?? '') === '1')
+            || isset($_GET['date'])
+            || isset($_GET['page'])
+            || isset($_GET['limit'])
+            || isset($_GET['employeeId'])
+            || isset($_GET['department'])
+            || isset($_GET['status'])
+            || isset($_GET['search']);
+        if ($hasFilterQuery) {
+            $result = getDailyAttendancePagePhp($pdo, $_GET);
+            header('Cache-Control: no-store');
+            http_response_code(200);
+            echo json_encode([
+                'success' => true,
+                'count' => count($result['items']),
+                'data' => $result['items'],
+                'pagination' => $result['pagination'],
+                'summary' => $result['summary'],
+                'appliedFilters' => $result['appliedFilters'],
+                'queryTimeMs' => $result['queryTimeMs']
+            ]);
+            exit;
+        }
+        $summaryOnly = ($_GET['summary'] ?? '') === '1';
+        $empTbl = resolveEmployeeTableNamePhp($pdo);
+        $stmt = $pdo->query(
+            "SELECT a.*, e.`department` AS `emp_department`, e.`designation` AS `emp_designation`,
+                    e.`employee_code` AS `emp_code_master`, e.`phone` AS `emp_phone`, e.`is_field_worker` AS `emp_is_field_worker`
+             FROM `solar_attendance` a
+             LEFT JOIN `{$empTbl}` e ON e.`id` = a.`employee_id`
+             ORDER BY a.`attendance_date` DESC, a.`check_in_time` DESC"
+        );
         $rows = $stmt ? ($stmt->fetchAll(PDO::FETCH_ASSOC) ?: []) : [];
-        $items = array_map('mapAttendanceRowPhp', $rows);
+        $items = array_map(fn($r) => mapAttendanceRowPhp($r, $summaryOnly), $rows);
         http_response_code(200);
         echo json_encode(['success' => true, 'count' => count($items), 'data' => $items]);
         exit;
@@ -17303,7 +17786,7 @@ if (in_array($cleanPath, ['/attendance', '/attendance/'], true)) {
     }
 }
 
-// PUT|POST|DELETE /api/attendance/{id}
+// GET|PUT|POST|DELETE /api/attendance/{id}
 if (preg_match('#^/attendance/([^/]+)/?$#', $cleanPath, $matches)) {
     $attId = urldecode($matches[1]);
     if ($attId !== 'import') {
@@ -17312,10 +17795,22 @@ if (preg_match('#^/attendance/([^/]+)/?$#', $cleanPath, $matches)) {
         $actor = requireAuthUserPhp($pdo);
         if (isCustomerUserPhp($actor)) {
             http_response_code(403);
-            echo json_encode(['success' => false, 'message' => 'Access denied: Customers cannot modify attendance.']);
+            echo json_encode(['success' => false, 'message' => 'Access denied: Customers cannot access or modify attendance.']);
             exit;
         }
 
+        if ($method === 'GET') {
+            $record = getAttendanceByIdPhp($pdo, $attId);
+            if (!$record) {
+                http_response_code(404);
+                echo json_encode(['success' => false, 'message' => 'Attendance record not found.']);
+                exit;
+            }
+            header('Cache-Control: no-store');
+            http_response_code(200);
+            echo json_encode(['success' => true, 'data' => $record]);
+            exit;
+        }
         if ($method === 'PUT' || $method === 'POST') {
             $body['id'] = $attId;
             $saved = saveAttendanceToDb($pdo, $body);

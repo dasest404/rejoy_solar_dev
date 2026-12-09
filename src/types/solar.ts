@@ -603,6 +603,8 @@ export interface DailyFuelExpense {
   finalOdometerImageUrl?: string;
   initialOdometerImageName?: string;
   finalOdometerImageName?: string;
+  hasInitialOdometerImage?: boolean;
+  hasFinalOdometerImage?: boolean;
   approvalStatus?: 'APPROVED' | 'PENDING' | 'REJECTED';
   approvedById?: string;
   approvedBy?: string;
@@ -618,6 +620,7 @@ export interface WorkSessionGps {
   latitude: number;
   longitude: number;
   locationName: string;
+  accuracyMeters?: number;
 }
 
 export interface WorkSession {
@@ -660,12 +663,21 @@ export interface AttendanceRecord {
   workEndAt?: string | null;
   activeSessionId?: string | null;
   sessions?: WorkSession[];
+  sessionsCount?: number;
+  department?: string;
+  designation?: string;
+  employeePhone?: string;
+  isFieldWorker?: boolean;
   gpsCheckIn?: WorkSessionGps;
   checkInGPS?: WorkSessionGps;
   checkInGps?: string | WorkSessionGps;
+  checkInLat?: number | null;
+  checkInLng?: number | null;
   siteLocation?: string;
   gpsCheckOut?: WorkSessionGps;
   checkOutGPS?: WorkSessionGps;
+  checkOutLat?: number | null;
+  checkOutLng?: number | null;
   siteProjectId?: string;
   siteProjectTitle?: string;
   status: 'PRESENT' | 'LATE' | 'HALF DAY' | 'FIELD VISIT' | 'ABSENT';
@@ -677,6 +689,80 @@ export interface AttendanceRecord {
   reimbursementStatus?: 'PENDING' | 'REIMBURSED';
   createdAt?: string;
   updatedAt?: string;
+}
+
+export type DailyAttendanceSortBy =
+  | 'check_in_time'
+  | 'attendance_date'
+  | 'employee_name'
+  | 'department'
+  | 'status'
+  | 'total_hours'
+  | 'created_at';
+
+export interface DailyAttendanceQuery {
+  date?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  employeeId?: string;
+  department?: string;
+  status?: string;
+  search?: string;
+  sortBy?: DailyAttendanceSortBy;
+  sortDir?: 'ASC' | 'DESC';
+  page?: number;
+  limit?: number;
+}
+
+export interface DailyAttendancePagination {
+  page: number;
+  limit: number;
+  totalCount: number;
+  totalPages: number;
+}
+
+export interface DailyAttendanceSummary {
+  totalForFilter: number;
+  presentCount: number;
+  fieldVisitCount: number;
+  lateCount: number;
+  halfDayCount: number;
+  absentCount: number;
+  activeInFieldCount: number;
+  verifiedGpsCount: number;
+  fuelClaimsCount: number;
+  latestAttendanceDate: string | null;
+}
+
+export interface DailyAttendanceResponse {
+  items: AttendanceRecord[];
+  pagination: DailyAttendancePagination;
+  summary: DailyAttendanceSummary;
+  appliedFilters: {
+    date: string;
+    employeeId: string;
+    department: string;
+    status: string;
+    search: string;
+    sortBy: string;
+    sortDir: 'ASC' | 'DESC';
+  };
+  queryTimeMs: number;
+}
+
+export interface AttendanceFilterEmployeeOption {
+  id: string;
+  employeeCode: string;
+  name: string;
+  department: string;
+  designation: string;
+  currentSiteLocation: string;
+  isFieldWorker: boolean;
+}
+
+export interface AttendanceFilterOptionsResponse {
+  employees: AttendanceFilterEmployeeOption[];
+  departments: string[];
 }
 
 export interface WorkStatusResponse {

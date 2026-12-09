@@ -14,10 +14,10 @@ import { PayslipGeneratorModal } from '../hrms/PayslipGeneratorModal';
 import { PayslipViewModal } from '../hrms/PayslipViewModal';
 import { LeaveManagementView } from '../hrms/LeaveManagementView';
 import { EmployeeExpenseClaimsView } from '../hrms/EmployeeExpenseClaimsView';
+import { DailyGpsAttendanceTab, invalidateDailyAttendanceCache } from '../hrms/DailyGpsAttendanceTab';
 import { getCurrentSalaryMonth, getYearGroupedSalaryPeriods } from '../../utils/payrollPeriods';
 import {
   MapPin,
-  Clock,
   Calendar,
   CalendarPlus,
   Plus,
@@ -121,12 +121,11 @@ export const HrmsView: React.FC = () => {
 
   const moduleCollections = useMemo(() => {
     switch (activeTab) {
-      case 'ATTENDANCE':
-        return ['attendance', 'projects'];
       case 'PAYROLL':
         return ['payslips', 'attendance', 'holidays'];
       case 'EXPENSES':
         return ['expenses'];
+      case 'ATTENDANCE':
       case 'EMPLOYEES':
       case 'LEAVES':
       default:
@@ -155,6 +154,9 @@ export const HrmsView: React.FC = () => {
   const [isDeleting, setIsDeleting] = useState(false);
   const [updatingFuelId, setUpdatingFuelId] = useState<string | null>(null);
   const [localUpdateCounter, setLocalUpdateCounter] = useState(0);
+  const [attendanceRefreshSignal, setAttendanceRefreshSignal] = useState(0);
+  const [attendanceSummaryCount, setAttendanceSummaryCount] = useState<number | null>(null);
+  const [attendanceEmployeeOptions, setAttendanceEmployeeOptions] = useState<Employee[]>([]);
   const [leaveApplySignal, setLeaveApplySignal] = useState(0);
   const [expenseSubmitSignal, setExpenseSubmitSignal] = useState(0);
 
@@ -320,17 +322,19 @@ export const HrmsView: React.FC = () => {
     };
   }, []);
 
-  // Load employees immediately after auth settles (without waiting for global 30-table bootstrap)
+  // Defer full employee directory fetch when landing directly on Daily GPS Attendance tab
   useEffect(() => {
-    if (authLoading || !isAuthenticated || !canViewDirectory) {
+    if (authLoading || !isAuthenticated || !canViewDirectory || activeTab === 'ATTENDANCE') {
       if (activeAbortRef.current) {
         activeAbortRef.current.abort();
         activeAbortRef.current = null;
       }
       return;
     }
-    void loadEmployees({ manual: false });
-  }, [authLoading, isAuthenticated, canViewDirectory, loadEmployees]);
+    if (!hasAuthoritativeFetch || activeTab === 'EMPLOYEES') {
+      void loadEmployees({ manual: false });
+    }
+  }, [authLoading, isAuthenticated, canViewDirectory, activeTab, hasAuthoritativeFetch, loadEmployees]);
 
   // Listen for storage and employee updates across tabs or services
   useEffect(() => {
@@ -350,8 +354,8 @@ export const HrmsView: React.FC = () => {
   }, [refreshTrigger, localUpdateCounter, revision]);
 
   const attendance = useMemo(() => {
-    return storageService.getAttendance();
-  }, [refreshTrigger, localUpdateCounter, revision]);
+    return activeTab === 'PAYROLL' ? storageService.getAttendance() : [];
+  }, [activeTab, refreshTrigger, localUpdateCounter, revision]);
 
   const payslips = useMemo(() => {
     return storageService.getPayslips();
@@ -448,16 +452,6 @@ export const HrmsView: React.FC = () => {
     );
   }, [employees, searchTerm]);
 
-  const filteredAttendance = useMemo(() => {
-    return (attendance || []).filter(Boolean).filter(a =>
-      (a.employeeName || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (a.date || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (a.status || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
-      (a.siteLocation && a.siteLocation.toLowerCase().includes(searchTerm.toLowerCase())) ||
-      (a.siteProjectTitle && a.siteProjectTitle.toLowerCase().includes(searchTerm.toLowerCase()))
-    );
-  }, [attendance, searchTerm]);
-
   // Quick Live GPS Punch (delegates cleanly to multi-session /attendance/start-work endpoint)
   const handlePunchAttendance = async () => {
     if (isPunching) return;
@@ -488,8 +482,9 @@ export const HrmsView: React.FC = () => {
         `Work started at ${timeStr} with GPS (${gps.latitude}°, ${gps.longitude}°)`,
         'success'
       );
+      invalidateDailyAttendanceCache();
+      setAttendanceRefreshSignal(s => s + 1);
       window.dispatchEvent(new CustomEvent('solarpulse_work_status_changed'));
-      triggerRefresh();
       setLocalUpdateCounter(c => c + 1);
     } catch (err: unknown) {
       const status = (err as any)?.status;
@@ -567,12 +562,55 @@ export const HrmsView: React.FC = () => {
   };
 
   // Attendance Handlers
+  const ensureModalEmployeeOptions = useCallback(async () => {
+    if (employees.length > 0 || attendanceEmployeeOptions.length > 0) return;
+    try {
+      const opts = await apiClient.getAttendanceFilterOptions();
+      setAttendanceEmployeeOptions(
+        (opts.employees || []).map((e): Employee => ({
+          id: e.id,
+          employeeCode: e.employeeCode,
+          name: e.name,
+          department: e.department,
+          designation: e.designation,
+          currentSiteLocation: e.currentSiteLocation,
+          isFieldWorker: e.isFieldWorker,
+          phone: '',
+          email: '',
+          salaryMonthly: 0,
+          status: 'ACTIVE',
+          joiningDate: '',
+          loginEnabled: false
+        }))
+      );
+    } catch {
+      // Non-blocking fallback
+    }
+  }, [employees.length, attendanceEmployeeOptions.length]);
+
   const handleOpenAddAttendance = () => {
+    void ensureModalEmployeeOptions();
     setAttendanceToEdit(null);
     setIsAttendanceModalOpen(true);
   };
 
-  const handleOpenEditAttendance = (rec: AttendanceRecord) => {
+  const handleOpenEditAttendance = async (rec: AttendanceRecord) => {
+    void ensureModalEmployeeOptions();
+    const needsFullRecord =
+      Boolean(rec.fuelExpense?.hasInitialOdometerImage && !rec.fuelExpense?.initialOdometerImageUrl) ||
+      Boolean(rec.fuelExpense?.hasFinalOdometerImage && !rec.fuelExpense?.finalOdometerImageUrl) ||
+      ((rec.sessionsCount ?? 0) > 0 && (!rec.sessions || rec.sessions.length === 0));
+
+    if (needsFullRecord) {
+      try {
+        const fullRec = await apiClient.getAttendanceById(rec.id);
+        setAttendanceToEdit(fullRec || rec);
+        setIsAttendanceModalOpen(true);
+        return;
+      } catch {
+        // Fallback cleanly to summary record
+      }
+    }
     setAttendanceToEdit(rec);
     setIsAttendanceModalOpen(true);
   };
@@ -581,11 +619,12 @@ export const HrmsView: React.FC = () => {
     const isEdit = Boolean(attendanceToEdit);
     try {
       await storageService.saveAttendanceRecordAsync(rec);
+      invalidateDailyAttendanceCache();
+      setAttendanceRefreshSignal(s => s + 1);
       showToast(
         isEdit ? `Attendance record for ${rec.employeeName} updated` : `Field check-in recorded for ${rec.employeeName}`,
         'success'
       );
-      triggerRefresh();
       setLocalUpdateCounter(c => c + 1);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to save attendance record to MySQL.';
@@ -632,13 +671,17 @@ export const HrmsView: React.FC = () => {
         void loadEmployees({ manual: true });
       } else if (deleteDialog.type === 'ATTENDANCE') {
         await storageService.deleteAttendanceRecordAsync(deleteDialog.id);
+        invalidateDailyAttendanceCache();
+        setAttendanceRefreshSignal(s => s + 1);
         showToast('Attendance record deleted successfully', 'success');
       } else if (deleteDialog.type === 'PAYSLIP') {
         await storageService.deletePayslipAsync(deleteDialog.id);
         showToast('Payslip record deleted successfully', 'success');
       }
       setDeleteDialog(prev => ({ ...prev, isOpen: false }));
-      triggerRefresh();
+      if (deleteDialog.type !== 'ATTENDANCE') {
+        triggerRefresh();
+      }
       setLocalUpdateCounter(c => c + 1);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to delete record from MySQL.';
@@ -716,13 +759,14 @@ export const HrmsView: React.FC = () => {
         currentUser?.name || 'HR Manager',
         rejectionReason
       );
+      invalidateDailyAttendanceCache();
+      setAttendanceRefreshSignal(s => s + 1);
       showToast(
         status === 'APPROVED'
           ? 'Fuel claim approved for payroll reimbursement.'
           : 'Fuel claim rejected and excluded from payroll.',
         status === 'APPROVED' ? 'success' : 'warning'
       );
-      triggerRefresh();
       setLocalUpdateCounter(c => c + 1);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : 'Failed to update fuel approval status.';
@@ -756,23 +800,6 @@ export const HrmsView: React.FC = () => {
         return 'bg-rose-50 text-rose-700 border-rose-200';
       default:
         return 'bg-slate-100 text-slate-700 border-slate-200';
-    }
-  };
-
-  const getAttendanceStatusBadge = (status: AttendanceRecord['status']) => {
-    switch (status) {
-      case 'PRESENT':
-        return 'bg-emerald-100 text-emerald-800 border-emerald-200';
-      case 'FIELD VISIT':
-        return 'bg-sky-100 text-sky-800 border-sky-200';
-      case 'LATE':
-        return 'bg-amber-100 text-amber-800 border-amber-200';
-      case 'HALF DAY':
-        return 'bg-indigo-100 text-indigo-800 border-indigo-200';
-      case 'ABSENT':
-        return 'bg-rose-100 text-rose-800 border-rose-200';
-      default:
-        return 'bg-slate-100 text-slate-800 border-slate-200';
     }
   };
 
@@ -895,7 +922,7 @@ export const HrmsView: React.FC = () => {
                 activeTab === 'ATTENDANCE' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              Daily GPS Attendance ({attendance.length})
+              Daily GPS Attendance{attendanceSummaryCount !== null ? ` (${attendanceSummaryCount})` : ''}
             </button>
           )}
           {(canProcessPayroll || canManageHr) && (
@@ -1310,353 +1337,30 @@ export const HrmsView: React.FC = () => {
 
       {/* TAB 2: ATTENDANCE */}
       {activeTab === 'ATTENDANCE' && (
-        <div className="bg-white rounded-2xl border border-slate-200/80 shadow-2xs overflow-hidden">
-          <div className="p-4 bg-slate-50/80 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div>
-              <span className="text-xs font-bold text-slate-900">GPS & Field Attendance Logs</span>
-              <p className="text-[11px] text-slate-500">
-                Live geotagged site check-ins, time tracking, and verification
-              </p>
-            </div>
-            {canManageHr && (
-              <button
-                type="button"
-                onClick={handleOpenAddAttendance}
-                className="inline-flex items-center justify-center gap-1.5 min-h-[44px] sm:min-h-0 px-3 py-1.5 text-xs font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 rounded-xl transition-colors cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Record Field Check-In</span>
-              </button>
-            )}
-          </div>
-
-          {/* Mobile Card Layout (< md) */}
-          <div className="md:hidden divide-y divide-slate-100">
-            {filteredAttendance.length === 0 ? (
-              <div className="py-10 px-4 text-center text-xs text-slate-400">
-                No attendance records found matching your filter.
-              </div>
-            ) : (
-              filteredAttendance.map(a => {
-                const fuelKm = a.fuelExpense
-                  ? a.fuelExpense.totalKmDriven ||
-                    Math.max(0, Number(a.fuelExpense.finalOdometerReading) - Number(a.fuelExpense.initialOdometerReading))
-                  : 0;
-                const hasFuel = Boolean(a.fuelExpense) && fuelKm > 0;
-                const fuelStatus = a.fuelExpense?.approvalStatus || 'PENDING';
-                const gpsDisplay =
-                  typeof a.checkInGps === 'object' &&
-                  a.checkInGps !== null &&
-                  typeof a.checkInGps.latitude === 'number' &&
-                  typeof a.checkInGps.longitude === 'number'
-                    ? `${a.checkInGps.latitude.toFixed(4)}°, ${a.checkInGps.longitude.toFixed(4)}°`
-                    : typeof a.checkInGps === 'string'
-                      ? a.checkInGps
-                      : '-';
-
-                return (
-                  <div key={a.id} className="p-4 space-y-2.5 text-xs">
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <div className="w-8 h-8 rounded-full bg-slate-100 text-slate-700 flex items-center justify-center font-bold text-xs shrink-0">
-                          {(a.employeeName || 'EM').slice(0, 2).toUpperCase()}
-                        </div>
-                        <div className="min-w-0">
-                          <p className="font-bold text-slate-900 truncate">{a.employeeName || 'Staff Member'}</p>
-                          <p className="text-[11px] font-mono tabular-nums text-slate-500">{a.date}</p>
-                        </div>
-                      </div>
-                      <span className={`text-[10px] px-2 py-0.5 rounded-md font-bold border shrink-0 ${getAttendanceStatusBadge(a.status)}`}>
-                        {a.status}
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-2 p-2.5 rounded-xl bg-slate-50 border border-slate-200/70 tabular-nums">
-                      <div>
-                        <span className="text-[10px] uppercase font-bold text-slate-400 block">Check-In</span>
-                        <span className="font-semibold text-slate-800">{a.checkInTime || '-'}</span>
-                      </div>
-                      <div>
-                        <span className="text-[10px] uppercase font-bold text-slate-400 block">Check-Out</span>
-                        <span className={a.checkOutTime ? 'font-semibold text-slate-800' : 'text-slate-400 italic'}>
-                          {a.checkOutTime || 'In Field'}
-                        </span>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1 text-[11px] text-slate-600">
-                      <p className="flex items-center gap-1.5">
-                        <MapPin className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                        <span className="truncate font-medium text-slate-800">{a.siteLocation || 'General Site'}</span>
-                        {gpsDisplay !== '-' && (
-                          <span className="font-mono text-[10px] text-slate-400 tabular-nums shrink-0">({gpsDisplay})</span>
-                        )}
-                      </p>
-                      {a.totalDurationText && (
-                        <p className="text-[11px] text-emerald-700 font-semibold tabular-nums">
-                          Worked Duration: {a.totalDurationText}
-                        </p>
-                      )}
-                    </div>
-
-                    {hasFuel && (
-                      <div className="p-2.5 rounded-xl bg-amber-50/70 border border-amber-200/80 space-y-2">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-[11px] font-bold text-amber-900 tabular-nums">🚗 Fuel Claim: {fuelKm} km</span>
-                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
-                            fuelStatus === 'APPROVED'
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                              : fuelStatus === 'REJECTED'
-                                ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                : 'bg-amber-100 text-amber-800 border-amber-300'
-                          }`}>
-                            {fuelStatus}
-                          </span>
-                        </div>
-                        {canApproveFuel && fuelStatus !== 'APPROVED' && (
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              disabled={updatingFuelId === a.id}
-                              onClick={() => handleUpdateFuelApproval(a.id, 'APPROVED')}
-                              className="flex-1 min-h-[44px] px-3 py-2 text-xs font-bold rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
-                            >
-                              {updatingFuelId === a.id ? 'Saving...' : 'Approve Fuel'}
-                            </button>
-                            {fuelStatus !== 'REJECTED' && (
-                              <button
-                                type="button"
-                                disabled={updatingFuelId === a.id}
-                                onClick={() =>
-                                  setFuelRejectModal({
-                                    isOpen: true,
-                                    attendanceId: a.id,
-                                    employeeName: a.employeeName || 'Employee',
-                                    date: a.date,
-                                    km: fuelKm,
-                                    reason: '',
-                                    error: null
-                                  })
-                                }
-                                className="flex-1 min-h-[44px] px-3 py-2 text-xs font-bold rounded-lg bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 disabled:opacity-50 cursor-pointer"
-                              >
-                                Reject
-                              </button>
-                            )}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {(canManageHr || canDeleteHr) && (
-                      <div className="flex items-center justify-end gap-2 pt-1">
-                        {canManageHr && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenEditAttendance(a)}
-                            className="min-h-[44px] px-3 py-2 inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 bg-slate-100 hover:bg-amber-50 hover:text-amber-800 rounded-lg cursor-pointer"
-                          >
-                            <Pencil className="w-3.5 h-3.5" />
-                            <span>Edit</span>
-                          </button>
-                        )}
-                        {canDeleteHr && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenDeleteAttendance(a)}
-                            className="min-h-[44px] px-3 py-2 inline-flex items-center gap-1.5 text-xs font-semibold text-rose-700 bg-rose-50 hover:bg-rose-100 rounded-lg cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                            <span>Delete</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })
-            )}
-          </div>
-
-          {/* Desktop Table (>= md) */}
-          <div className="hidden md:block overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 text-slate-500 font-bold uppercase tracking-wider border-b border-slate-200">
-                <tr>
-                  <th className="py-3 px-4">Employee Name</th>
-                  <th className="py-3 px-4">Date</th>
-                  <th className="py-3 px-4">Check-In</th>
-                  <th className="py-3 px-4">Check-Out</th>
-                  <th className="py-3 px-4">Status</th>
-                  <th className="py-3 px-4">GPS Geotag</th>
-                  <th className="py-3 px-4">Site Location Verified</th>
-                  <th className="py-3 px-4 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {filteredAttendance.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} className="py-10 text-center text-slate-400">
-                      No attendance records found matching your filter.
-                    </td>
-                  </tr>
-                ) : (
-                  filteredAttendance.map(a => (
-                    <tr key={a.id} className="hover:bg-slate-50/70 transition-colors">
-                      <td className="py-3.5 px-4 font-bold text-slate-900">
-                        <div className="flex items-center gap-2">
-                          <div className="w-6 h-6 rounded-full bg-slate-100 text-slate-700 flex items-center justify-center font-bold text-[10px]">
-                            {(a.employeeName || 'EM').slice(0, 2).toUpperCase()}
-                          </div>
-                          <span>{a.employeeName || 'Staff Member'}</span>
-                        </div>
-                      </td>
-                      <td className="py-3.5 px-4 text-slate-600 tabular-nums">{a.date}</td>
-                      <td className="py-3.5 px-4 font-semibold text-slate-800 tabular-nums">
-                        <div className="flex items-center gap-1.5">
-                          <Clock className="w-3 h-3 text-slate-400" />
-                          <span>{a.checkInTime}</span>
-                        </div>
-                      </td>
-                      <td className="py-3.5 px-4 text-slate-500 tabular-nums">
-                        {a.checkOutTime ? (
-                          <div className="flex items-center gap-1.5">
-                            <Clock className="w-3 h-3 text-slate-400" />
-                            <span>{a.checkOutTime}</span>
-                          </div>
-                        ) : (
-                          <span className="text-[11px] text-slate-400 italic">In Field</span>
-                        )}
-                      </td>
-                      <td className="py-3.5 px-4">
-                        <span className={`text-[10px] px-2 py-0.5 rounded-md font-bold border ${getAttendanceStatusBadge(a.status)}`}>
-                          {a.status}
-                        </span>
-                      </td>
-                      <td className="py-3.5 px-4 font-mono tabular-nums text-[11px] text-slate-500">
-                        <div className="flex items-center gap-1">
-                          <MapPin className="w-3 h-3 text-emerald-600 shrink-0" />
-                          <span>
-                            {typeof a.checkInGps === 'object' && a.checkInGps !== null && typeof a.checkInGps.latitude === 'number' && typeof a.checkInGps.longitude === 'number'
-                              ? `${a.checkInGps.latitude.toFixed(4)}°, ${a.checkInGps.longitude.toFixed(4)}°`
-                              : typeof a.checkInGps === 'string'
-                                ? a.checkInGps
-                                : '-'}
-                          </span>
-                        </div>
-                      </td>
-                      <td className="py-3.5 px-4 text-slate-700 font-medium">
-                        <div>
-                          <span>{a.siteLocation || 'General Site'}</span>
-                          {a.siteProjectTitle && (
-                            <p className="text-[10px] text-slate-500 truncate">{a.siteProjectTitle}</p>
-                          )}
-                          {Boolean(a.fuelExpense) && (Number(a.fuelExpense?.totalKmDriven) > 0 || (Number(a.fuelExpense?.finalOdometerReading) > Number(a.fuelExpense?.initialOdometerReading))) && (() => {
-                            const fuelKm = a.fuelExpense?.totalKmDriven || Math.max(0, Number(a.fuelExpense?.finalOdometerReading) - Number(a.fuelExpense?.initialOdometerReading));
-                            const fuelStatus = a.fuelExpense?.approvalStatus || 'PENDING';
-                            return (
-                              <div className="pt-1.5 space-y-1">
-                                <div className="flex items-center gap-1.5 flex-wrap">
-                                  <span className="inline-flex items-center gap-1 text-[10px] font-semibold px-1.5 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200 tabular-nums">
-                                    <span>🚗 {fuelKm} km</span>
-                                  </span>
-                                  <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-bold border ${
-                                    fuelStatus === 'APPROVED'
-                                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                                      : fuelStatus === 'REJECTED'
-                                        ? 'bg-rose-50 text-rose-700 border-rose-200'
-                                        : 'bg-amber-50 text-amber-700 border-amber-200'
-                                  }`}>
-                                    {fuelStatus}
-                                  </span>
-                                  {canApproveFuel && fuelStatus !== 'APPROVED' && (
-                                    <>
-                                      <button
-                                        type="button"
-                                        disabled={updatingFuelId === a.id}
-                                        onClick={() => handleUpdateFuelApproval(a.id, 'APPROVED')}
-                                        title="Approve Fuel Expense for Payroll"
-                                        className="text-[9px] px-1.5 py-0.5 font-bold rounded bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50 cursor-pointer"
-                                      >
-                                        {updatingFuelId === a.id ? 'Saving...' : 'Approve'}
-                                      </button>
-                                      {fuelStatus !== 'REJECTED' && (
-                                        <button
-                                          type="button"
-                                          disabled={updatingFuelId === a.id}
-                                          onClick={() =>
-                                            setFuelRejectModal({
-                                              isOpen: true,
-                                              attendanceId: a.id,
-                                              employeeName: a.employeeName || 'Employee',
-                                              date: a.date,
-                                              km: fuelKm,
-                                              reason: '',
-                                              error: null
-                                            })
-                                          }
-                                          title="Reject Fuel Expense"
-                                          className="text-[9px] px-1.5 py-0.5 font-bold rounded bg-rose-50 text-rose-700 hover:bg-rose-100 border border-rose-200 disabled:opacity-50 cursor-pointer"
-                                        >
-                                          Reject
-                                        </button>
-                                      )}
-                                    </>
-                                  )}
-                                </div>
-                                {(a.fuelExpense?.approvedBy || a.fuelExpense?.rejectionReason || a.fuelExpense?.approvalNotes) && (
-                                  <div className="text-[10px] text-slate-500">
-                                    {a.fuelExpense?.approvedBy && (
-                                      <span>
-                                        {fuelStatus === 'APPROVED' ? 'Approved' : 'Reviewed'} by <strong className="text-slate-700">{a.fuelExpense.approvedBy}</strong>
-                                        {a.fuelExpense.approvedAt ? ` • ${new Date(a.fuelExpense.approvedAt).toLocaleDateString()}` : ''}
-                                      </span>
-                                    )}
-                                    {fuelStatus === 'REJECTED' && (a.fuelExpense?.rejectionReason || a.fuelExpense?.approvalNotes) && (
-                                      <span className="block text-rose-700">
-                                        Reason: {a.fuelExpense.rejectionReason || a.fuelExpense.approvalNotes}
-                                      </span>
-                                    )}
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })()}
-                        </div>
-                      </td>
-                      <td className="py-3.5 px-4 text-right">
-                        <div className="flex items-center justify-end gap-1">
-                          {canManageHr && (
-                            <button
-                              type="button"
-                              onClick={() => handleOpenEditAttendance(a)}
-                              aria-label={`Edit attendance for ${a.employeeName}`}
-                              title="Edit Attendance Record"
-                              className="p-1.5 text-slate-400 hover:text-amber-700 hover:bg-amber-50 rounded-lg transition-colors cursor-pointer"
-                            >
-                              <Pencil className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                          {canDeleteHr && (
-                            <button
-                              type="button"
-                              onClick={() => handleOpenDeleteAttendance(a)}
-                              aria-label={`Delete attendance for ${a.employeeName}`}
-                              title="Delete Attendance Record"
-                              className="p-1.5 text-slate-400 hover:text-rose-700 hover:bg-rose-50 rounded-lg transition-colors cursor-pointer"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+        <DailyGpsAttendanceTab
+          canManageHr={canManageHr}
+          canDeleteHr={canDeleteHr}
+          canApproveFuel={canApproveFuel}
+          searchTerm={searchTerm}
+          refreshSignal={attendanceRefreshSignal}
+          updatingFuelId={updatingFuelId}
+          onOpenAddAttendance={handleOpenAddAttendance}
+          onOpenEditAttendance={handleOpenEditAttendance}
+          onOpenDeleteAttendance={handleOpenDeleteAttendance}
+          onApproveFuel={id => void handleUpdateFuelApproval(id, 'APPROVED')}
+          onOpenRejectFuel={(rec, fuelKm) =>
+            setFuelRejectModal({
+              isOpen: true,
+              attendanceId: rec.id,
+              employeeName: rec.employeeName || 'Employee',
+              date: rec.date,
+              km: fuelKm,
+              reason: '',
+              error: null
+            })
+          }
+          onSummaryCountChange={setAttendanceSummaryCount}
+        />
       )}
 
       {/* TAB 3: PAYROLL */}
@@ -2168,7 +1872,7 @@ export const HrmsView: React.FC = () => {
         onClose={() => setIsAttendanceModalOpen(false)}
         onSave={handleSaveAttendance}
         recordToEdit={attendanceToEdit}
-        employees={employees}
+        employees={employees.length > 0 ? employees : attendanceEmployeeOptions}
       />
 
       {/* Delete Confirmation Dialog */}

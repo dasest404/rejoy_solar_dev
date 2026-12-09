@@ -423,6 +423,10 @@ CREATE TABLE IF NOT EXISTS `solar_attendance` (
   `sessions_json` LONGTEXT DEFAULT NULL,
   `check_in_gps_json` LONGTEXT,
   `check_out_gps_json` LONGTEXT,
+  `check_in_lat` DECIMAL(10,6) DEFAULT NULL,
+  `check_in_lng` DECIMAL(10,6) DEFAULT NULL,
+  `check_out_lat` DECIMAL(10,6) DEFAULT NULL,
+  `check_out_lng` DECIMAL(10,6) DEFAULT NULL,
   `site_location` VARCHAR(255) DEFAULT '',
   `site_project_id` VARCHAR(64) DEFAULT '',
   `site_project_title` VARCHAR(255) DEFAULT '',
@@ -436,7 +440,12 @@ CREATE TABLE IF NOT EXISTS `solar_attendance` (
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   `updated_at` TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_attendance_emp_date` (`employee_id`, `attendance_date`),
-  INDEX `idx_att_date` (`attendance_date`)
+  INDEX `idx_att_date` (`attendance_date`),
+  INDEX `idx_att_date_status_checkin` (`attendance_date`, `status`, `check_in_time`),
+  INDEX `idx_att_emp_date_status` (`employee_id`, `attendance_date`, `status`),
+  INDEX `idx_att_emp_code` (`employee_code`),
+  INDEX `idx_att_gps_coords` (`attendance_date`, `check_in_lat`, `check_in_lng`),
+  INDEX `idx_att_fuel_status` (`fuel_approval_status`, `attendance_date`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -468,6 +477,7 @@ CREATE TABLE IF NOT EXISTS `solar_work_sessions` (
   `created_at` TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   `updated_at` TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX `idx_ws_emp_date` (`employee_id`, `work_date`),
+  INDEX `idx_ws_date_status` (`work_date`, `status`),
   INDEX `idx_ws_att` (`attendance_id`),
   INDEX `idx_ws_status` (`status`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

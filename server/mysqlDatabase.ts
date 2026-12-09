@@ -331,6 +331,10 @@ class MySqlDatabaseManager {
           total_hours: "DECIMAL(8,2) NOT NULL DEFAULT 0.00",
           total_duration_text: "VARCHAR(64) DEFAULT ''",
           sessions_json: "LONGTEXT DEFAULT NULL",
+          check_in_lat: "DECIMAL(10,6) DEFAULT NULL",
+          check_in_lng: "DECIMAL(10,6) DEFAULT NULL",
+          check_out_lat: "DECIMAL(10,6) DEFAULT NULL",
+          check_out_lng: "DECIMAL(10,6) DEFAULT NULL",
           site_location: "VARCHAR(255) DEFAULT ''",
           fuel_expense_json: "LONGTEXT DEFAULT NULL",
           fuel_approval_status: "VARCHAR(24) DEFAULT NULL",
@@ -347,6 +351,7 @@ class MySqlDatabaseManager {
             } catch {}
           }
         }
+        await this.backfillAttendanceGpsCoordinates().catch(() => {});
       } catch {}
 
       // Check and migrate columns on solar_payslips
@@ -1274,6 +1279,12 @@ class MySqlDatabaseManager {
       ['solar_purchase_orders', 'idx_po_created', '`created_at`'],
       ['solar_attendance', 'idx_att_date', '`attendance_date`'],
       ['solar_attendance', 'idx_att_emp_date', '`employee_id`, `attendance_date`'],
+      ['solar_attendance', 'idx_att_date_status_checkin', '`attendance_date`, `status`, `check_in_time`'],
+      ['solar_attendance', 'idx_att_emp_date_status', '`employee_id`, `attendance_date`, `status`'],
+      ['solar_attendance', 'idx_att_emp_code', '`employee_code`'],
+      ['solar_attendance', 'idx_att_gps_coords', '`attendance_date`, `check_in_lat`, `check_in_lng`'],
+      ['solar_attendance', 'idx_att_fuel_status', '`fuel_approval_status`, `attendance_date`'],
+      ['solar_work_sessions', 'idx_ws_date_status', '`work_date`, `status`'],
       ['solar_leaves', 'idx_leaves_emp_status', '`employee_id`, `status`'],
       ['solar_stock_movements', 'idx_sm_ts', '`timestamp`'],
       ['solar_service_tickets', 'idx_st_created', '`created_at`'],
@@ -11177,14 +11188,124 @@ class MySqlDatabaseManager {
     return fuel;
   }
 
-  private mapAttendanceRow(r: any): any {
-    const fuelExpense = this.normalizeAttendanceFuelExpense(r.fuel_expense_json, {
+  private async getEmployeeTableName(): Promise<'solar_employee' | 'solar_employees'> {
+    if (!this.employeeTableName && this.pool) {
+      try {
+        const [tblRows]: any = await this.pool.query("SHOW TABLES LIKE 'solar_employee'");
+        this.employeeTableName = Array.isArray(tblRows) && tblRows.length > 0 ? 'solar_employee' : 'solar_employees';
+      } catch {
+        this.employeeTableName = 'solar_employees';
+      }
+    }
+    return this.employeeTableName || 'solar_employees';
+  }
+
+  private extractGpsCoords(raw: any): {
+    lat: number | null;
+    lng: number | null;
+    obj: Record<string, any> | undefined;
+  } {
+    if (raw === undefined || raw === null || raw === '') {
+      return { lat: null, lng: null, obj: undefined };
+    }
+    let parsed: any = raw;
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) return { lat: null, lng: null, obj: undefined };
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        const m = trimmed.match(/(-?\d+(?:\.\d+)?)\s*°?\s*,\s*(-?\d+(?:\.\d+)?)/);
+        if (m) {
+          const latNum = Number(m[1]);
+          const lngNum = Number(m[2]);
+          if (Number.isFinite(latNum) && Number.isFinite(lngNum) && Math.abs(latNum) <= 90 && Math.abs(lngNum) <= 180) {
+            return {
+              lat: Number(latNum.toFixed(6)),
+              lng: Number(lngNum.toFixed(6)),
+              obj: { latitude: latNum, longitude: lngNum, locationName: '' }
+            };
+          }
+        }
+        return { lat: null, lng: null, obj: undefined };
+      }
+    }
+    if (parsed && typeof parsed === 'object') {
+      const latRaw = parsed.latitude ?? parsed.lat;
+      const lngRaw = parsed.longitude ?? parsed.lng;
+      const latNum = latRaw !== undefined && latRaw !== null && latRaw !== '' ? Number(latRaw) : NaN;
+      const lngNum = lngRaw !== undefined && lngRaw !== null && lngRaw !== '' ? Number(lngRaw) : NaN;
+      const hasValid =
+        Number.isFinite(latNum) &&
+        Number.isFinite(lngNum) &&
+        Math.abs(latNum) <= 90 &&
+        Math.abs(lngNum) <= 180;
+      return {
+        lat: hasValid ? Number(latNum.toFixed(6)) : null,
+        lng: hasValid ? Number(lngNum.toFixed(6)) : null,
+        obj: parsed
+      };
+    }
+    return { lat: null, lng: null, obj: undefined };
+  }
+
+  private async backfillAttendanceGpsCoordinates(): Promise<void> {
+    if (!this.pool || !this.isConnected) return;
+    const [rows]: any = await this.pool.query(
+      `SELECT \`id\`, \`check_in_gps_json\`, \`check_out_gps_json\`, \`check_in_lat\`, \`check_out_lat\`
+       FROM \`solar_attendance\`
+       WHERE (\`check_in_lat\` IS NULL AND \`check_in_gps_json\` IS NOT NULL AND \`check_in_gps_json\` != '')
+          OR (\`check_out_lat\` IS NULL AND \`check_out_gps_json\` IS NOT NULL AND \`check_out_gps_json\` != '')
+       LIMIT 1000`
+    );
+    if (!Array.isArray(rows) || rows.length === 0) return;
+
+    for (const r of rows) {
+      const inCoords = r.check_in_lat == null ? this.extractGpsCoords(r.check_in_gps_json) : { lat: null, lng: null };
+      const outCoords = r.check_out_lat == null ? this.extractGpsCoords(r.check_out_gps_json) : { lat: null, lng: null };
+      if (inCoords.lat !== null || outCoords.lat !== null) {
+        await this.pool.query(
+          `UPDATE \`solar_attendance\`
+           SET \`check_in_lat\` = COALESCE(\`check_in_lat\`, ?),
+               \`check_in_lng\` = COALESCE(\`check_in_lng\`, ?),
+               \`check_out_lat\` = COALESCE(\`check_out_lat\`, ?),
+               \`check_out_lng\` = COALESCE(\`check_out_lng\`, ?)
+           WHERE \`id\` = ?`,
+          [inCoords.lat, inCoords.lng, outCoords.lat, outCoords.lng, r.id]
+        ).catch(() => {});
+      }
+    }
+  }
+
+  private stripHeavyFuelImagesForList(fuelExpense: any): any {
+    if (!fuelExpense || typeof fuelExpense !== 'object') return fuelExpense;
+    const clone: any = { ...fuelExpense };
+    const initImg = typeof clone.initialOdometerImageUrl === 'string' ? clone.initialOdometerImageUrl : '';
+    const finalImg = typeof clone.finalOdometerImageUrl === 'string' ? clone.finalOdometerImageUrl : '';
+    if (initImg) {
+      clone.hasInitialOdometerImage = true;
+      if (initImg.startsWith('data:')) {
+        delete clone.initialOdometerImageUrl;
+      }
+    }
+    if (finalImg) {
+      clone.hasFinalOdometerImage = true;
+      if (finalImg.startsWith('data:')) {
+        delete clone.finalOdometerImageUrl;
+      }
+    }
+    return clone;
+  }
+
+  private mapAttendanceRow(r: any, options?: { summaryOnly?: boolean }): any {
+    const rawFuelExpense = this.normalizeAttendanceFuelExpense(r.fuel_expense_json, {
       fuel_approval_status: r.fuel_approval_status,
       fuel_approved_by_id: r.fuel_approved_by_id,
       fuel_approved_by: r.fuel_approved_by,
       fuel_approved_at: r.fuel_approved_at,
       fuel_rejection_reason: r.fuel_rejection_reason
     });
+    const fuelExpense = options?.summaryOnly ? this.stripHeavyFuelImagesForList(rawFuelExpense) : rawFuelExpense;
 
     // Format date strictly as YYYY-MM-DD regardless of mysql2 Date object or string format
     let formattedDate = '';
@@ -11198,23 +11319,57 @@ class MySqlDatabaseManager {
       formattedDate = s.includes('T') ? s.split('T')[0] : (s.length >= 10 ? s.slice(0, 10) : s);
     }
 
-    const parsedCheckInGps = r.check_in_gps_json ? (typeof r.check_in_gps_json === 'string' ? (() => { try { return JSON.parse(r.check_in_gps_json); } catch { return undefined; } })() : r.check_in_gps_json) : undefined;
-    const parsedCheckOutGps = r.check_out_gps_json ? (typeof r.check_out_gps_json === 'string' ? (() => { try { return JSON.parse(r.check_out_gps_json); } catch { return undefined; } })() : r.check_out_gps_json) : undefined;
+    const inGpsParsed = this.extractGpsCoords(r.check_in_gps_json);
+    const outGpsParsed = this.extractGpsCoords(r.check_out_gps_json);
+
+    let parsedCheckInGps: any = inGpsParsed.obj;
+    if (!parsedCheckInGps && r.check_in_lat != null && r.check_in_lng != null) {
+      parsedCheckInGps = {
+        latitude: Number(r.check_in_lat),
+        longitude: Number(r.check_in_lng),
+        locationName: r.site_location || ''
+      };
+    } else if (parsedCheckInGps && r.check_in_lat != null && parsedCheckInGps.latitude == null) {
+      parsedCheckInGps = { ...parsedCheckInGps, latitude: Number(r.check_in_lat), longitude: Number(r.check_in_lng) };
+    }
+
+    let parsedCheckOutGps: any = outGpsParsed.obj;
+    if (!parsedCheckOutGps && r.check_out_lat != null && r.check_out_lng != null) {
+      parsedCheckOutGps = {
+        latitude: Number(r.check_out_lat),
+        longitude: Number(r.check_out_lng),
+        locationName: r.site_location || ''
+      };
+    } else if (parsedCheckOutGps && r.check_out_lat != null && parsedCheckOutGps.latitude == null) {
+      parsedCheckOutGps = { ...parsedCheckOutGps, latitude: Number(r.check_out_lat), longitude: Number(r.check_out_lng) };
+    }
+
     let parsedSessions: any[] | undefined = undefined;
-    if (r.sessions_json) {
+    if (!options?.summaryOnly && r.sessions_json) {
       try {
         const parsed = typeof r.sessions_json === 'string' ? JSON.parse(r.sessions_json) : r.sessions_json;
         if (Array.isArray(parsed)) parsedSessions = parsed;
       } catch {}
     }
 
+    const sessionsCount =
+      r.sessions_count !== undefined && r.sessions_count !== null
+        ? Number(r.sessions_count) || 0
+        : Array.isArray(parsedSessions)
+          ? parsedSessions.length
+          : 0;
+
     return {
       id: r.id,
       employeeId: r.employee_id,
-      employeeName: r.employee_name,
+      employeeName: r.emp_name_master || r.employee_name,
       authUid: r.auth_uid || undefined,
-      employeeCode: r.employee_code || undefined,
+      employeeCode: r.emp_code_master || r.employee_code || undefined,
       employeeEmail: r.employee_email || undefined,
+      department: r.emp_department || r.department || undefined,
+      designation: r.emp_designation || r.designation || undefined,
+      employeePhone: r.emp_phone || undefined,
+      isFieldWorker: r.emp_is_field_worker !== undefined && r.emp_is_field_worker !== null ? Boolean(r.emp_is_field_worker) : undefined,
       date: formattedDate,
       attendanceDate: formattedDate,
       checkInTime: r.check_in_time,
@@ -11224,7 +11379,12 @@ class MySqlDatabaseManager {
       activeSessionId: r.active_session_id || null,
       totalHours: r.total_hours !== undefined && r.total_hours !== null ? Number(r.total_hours) : undefined,
       totalDurationText: r.total_duration_text || undefined,
-      sessions: parsedSessions,
+      sessionsCount,
+      ...(parsedSessions !== undefined ? { sessions: parsedSessions } : {}),
+      checkInLat: r.check_in_lat !== undefined && r.check_in_lat !== null ? Number(r.check_in_lat) : inGpsParsed.lat,
+      checkInLng: r.check_in_lng !== undefined && r.check_in_lng !== null ? Number(r.check_in_lng) : inGpsParsed.lng,
+      checkOutLat: r.check_out_lat !== undefined && r.check_out_lat !== null ? Number(r.check_out_lat) : outGpsParsed.lat,
+      checkOutLng: r.check_out_lng !== undefined && r.check_out_lng !== null ? Number(r.check_out_lng) : outGpsParsed.lng,
       checkInGPS: parsedCheckInGps,
       checkInGps: parsedCheckInGps,
       checkOutGPS: parsedCheckOutGps,
@@ -11239,13 +11399,333 @@ class MySqlDatabaseManager {
     };
   }
 
-  public async getAttendance(): Promise<any[]> {
+  public async getAttendance(options?: { summaryOnly?: boolean }): Promise<any[]> {
     if (!this.isConnected) return this.getFallbackItems('attendance');
     this.assertDbConnected();
-    const [rows] = await this.pool!.query('SELECT * FROM `solar_attendance` ORDER BY `attendance_date` DESC, `check_in_time` DESC');
-    const mapped = (rows as any[]).map(r => this.mapAttendanceRow(r));
-    this.setFallbackItems('attendance', mapped);
+    const empTbl = await this.getEmployeeTableName();
+    const [rows] = await this.pool!.query(
+      `SELECT a.\`id\`, a.\`employee_id\`, a.\`employee_name\`, a.\`auth_uid\`, a.\`employee_code\`, a.\`employee_email\`,
+              a.\`attendance_date\`, a.\`check_in_time\`, a.\`check_out_time\`,
+              a.\`work_start_at\`, a.\`work_end_at\`, a.\`active_session_id\`, a.\`total_hours\`, a.\`total_duration_text\`,
+              ${options?.summaryOnly ? 'COALESCE(JSON_LENGTH(a.`sessions_json`), 0) AS `sessions_count`,' : 'a.`sessions_json`,'}
+              a.\`check_in_gps_json\`, a.\`check_out_gps_json\`,
+              a.\`check_in_lat\`, a.\`check_in_lng\`, a.\`check_out_lat\`, a.\`check_out_lng\`,
+              a.\`site_location\`, a.\`site_project_id\`, a.\`site_project_title\`, a.\`status\`,
+              a.\`fuel_expense_json\`, a.\`fuel_approval_status\`, a.\`fuel_approved_by_id\`, a.\`fuel_approved_by\`,
+              a.\`fuel_approved_at\`, a.\`fuel_rejection_reason\`, a.\`created_at\`, a.\`updated_at\`,
+              e.\`department\` AS \`emp_department\`, e.\`designation\` AS \`emp_designation\`,
+              e.\`employee_code\` AS \`emp_code_master\`, e.\`phone\` AS \`emp_phone\`, e.\`is_field_worker\` AS \`emp_is_field_worker\`
+       FROM \`solar_attendance\` a
+       LEFT JOIN \`${empTbl}\` e ON e.\`id\` = a.\`employee_id\`
+       ORDER BY a.\`attendance_date\` DESC, a.\`check_in_time\` DESC`
+    );
+    const mapped = (rows as any[]).map(r => this.mapAttendanceRow(r, options));
+    if (!options?.summaryOnly) {
+      this.setFallbackItems('attendance', mapped);
+    }
     return mapped;
+  }
+
+  public async getAttendanceFilterOptions(): Promise<{
+    employees: Array<{
+      id: string;
+      employeeCode: string;
+      name: string;
+      department: string;
+      designation: string;
+      currentSiteLocation: string;
+      isFieldWorker: boolean;
+    }>;
+    departments: string[];
+  }> {
+    this.assertDbConnected();
+    const empTbl = await this.getEmployeeTableName();
+    const [rows]: any = await this.pool!.query(
+      `SELECT \`id\`, \`employee_code\`, \`name\`, \`department\`, \`designation\`, \`current_site_location\`, \`is_field_worker\`
+       FROM \`${empTbl}\`
+       WHERE \`status\` != 'TERMINATED' OR \`status\` IS NULL
+       ORDER BY \`name\` ASC`
+    );
+    const employees = (Array.isArray(rows) ? rows : []).map((r: any) => ({
+      id: String(r.id),
+      employeeCode: String(r.employee_code || r.id || ''),
+      name: String(r.name || 'Employee'),
+      department: String(r.department || 'Operations'),
+      designation: String(r.designation || ''),
+      currentSiteLocation: String(r.current_site_location || ''),
+      isFieldWorker: Boolean(r.is_field_worker)
+    }));
+    const departments = Array.from(
+      new Set(employees.map(e => e.department).filter(Boolean))
+    ).sort((a, b) => a.localeCompare(b));
+    return { employees, departments };
+  }
+
+  public async getAttendanceById(id: string): Promise<any | null> {
+    this.assertDbConnected();
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return null;
+    const empTbl = await this.getEmployeeTableName();
+    const [rows]: any = await this.pool!.query(
+      `SELECT a.*, e.\`department\` AS \`emp_department\`, e.\`designation\` AS \`emp_designation\`,
+              e.\`employee_code\` AS \`emp_code_master\`, e.\`phone\` AS \`emp_phone\`, e.\`is_field_worker\` AS \`emp_is_field_worker\`
+       FROM \`solar_attendance\` a
+       LEFT JOIN \`${empTbl}\` e ON e.\`id\` = a.\`employee_id\`
+       WHERE a.\`id\` = ?
+       LIMIT 1`,
+      [cleanId]
+    );
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+    const mapped = this.mapAttendanceRow(rows[0], { summaryOnly: false });
+    try {
+      const [wsRows]: any = await this.pool!.query(
+        'SELECT * FROM `solar_work_sessions` WHERE `attendance_id` = ? ORDER BY `session_number` ASC, `created_at` ASC',
+        [cleanId]
+      );
+      if (Array.isArray(wsRows) && wsRows.length > 0) {
+        mapped.sessions = wsRows.map((ws: any) => this.mapWorkSessionRow(ws));
+        mapped.sessionsCount = mapped.sessions.length;
+      }
+    } catch {}
+    return mapped;
+  }
+
+  public async getDailyAttendancePage(query: {
+    date?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    employeeId?: string;
+    department?: string;
+    status?: string;
+    search?: string;
+    sortBy?: string;
+    sortDir?: string;
+    page?: number;
+    limit?: number;
+  } = {}): Promise<{
+    items: any[];
+    pagination: {
+      page: number;
+      limit: number;
+      totalCount: number;
+      totalPages: number;
+    };
+    summary: {
+      totalForFilter: number;
+      presentCount: number;
+      fieldVisitCount: number;
+      lateCount: number;
+      halfDayCount: number;
+      absentCount: number;
+      activeInFieldCount: number;
+      verifiedGpsCount: number;
+      fuelClaimsCount: number;
+      latestAttendanceDate: string | null;
+    };
+    appliedFilters: {
+      date: string;
+      employeeId: string;
+      department: string;
+      status: string;
+      search: string;
+      sortBy: string;
+      sortDir: 'ASC' | 'DESC';
+    };
+    queryTimeMs: number;
+  }> {
+    this.assertDbConnected();
+    const startedAt = Date.now();
+    const empTbl = await this.getEmployeeTableName();
+
+    const rawDate = String(query.date ?? '').trim();
+    const isAllDates = rawDate.toUpperCase() === 'ALL';
+    const selectedDate = isAllDates
+      ? 'ALL'
+      : (/^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : this.getServerLocalDateString());
+
+    const dateFrom = /^\d{4}-\d{2}-\d{2}$/.test(String(query.dateFrom || '').trim())
+      ? String(query.dateFrom).trim()
+      : '';
+    const dateTo = /^\d{4}-\d{2}-\d{2}$/.test(String(query.dateTo || '').trim())
+      ? String(query.dateTo).trim()
+      : '';
+
+    const employeeId = String(query.employeeId || '').trim();
+    const department = String(query.department || '').trim();
+    const status = String(query.status || '').trim().toUpperCase();
+    const search = String(query.search || '').trim();
+
+    const page = Math.max(1, parseInt(String(query.page ?? 1), 10) || 1);
+    const limit = Math.min(100, Math.max(5, parseInt(String(query.limit ?? 20), 10) || 20));
+    const offset = (page - 1) * limit;
+
+    const SORT_COLUMN_MAP: Record<string, string> = {
+      attendance_date: 'a.`attendance_date`',
+      check_in_time: 'a.`check_in_time`',
+      employee_name: 'a.`employee_name`',
+      status: 'a.`status`',
+      total_hours: 'a.`total_hours`',
+      department: 'e.`department`',
+      created_at: 'a.`created_at`'
+    };
+    const requestedSortKey = String(query.sortBy || 'check_in_time').trim();
+    const sortColumn = SORT_COLUMN_MAP[requestedSortKey] || SORT_COLUMN_MAP.check_in_time;
+    const sortDir: 'ASC' | 'DESC' = String(query.sortDir || 'DESC').trim().toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
+
+    const whereParts: string[] = [];
+    const params: any[] = [];
+
+    if (!isAllDates) {
+      whereParts.push('a.`attendance_date` = ?');
+      params.push(selectedDate);
+    } else {
+      if (dateFrom) {
+        whereParts.push('a.`attendance_date` >= ?');
+        params.push(dateFrom);
+      }
+      if (dateTo) {
+        whereParts.push('a.`attendance_date` <= ?');
+        params.push(dateTo);
+      }
+    }
+
+    if (employeeId && employeeId !== 'ALL') {
+      whereParts.push('(a.`employee_id` = ? OR a.`auth_uid` = ? OR (a.`employee_code` != \'\' AND a.`employee_code` = ?))');
+      params.push(employeeId, employeeId, employeeId);
+    }
+
+    if (department && department !== 'ALL') {
+      whereParts.push('LOWER(COALESCE(e.`department`, \'\')) = ?');
+      params.push(department.toLowerCase());
+    }
+
+    if (status && status !== 'ALL') {
+      if (status === 'ACTIVE_IN_FIELD') {
+        whereParts.push('(a.`check_out_time` IS NULL OR a.`check_out_time` = \'\')');
+      } else {
+        whereParts.push('UPPER(COALESCE(a.`status`, \'PRESENT\')) = ?');
+        params.push(status);
+      }
+    }
+
+    if (search) {
+      const likePattern = `%${search.toLowerCase()}%`;
+      whereParts.push(
+        `(LOWER(COALESCE(a.\`employee_name\`, '')) LIKE ?
+          OR LOWER(COALESCE(a.\`employee_code\`, '')) LIKE ?
+          OR LOWER(COALESCE(e.\`employee_code\`, '')) LIKE ?
+          OR LOWER(COALESCE(a.\`site_location\`, '')) LIKE ?
+          OR LOWER(COALESCE(a.\`site_project_title\`, '')) LIKE ?
+          OR LOWER(COALESCE(e.\`department\`, '')) LIKE ?)`
+      );
+      params.push(likePattern, likePattern, likePattern, likePattern, likePattern, likePattern);
+    }
+
+    const whereClause = whereParts.length > 0 ? `WHERE ${whereParts.join(' AND ')}` : '';
+    const orderClause =
+      requestedSortKey === 'attendance_date'
+        ? `ORDER BY ${sortColumn} ${sortDir}, a.\`check_in_time\` ${sortDir}`
+        : `ORDER BY ${sortColumn} ${sortDir}, a.\`attendance_date\` DESC, a.\`created_at\` DESC`;
+
+    const joinSql = `FROM \`solar_attendance\` a LEFT JOIN \`${empTbl}\` e ON e.\`id\` = a.\`employee_id\``;
+
+    const dataSql = `
+      SELECT
+        a.\`id\`, a.\`employee_id\`, a.\`employee_name\`, a.\`auth_uid\`, a.\`employee_code\`, a.\`employee_email\`,
+        a.\`attendance_date\`, a.\`check_in_time\`, a.\`check_out_time\`,
+        a.\`work_start_at\`, a.\`work_end_at\`, a.\`active_session_id\`, a.\`total_hours\`, a.\`total_duration_text\`,
+        COALESCE(JSON_LENGTH(a.\`sessions_json\`), 0) AS \`sessions_count\`,
+        a.\`check_in_lat\`, a.\`check_in_lng\`, a.\`check_out_lat\`, a.\`check_out_lng\`,
+        CASE WHEN a.\`check_in_lat\` IS NULL THEN a.\`check_in_gps_json\` ELSE NULL END AS \`check_in_gps_json\`,
+        CASE WHEN a.\`check_out_lat\` IS NULL THEN a.\`check_out_gps_json\` ELSE NULL END AS \`check_out_gps_json\`,
+        a.\`site_location\`, a.\`site_project_id\`, a.\`site_project_title\`, a.\`status\`,
+        a.\`fuel_expense_json\`, a.\`fuel_approval_status\`, a.\`fuel_approved_by_id\`, a.\`fuel_approved_by\`,
+        a.\`fuel_approved_at\`, a.\`fuel_rejection_reason\`, a.\`created_at\`, a.\`updated_at\`,
+        e.\`department\` AS \`emp_department\`,
+        e.\`designation\` AS \`emp_designation\`,
+        e.\`employee_code\` AS \`emp_code_master\`,
+        e.\`phone\` AS \`emp_phone\`,
+        e.\`is_field_worker\` AS \`emp_is_field_worker\`
+      ${joinSql}
+      ${whereClause}
+      ${orderClause}
+      LIMIT ? OFFSET ?
+    `;
+
+    const summarySql = `
+      SELECT
+        COUNT(*) AS totalCount,
+        SUM(CASE WHEN UPPER(COALESCE(a.\`status\`, 'PRESENT')) = 'PRESENT' THEN 1 ELSE 0 END) AS presentCount,
+        SUM(CASE WHEN UPPER(COALESCE(a.\`status\`, '')) = 'FIELD VISIT' THEN 1 ELSE 0 END) AS fieldVisitCount,
+        SUM(CASE WHEN UPPER(COALESCE(a.\`status\`, '')) = 'LATE' THEN 1 ELSE 0 END) AS lateCount,
+        SUM(CASE WHEN UPPER(COALESCE(a.\`status\`, '')) = 'HALF DAY' THEN 1 ELSE 0 END) AS halfDayCount,
+        SUM(CASE WHEN UPPER(COALESCE(a.\`status\`, '')) = 'ABSENT' THEN 1 ELSE 0 END) AS absentCount,
+        SUM(CASE WHEN a.\`check_out_time\` IS NULL OR a.\`check_out_time\` = '' THEN 1 ELSE 0 END) AS activeInFieldCount,
+        SUM(CASE WHEN (a.\`check_in_lat\` IS NOT NULL AND a.\`check_in_lng\` IS NOT NULL)
+                   OR (a.\`check_in_gps_json\` IS NOT NULL AND a.\`check_in_gps_json\` != '') THEN 1 ELSE 0 END) AS verifiedGpsCount,
+        SUM(CASE WHEN a.\`fuel_expense_json\` IS NOT NULL AND a.\`fuel_expense_json\` != '' THEN 1 ELSE 0 END) AS fuelClaimsCount
+      ${joinSql}
+      ${whereClause}
+    `;
+
+    const latestDateSql = 'SELECT MAX(`attendance_date`) AS latestDate FROM `solar_attendance`';
+
+    const [[dataRows], [summaryRows], [latestRows]]: any = await Promise.all([
+      this.pool!.query(dataSql, [...params, limit, offset]),
+      this.pool!.query(summarySql, params),
+      this.pool!.query(latestDateSql)
+    ]);
+
+    const sRow = Array.isArray(summaryRows) && summaryRows[0] ? summaryRows[0] : {};
+    const totalCount = Number(sRow.totalCount) || 0;
+    const totalPages = Math.max(1, Math.ceil(totalCount / limit));
+
+    let latestAttendanceDate: string | null = null;
+    const rawLatest = Array.isArray(latestRows) && latestRows[0] ? latestRows[0].latestDate : null;
+    if (rawLatest instanceof Date) {
+      const y = rawLatest.getFullYear();
+      const m = String(rawLatest.getMonth() + 1).padStart(2, '0');
+      const d = String(rawLatest.getDate()).padStart(2, '0');
+      latestAttendanceDate = `${y}-${m}-${d}`;
+    } else if (rawLatest) {
+      latestAttendanceDate = String(rawLatest).slice(0, 10);
+    }
+
+    const items = (Array.isArray(dataRows) ? dataRows : []).map((r: any) =>
+      this.mapAttendanceRow(r, { summaryOnly: true })
+    );
+
+    return {
+      items,
+      pagination: {
+        page,
+        limit,
+        totalCount,
+        totalPages
+      },
+      summary: {
+        totalForFilter: totalCount,
+        presentCount: Number(sRow.presentCount) || 0,
+        fieldVisitCount: Number(sRow.fieldVisitCount) || 0,
+        lateCount: Number(sRow.lateCount) || 0,
+        halfDayCount: Number(sRow.halfDayCount) || 0,
+        absentCount: Number(sRow.absentCount) || 0,
+        activeInFieldCount: Number(sRow.activeInFieldCount) || 0,
+        verifiedGpsCount: Number(sRow.verifiedGpsCount) || 0,
+        fuelClaimsCount: Number(sRow.fuelClaimsCount) || 0,
+        latestAttendanceDate
+      },
+      appliedFilters: {
+        date: selectedDate,
+        employeeId: employeeId || 'ALL',
+        department: department || 'ALL',
+        status: status || 'ALL',
+        search,
+        sortBy: requestedSortKey,
+        sortDir
+      },
+      queryTimeMs: Date.now() - startedAt
+    };
   }
 
   public async saveAttendance(item: any): Promise<any> {
@@ -11264,10 +11744,16 @@ class MySqlDatabaseManager {
       attDate = this.getServerLocalDateString();
     }
 
-    const rawInGps = item.checkInGPS ?? item.checkInGps ?? item.gpsCheckIn ?? item.check_in_gps_json ?? null;
-    const rawOutGps = item.checkOutGPS ?? item.checkOutGps ?? item.gpsCheckOut ?? item.check_out_gps_json ?? null;
-    const inGpsObj = typeof rawInGps === 'string' ? (() => { try { return JSON.parse(rawInGps); } catch { return undefined; } })() : (rawInGps || undefined);
-    const outGpsObj = typeof rawOutGps === 'string' ? (() => { try { return JSON.parse(rawOutGps); } catch { return undefined; } })() : (rawOutGps || undefined);
+    const rawInGps = item.gpsCheckIn ?? item.checkInGPS ?? item.checkInGps ?? item.check_in_gps_json ?? null;
+    const rawOutGps = item.gpsCheckOut ?? item.checkOutGPS ?? item.checkOutGps ?? item.check_out_gps_json ?? null;
+    const inParsed = this.extractGpsCoords(rawInGps);
+    const outParsed = this.extractGpsCoords(rawOutGps);
+    const inGpsObj = inParsed.obj;
+    const outGpsObj = outParsed.obj;
+    const inLatCol = item.checkInLat != null ? Number(item.checkInLat) : inParsed.lat;
+    const inLngCol = item.checkInLng != null ? Number(item.checkInLng) : inParsed.lng;
+    const outLatCol = item.checkOutLat != null ? Number(item.checkOutLat) : outParsed.lat;
+    const outLngCol = item.checkOutLng != null ? Number(item.checkOutLng) : outParsed.lng;
 
     const existingRow = item.id ? await this.getExistingRow('solar_attendance', item.id) : null;
     const existingFuel = existingRow
@@ -11375,11 +11861,12 @@ class MySqlDatabaseManager {
         \`id\`, \`employee_id\`, \`employee_name\`, \`auth_uid\`, \`employee_code\`, \`employee_email\`,
         \`attendance_date\`, \`check_in_time\`, \`check_out_time\`,
         \`work_start_at\`, \`work_end_at\`, \`active_session_id\`, \`total_hours\`, \`total_duration_text\`, \`sessions_json\`,
-        \`check_in_gps_json\`, \`check_out_gps_json\`, \`site_location\`, \`site_project_id\`, \`site_project_title\`,
+        \`check_in_gps_json\`, \`check_out_gps_json\`, \`check_in_lat\`, \`check_in_lng\`, \`check_out_lat\`, \`check_out_lng\`,
+        \`site_location\`, \`site_project_id\`, \`site_project_title\`,
         \`status\`, \`fuel_expense_json\`,
         \`fuel_approval_status\`, \`fuel_approved_by_id\`, \`fuel_approved_by\`,
         \`fuel_approved_at\`, \`fuel_rejection_reason\`
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON DUPLICATE KEY UPDATE
         \`employee_id\` = VALUES(\`employee_id\`),
         \`employee_name\` = VALUES(\`employee_name\`),
@@ -11398,6 +11885,10 @@ class MySqlDatabaseManager {
         \`status\` = VALUES(\`status\`),
         \`check_in_gps_json\` = VALUES(\`check_in_gps_json\`),
         \`check_out_gps_json\` = VALUES(\`check_out_gps_json\`),
+        \`check_in_lat\` = VALUES(\`check_in_lat\`),
+        \`check_in_lng\` = VALUES(\`check_in_lng\`),
+        \`check_out_lat\` = VALUES(\`check_out_lat\`),
+        \`check_out_lng\` = VALUES(\`check_out_lng\`),
         \`site_location\` = VALUES(\`site_location\`),
         \`site_project_id\` = VALUES(\`site_project_id\`),
         \`site_project_title\` = VALUES(\`site_project_title\`),
@@ -11426,6 +11917,10 @@ class MySqlDatabaseManager {
       sessionsJsonCol,
       inGpsObj ? JSON.stringify(inGpsObj) : null,
       outGpsObj ? JSON.stringify(outGpsObj) : null,
+      inLatCol,
+      inLngCol,
+      outLatCol,
+      outLngCol,
       siteLocCol,
       item.siteProjectId || '',
       item.siteProjectTitle || '',
@@ -11451,6 +11946,10 @@ class MySqlDatabaseManager {
       workStartAt: workStartAtCol,
       workEndAt: workEndAtCol,
       activeSessionId: activeSessionIdCol,
+      checkInLat: inLatCol,
+      checkInLng: inLngCol,
+      checkOutLat: outLatCol,
+      checkOutLng: outLngCol,
       ...(inGpsObj ? { checkInGPS: inGpsObj, checkInGps: inGpsObj } : {}),
       ...(outGpsObj ? { checkOutGPS: outGpsObj, checkOutGps: outGpsObj } : {}),
       ...(fuelExpense ? { fuelExpense } : {})
@@ -12065,6 +12564,7 @@ class MySqlDatabaseManager {
       const firstCheckInTime = attendanceRow?.check_in_time || startTime;
       const firstWorkStartAt = attendanceRow?.work_start_at || startTimestamp;
       const initialGpsJson = attendanceRow?.check_in_gps_json || (gpsObj ? JSON.stringify(gpsObj) : null);
+      const initialCoords = this.extractGpsCoords(initialGpsJson);
 
       await conn.query(
         `INSERT INTO \`solar_attendance\` (
@@ -12072,11 +12572,11 @@ class MySqlDatabaseManager {
           \`attendance_date\`, \`check_in_time\`, \`check_out_time\`,
           \`work_start_at\`, \`work_end_at\`, \`active_session_id\`,
           \`total_hours\`, \`total_duration_text\`, \`sessions_json\`,
-          \`check_in_gps_json\`, \`check_out_gps_json\`, \`site_location\`,
+          \`check_in_gps_json\`, \`check_out_gps_json\`, \`check_in_lat\`, \`check_in_lng\`, \`site_location\`,
           \`site_project_id\`, \`site_project_title\`, \`status\`,
           \`fuel_expense_json\`, \`fuel_approval_status\`, \`fuel_approved_by_id\`,
           \`fuel_approved_by\`, \`fuel_approved_at\`, \`fuel_rejection_reason\`
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 'PRESENT', ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'PRESENT', ?, ?, ?, ?, ?, ?)
         ON DUPLICATE KEY UPDATE
           \`employee_id\` = VALUES(\`employee_id\`),
           \`employee_name\` = VALUES(\`employee_name\`),
@@ -12091,6 +12591,8 @@ class MySqlDatabaseManager {
           \`total_hours\` = VALUES(\`total_hours\`),
           \`total_duration_text\` = VALUES(\`total_duration_text\`),
           \`sessions_json\` = VALUES(\`sessions_json\`),
+          \`check_in_lat\` = COALESCE(\`check_in_lat\`, VALUES(\`check_in_lat\`)),
+          \`check_in_lng\` = COALESCE(\`check_in_lng\`, VALUES(\`check_in_lng\`)),
           \`site_location\` = COALESCE(NULLIF(VALUES(\`site_location\`), ''), \`site_location\`),
           \`fuel_expense_json\` = COALESCE(VALUES(\`fuel_expense_json\`), \`fuel_expense_json\`)`,
         [
@@ -12108,6 +12610,8 @@ class MySqlDatabaseManager {
           totalDurationText,
           JSON.stringify(mappedSessions),
           initialGpsJson,
+          initialCoords.lat,
+          initialCoords.lng,
           siteLocation,
           siteProjectId,
           siteProjectTitle,
@@ -12296,6 +12800,7 @@ class MySqlDatabaseManager {
         };
       }
 
+      const outCoords = this.extractGpsCoords(gpsObj);
       await conn.query(
         `UPDATE \`solar_attendance\`
          SET \`check_out_time\` = ?,
@@ -12305,6 +12810,8 @@ class MySqlDatabaseManager {
              \`total_duration_text\` = ?,
              \`sessions_json\` = ?,
              \`check_out_gps_json\` = COALESCE(?, \`check_out_gps_json\`),
+             \`check_out_lat\` = COALESCE(?, \`check_out_lat\`),
+             \`check_out_lng\` = COALESCE(?, \`check_out_lng\`),
              \`fuel_expense_json\` = COALESCE(?, \`fuel_expense_json\`),
              \`fuel_approval_status\` = COALESCE(?, \`fuel_approval_status\`)
          WHERE \`id\` = ?`,
@@ -12315,6 +12822,8 @@ class MySqlDatabaseManager {
           totalDurationText,
           JSON.stringify(mappedSessions),
           gpsObj ? JSON.stringify(gpsObj) : null,
+          outCoords.lat,
+          outCoords.lng,
           nextFuel ? JSON.stringify(nextFuel) : null,
           nextFuel ? (nextFuel.approvalStatus || 'PENDING') : null,
           attendanceId
@@ -16478,7 +16987,7 @@ class MySqlDatabaseManager {
       vendor_sales_invoices: () => (isAdminRole ? this.getVendorSalesInvoices() : Promise.resolve([])),
       sales_returns: () => (isCustomer ? Promise.resolve([]) : this.getSalesReturns().catch(() => [])),
       purchase_returns: () => (isCustomer ? Promise.resolve([]) : this.getPurchaseReturns().catch(() => [])),
-      attendance: () => (isCustomer ? Promise.resolve([]) : this.getAttendance()),
+      attendance: () => (isCustomer ? Promise.resolve([]) : this.getAttendance({ summaryOnly: summaryProjects })),
       payslips: () => (isCustomer ? Promise.resolve([]) : this.getPayslips()),
       holidays: () => this.getHolidays(),
       quotations: () => this.getQuotations(),

@@ -2256,6 +2256,60 @@ apiRouter.post('/attendance/stop-work', async (req: Request, res: Response) => {
   }
 });
 
+apiRouter.get('/attendance/filter-options', async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot access attendance records.' });
+    }
+    const options = await dbManager.getAttendanceFilterOptions();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, data: options });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to fetch attendance filter options');
+  }
+});
+
+apiRouter.get('/attendance/daily', async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot access attendance records.' });
+    }
+    const result = await dbManager.getDailyAttendancePage({
+      date: typeof req.query?.date === 'string' ? req.query.date : undefined,
+      dateFrom: typeof req.query?.dateFrom === 'string' ? req.query.dateFrom : undefined,
+      dateTo: typeof req.query?.dateTo === 'string' ? req.query.dateTo : undefined,
+      employeeId: typeof req.query?.employeeId === 'string' ? req.query.employeeId : undefined,
+      department: typeof req.query?.department === 'string' ? req.query.department : undefined,
+      status: typeof req.query?.status === 'string' ? req.query.status : undefined,
+      search: typeof req.query?.search === 'string' ? req.query.search : undefined,
+      sortBy: typeof req.query?.sortBy === 'string' ? req.query.sortBy : undefined,
+      sortDir: typeof req.query?.sortDir === 'string' ? req.query.sortDir : undefined,
+      page: req.query?.page !== undefined ? Number(req.query.page) : undefined,
+      limit: req.query?.limit !== undefined ? Number(req.query.limit) : undefined
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      success: true,
+      count: result.items.length,
+      data: result.items,
+      pagination: result.pagination,
+      summary: result.summary,
+      appliedFilters: result.appliedFilters,
+      queryTimeMs: result.queryTimeMs
+    });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to fetch daily attendance');
+  }
+});
+
 apiRouter.get('/attendance', async (req: Request, res: Response) => {
   try {
     const user = (req as any).user;
@@ -2265,10 +2319,65 @@ apiRouter.get('/attendance', async (req: Request, res: Response) => {
     if (isCustomerUser(user)) {
       return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot access attendance records.' });
     }
-    const items = await dbManager.getAttendance();
+    const hasFilterQuery = Boolean(
+      req.query?.paginated === '1' ||
+      req.query?.date !== undefined ||
+      req.query?.page !== undefined ||
+      req.query?.limit !== undefined ||
+      req.query?.employeeId !== undefined ||
+      req.query?.department !== undefined ||
+      req.query?.status !== undefined ||
+      req.query?.search !== undefined
+    );
+    if (hasFilterQuery) {
+      const result = await dbManager.getDailyAttendancePage({
+        date: typeof req.query?.date === 'string' ? req.query.date : undefined,
+        dateFrom: typeof req.query?.dateFrom === 'string' ? req.query.dateFrom : undefined,
+        dateTo: typeof req.query?.dateTo === 'string' ? req.query.dateTo : undefined,
+        employeeId: typeof req.query?.employeeId === 'string' ? req.query.employeeId : undefined,
+        department: typeof req.query?.department === 'string' ? req.query.department : undefined,
+        status: typeof req.query?.status === 'string' ? req.query.status : undefined,
+        search: typeof req.query?.search === 'string' ? req.query.search : undefined,
+        sortBy: typeof req.query?.sortBy === 'string' ? req.query.sortBy : undefined,
+        sortDir: typeof req.query?.sortDir === 'string' ? req.query.sortDir : undefined,
+        page: req.query?.page !== undefined ? Number(req.query.page) : undefined,
+        limit: req.query?.limit !== undefined ? Number(req.query.limit) : undefined
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        success: true,
+        count: result.items.length,
+        data: result.items,
+        pagination: result.pagination,
+        summary: result.summary,
+        appliedFilters: result.appliedFilters,
+        queryTimeMs: result.queryTimeMs
+      });
+    }
+    const items = await dbManager.getAttendance({ summaryOnly: req.query?.summary === '1' });
     res.json({ success: true, count: items.length, data: items });
   } catch (err: any) {
     sendApiError(res, err, 'Failed to fetch attendance');
+  }
+});
+
+apiRouter.get('/attendance/:id', async (req: Request, res: Response) => {
+  try {
+    const user = (req as any).user;
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'Authentication required. Please log in.' });
+    }
+    if (isCustomerUser(user)) {
+      return res.status(403).json({ success: false, message: 'Access denied: Customer accounts cannot access attendance records.' });
+    }
+    const record = await dbManager.getAttendanceById(req.params.id);
+    if (!record) {
+      return res.status(404).json({ success: false, message: 'Attendance record not found.' });
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, data: record });
+  } catch (err: any) {
+    sendApiError(res, err, 'Failed to fetch attendance record');
   }
 });
 
