@@ -478,7 +478,9 @@ export const SearchableBankSelect: React.FC<SearchableBankSelectProps> = ({
                   const navIdx = (includeAllOption ? 1 : 0) + idx;
                   const isSelected = b.id === value;
                   const isActive = navIdx === highlightedIndex;
-                  const isCash = String(b.accountType || '').toUpperCase() === 'CASH';
+                  const upperType = String(b.accountType || '').toUpperCase();
+                  const isCash = upperType === 'CASH';
+                  const isOd = upperType === 'OVERDRAFT' || upperType === 'OD' || upperType.includes('OVERDRAFT');
                   return (
                     <div
                       key={b.id}
@@ -504,13 +506,17 @@ export const SearchableBankSelect: React.FC<SearchableBankSelectProps> = ({
                           {isCash ? (
                             <Wallet className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
                           ) : (
-                            <Landmark className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                            <Landmark className={`w-3.5 h-3.5 shrink-0 ${isOd ? 'text-rose-600' : 'text-amber-600'}`} />
                           )}
                           <span className="text-xs font-bold text-slate-900 truncate">
                             {b.accountName}
                           </span>
-                          <span className="text-[10px] font-medium text-slate-600 bg-slate-100 px-1.5 py-0.5 rounded">
-                            {b.accountType || 'BANK'}
+                          <span
+                            className={`text-[10px] font-medium px-1.5 py-0.5 rounded ${
+                              isOd ? 'text-rose-700 bg-rose-50 border border-rose-200' : 'text-slate-600 bg-slate-100'
+                            }`}
+                          >
+                            {isOd ? 'OD · Liability' : (b.accountType || 'BANK')}
                           </span>
                           {b.isPrimary && (
                             <span className="text-[10px] font-semibold text-amber-800 bg-amber-100 px-1.5 py-0.5 rounded">
@@ -541,8 +547,11 @@ export const SearchableBankSelect: React.FC<SearchableBankSelectProps> = ({
                               {b.branch}
                             </span>
                           )}
-                          <span className="font-mono text-[10px] font-semibold text-slate-700">
-                            Bal: {formatINR(b.currentBalance)}
+                          <span className={`font-mono text-[10px] font-semibold ${isOd && b.currentBalance < 0 ? 'text-rose-700' : 'text-slate-700'}`}>
+                            Bal:{' '}
+                            {isOd
+                              ? `${formatINR(Math.abs(b.currentBalance))} ${b.currentBalance <= 0 ? 'Cr' : 'Dr'}`
+                              : formatINR(b.currentBalance)}
                           </span>
                         </div>
                       </div>

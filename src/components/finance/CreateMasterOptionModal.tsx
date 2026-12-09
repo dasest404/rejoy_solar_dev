@@ -5,6 +5,7 @@ import {
   FinanceMasterOptionGroup
 } from '../../types/solar';
 import { apiClient } from '../../services/apiClient';
+import { isOverdraftName } from './accountingUtils';
 
 interface CreateMasterOptionModalProps {
   isOpen: boolean;
@@ -63,7 +64,7 @@ export const CreateMasterOptionModal: React.FC<CreateMasterOptionModalProps> = (
   const [normalBalance, setNormalBalance] = useState<'DEBIT' | 'CREDIT'>('DEBIT');
 
   // REGISTER_TYPE metadata
-  const [baseBehavior, setBaseBehavior] = useState<'BANK' | 'CASH'>('BANK');
+  const [baseBehavior, setBaseBehavior] = useState<'BANK' | 'CASH' | 'OVERDRAFT'>('BANK');
 
   // ENTRY_TYPE metadata
   const [requiresEmployee, setRequiresEmployee] = useState(false);
@@ -114,6 +115,14 @@ export const CreateMasterOptionModal: React.FC<CreateMasterOptionModalProps> = (
     if (!codeEditedManually) {
       setCode(toSuggestedCode(val));
     }
+    if (isOverdraftName(val)) {
+      if (optionGroup === 'REGISTER_TYPE') {
+        setBaseBehavior('OVERDRAFT');
+      } else if (optionGroup === 'ACCOUNT_TYPE') {
+        setBaseGroup('LIABILITY');
+        setNormalBalance('CREDIT');
+      }
+    }
     if (errorMsg) setErrorMsg(null);
   };
 
@@ -138,11 +147,25 @@ export const CreateMasterOptionModal: React.FC<CreateMasterOptionModalProps> = (
       return;
     }
 
+    const indicatesOverdraft = isOverdraftName(trimmedLabel) || isOverdraftName(finalCode.replace(/_/g, ' '));
+
+    if (optionGroup === 'ACCOUNT_TYPE' && indicatesOverdraft && baseGroup !== 'LIABILITY') {
+      setErrorMsg('Overdraft account types must belong to Financial Statement Group "Liability" with Credit normal balance.');
+      return;
+    }
+    if (optionGroup === 'REGISTER_TYPE' && indicatesOverdraft && baseBehavior !== 'OVERDRAFT') {
+      setErrorMsg('Overdraft register types must use Register Behavior "Overdraft / OD Facility (Liabilities → Loans & Borrowings)".');
+      return;
+    }
+
     let metadata: Record<string, any> = {};
     if (optionGroup === 'ACCOUNT_TYPE') {
       metadata = { baseGroup, normalBalance };
     } else if (optionGroup === 'REGISTER_TYPE') {
-      metadata = { baseBehavior };
+      metadata =
+        baseBehavior === 'OVERDRAFT'
+          ? { baseBehavior: 'OVERDRAFT', accountGroup: 'LIABILITY', coaSubType: 'Loans & Borrowings' }
+          : { baseBehavior };
     } else if (optionGroup === 'ENTRY_TYPE') {
       metadata = { requiresEmployee, requireApproval };
     } else if (optionGroup === 'ASSET_CATEGORY') {
@@ -285,12 +308,21 @@ export const CreateMasterOptionModal: React.FC<CreateMasterOptionModalProps> = (
               </label>
               <select
                 value={baseBehavior}
-                onChange={e => setBaseBehavior(e.target.value === 'CASH' ? 'CASH' : 'BANK')}
+                onChange={e => {
+                  const val = e.target.value;
+                  setBaseBehavior(val === 'CASH' ? 'CASH' : val === 'OVERDRAFT' ? 'OVERDRAFT' : 'BANK');
+                }}
                 className="w-full px-3 py-2 border border-slate-300 rounded-xl text-sm bg-white"
               >
-                <option value="BANK">Bank / Electronic (Includes Bank, Account #, IFSC fields)</option>
-                <option value="CASH">Cash Drawer / Petty Vault (Physical cash register)</option>
+                <option value="BANK">Bank / Electronic Asset (Includes Bank, Account #, IFSC fields)</option>
+                <option value="CASH">Cash Drawer / Petty Vault Asset (Physical cash register)</option>
+                <option value="OVERDRAFT">Overdraft / OD Facility (Liabilities → Loans &amp; Borrowings)</option>
               </select>
+              {baseBehavior === 'OVERDRAFT' && (
+                <p className="mt-1.5 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5">
+                  Accounts of this type automatically classify under Liabilities → Loans &amp; Borrowings (Credit normal balance).
+                </p>
+              )}
             </div>
           )}
 

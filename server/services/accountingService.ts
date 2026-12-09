@@ -32,6 +32,7 @@ const DEFAULT_COA = [
   { id: 'acc-1500', code: '1500', name: 'Fixed Assets - Plant, Tools & Vehicles', account_type: 'ASSET', sub_type: 'Fixed Asset', is_system: 1, description: 'Capitalized tools, site vehicles, office equipment' },
   { id: 'acc-1590', code: '1590', name: 'Accumulated Depreciation', account_type: 'ASSET', sub_type: 'Contra Asset', is_system: 1, description: 'Cumulative depreciation on capitalized fixed assets' },
   { id: 'acc-2010', code: '2010', name: 'Accounts Payable (Sundry Creditors)', account_type: 'LIABILITY', sub_type: 'Current Liability', is_system: 1, description: 'Vendor bills & supplier payables' },
+  { id: 'acc-2050', code: '2050', name: 'Bank Overdraft & OD Facilities', account_type: 'LIABILITY', sub_type: 'Loans & Borrowings', is_system: 1, description: 'Bank overdraft, cash credit & working capital borrowing facilities' },
   { id: 'acc-2100', code: '2100', name: 'Output GST Payable', account_type: 'LIABILITY', sub_type: 'Tax Liability', is_system: 1, description: 'CGST/SGST/IGST collected on sales invoices' },
   { id: 'acc-2150', code: '2150', name: 'TDS Payable', account_type: 'LIABILITY', sub_type: 'Tax Liability', is_system: 1, description: 'Tax deducted at source pending government challan deposit' },
   { id: 'acc-2200', code: '2200', name: 'Payroll & Salary Payable', account_type: 'LIABILITY', sub_type: 'Current Liability', is_system: 1, description: 'Accrued monthly employee salaries & reimbursements' },
@@ -74,8 +75,9 @@ const DEFAULT_MASTER_OPTIONS: Array<{
   { id: 'mo-acc-revenue', option_group: 'ACCOUNT_TYPE', code: 'REVENUE', label: 'Revenue', metadata: { baseGroup: 'REVENUE', normalBalance: 'CREDIT' } },
   { id: 'mo-acc-expense', option_group: 'ACCOUNT_TYPE', code: 'EXPENSE', label: 'Expense', metadata: { baseGroup: 'EXPENSE', normalBalance: 'DEBIT' } },
 
-  { id: 'mo-reg-bank', option_group: 'REGISTER_TYPE', code: 'BANK', label: 'Bank Account', metadata: { baseBehavior: 'BANK' } },
-  { id: 'mo-reg-cash', option_group: 'REGISTER_TYPE', code: 'CASH', label: 'Cash Register', metadata: { baseBehavior: 'CASH' } },
+  { id: 'mo-reg-bank', option_group: 'REGISTER_TYPE', code: 'BANK', label: 'Bank Account', metadata: { baseBehavior: 'BANK', accountGroup: 'ASSET' } },
+  { id: 'mo-reg-cash', option_group: 'REGISTER_TYPE', code: 'CASH', label: 'Cash Register', metadata: { baseBehavior: 'CASH', accountGroup: 'ASSET' } },
+  { id: 'mo-reg-overdraft', option_group: 'REGISTER_TYPE', code: 'OVERDRAFT', label: 'Overdraft / OD Account', metadata: { baseBehavior: 'OVERDRAFT', accountGroup: 'LIABILITY', coaSubType: 'Loans & Borrowings' } },
 
   { id: 'mo-ent-direct', option_group: 'ENTRY_TYPE', code: 'DIRECT_EXPENSE', label: 'Direct Expense', metadata: { requiresEmployee: false, requireApproval: false } },
   { id: 'mo-ent-reimb', option_group: 'ENTRY_TYPE', code: 'REIMBURSEMENT', label: 'Employee Reimbursement', metadata: { requiresEmployee: true, requireApproval: true } },
@@ -86,6 +88,33 @@ const DEFAULT_MASTER_OPTIONS: Array<{
   { id: 'mo-ast-machinery', option_group: 'ASSET_CATEGORY', code: 'MACHINERY_PLANT', label: 'Machinery & Plant', metadata: {} },
   { id: 'mo-ast-furniture', option_group: 'ASSET_CATEGORY', code: 'OFFICE_FURNITURE_FIXTURES', label: 'Office Furniture & Fixtures', metadata: {} }
 ];
+
+const OVERDRAFT_EXPLICIT_CODES = new Set([
+  'OVERDRAFT',
+  'OD',
+  'OD_ACCOUNT',
+  'BANK_OD',
+  'BANK_OVERDRAFT',
+  'OVERDRAFT_ACCOUNT',
+  'CC_OD',
+  'OD_FACILITY'
+]);
+
+const isOverdraftTextPattern = (value: any): boolean => {
+  const s = String(value || '').trim();
+  if (!s) return false;
+  return /\b(overdraft|od\s*a\/c|od\s*account|od\s*facility|bank\s*od|cc\s*\/?\s*od|od)\b/i.test(s);
+};
+
+const isOverdraftCodePattern = (code: any, label?: any, metadata?: any): boolean => {
+  const normCode = String(code || '').trim().toUpperCase();
+  if (OVERDRAFT_EXPLICIT_CODES.has(normCode)) return true;
+  if (metadata && String(metadata.baseBehavior || '').trim().toUpperCase() === 'OVERDRAFT') return true;
+  if (metadata && String(metadata.accountGroup || '').trim().toUpperCase() === 'LIABILITY') return true;
+  if (normCode.includes('OVERDRAFT')) return true;
+  if (label && isOverdraftTextPattern(label)) return true;
+  return false;
+};
 
 const createHttpError = (message: string, statusCode = 400): Error => {
   const err: any = new Error(message);
@@ -789,8 +818,8 @@ class AccountingService {
         );
       }
     } else {
-      // Idempotently seed new mandatory system accounts on existing databases
-      for (const sysId of ['acc-1090', 'acc-2400']) {
+      // Idempotently seed mandatory system accounts on existing databases
+      for (const sysId of ['acc-1090', 'acc-2050', 'acc-2400']) {
         const def = DEFAULT_COA.find(a => a.id === sysId);
         if (!def) continue;
         const [existsRows]: any = await pool.query(
@@ -956,6 +985,11 @@ class AccountingService {
       'UPDATE `solar_expenses` SET `net_payable` = ROUND(GREATEST(0, `amount` - COALESCE(`tds_amount`, 0)), 2) WHERE `net_payable` = 0 AND `amount` > 0 AND COALESCE(`tds_amount`, 0) = 0'
     ).catch(() => {});
 
+    // Safe idempotent migration: reclassify any existing Overdraft / OD accounts from Assets -> Liabilities (Loans & Borrowings)
+    await this.migrateOverdraftAccounts(pool).catch(err => {
+      console.warn('[Accounting Migration] Overdraft reclassification notice:', err?.message || err);
+    });
+
     this.schemaReady = true;
   }
 
@@ -1061,14 +1095,28 @@ class AccountingService {
       if (!['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'].includes(baseGroup)) {
         throw createHttpError('Account classification group must be ASSET, LIABILITY, EQUITY, REVENUE, or EXPENSE.', 400);
       }
+      if ((isOverdraftCodePattern(rawCodeInput, label, rawMeta)) && baseGroup !== 'LIABILITY') {
+        throw createHttpError('Overdraft / OD account types must be classified under LIABILITY (Credit normal balance), never under ASSET.', 400);
+      }
       const defaultNormal = (baseGroup === 'ASSET' || baseGroup === 'EXPENSE') ? 'DEBIT' : 'CREDIT';
       const normalBalance = rawMeta.normalBalance === 'DEBIT' || rawMeta.normalBalance === 'CREDIT'
         ? rawMeta.normalBalance
         : defaultNormal;
+      if (isOverdraftCodePattern(rawCodeInput, label, rawMeta) && normalBalance !== 'CREDIT') {
+        throw createHttpError('Overdraft / OD accounts must have a CREDIT normal balance.', 400);
+      }
       metadata = { baseGroup, normalBalance };
     } else if (optionGroup === 'REGISTER_TYPE') {
-      const baseBehavior = String(rawMeta.baseBehavior || 'BANK').trim().toUpperCase() === 'CASH' ? 'CASH' : 'BANK';
-      metadata = { baseBehavior };
+      const rawBehav = String(rawMeta.baseBehavior || '').trim().toUpperCase();
+      const baseBehavior =
+        rawBehav === 'OVERDRAFT' || isOverdraftCodePattern(rawCodeInput, label, rawMeta)
+          ? 'OVERDRAFT'
+          : rawBehav === 'CASH'
+            ? 'CASH'
+            : 'BANK';
+      metadata = baseBehavior === 'OVERDRAFT'
+        ? { baseBehavior: 'OVERDRAFT', accountGroup: 'LIABILITY', coaSubType: 'Loans & Borrowings' }
+        : { baseBehavior, accountGroup: 'ASSET' };
     } else if (optionGroup === 'ENTRY_TYPE') {
       metadata = {
         requiresEmployee: Boolean(rawMeta.requiresEmployee),
@@ -1105,23 +1153,304 @@ class AccountingService {
   private async getRegisterBaseBehavior(
     conn: mysql.Pool | mysql.PoolConnection,
     accountType?: string
-  ): Promise<'CASH' | 'BANK'> {
+  ): Promise<'CASH' | 'BANK' | 'OVERDRAFT'> {
     const norm = String(accountType || 'BANK').trim().toUpperCase();
     if (norm === 'CASH') return 'CASH';
+    if (OVERDRAFT_EXPLICIT_CODES.has(norm) || norm.includes('OVERDRAFT')) return 'OVERDRAFT';
     if (!norm || norm === 'BANK') return 'BANK';
     try {
       const [rows]: any = await conn.query(
-        "SELECT `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE' AND `code` = ? LIMIT 1",
+        "SELECT `code`, `label`, `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE' AND `code` = ? LIMIT 1",
         [norm]
       );
-      if (rows?.[0]?.metadata_json) {
-        const meta = JSON.parse(rows[0].metadata_json);
-        if (String(meta?.baseBehavior || 'BANK').trim().toUpperCase() === 'CASH') {
+      if (rows?.[0]) {
+        const meta = rows[0].metadata_json ? JSON.parse(rows[0].metadata_json) : {};
+        const behav = String(meta?.baseBehavior || '').trim().toUpperCase();
+        if (behav === 'OVERDRAFT' || isOverdraftCodePattern(rows[0].code, rows[0].label, meta)) {
+          return 'OVERDRAFT';
+        }
+        if (behav === 'CASH') {
           return 'CASH';
         }
       }
     } catch {}
     return 'BANK';
+  }
+
+  private async resolveAccountBaseGroup(
+    conn: mysql.Pool | mysql.PoolConnection,
+    accountType: string
+  ): Promise<{ baseGroup: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE'; isDebitNormal: boolean }> {
+    const norm = String(accountType || '').trim().toUpperCase();
+    if (norm === 'ASSET' || norm === 'EXPENSE') return { baseGroup: norm, isDebitNormal: true };
+    if (norm === 'LIABILITY' || norm === 'EQUITY' || norm === 'REVENUE') return { baseGroup: norm, isDebitNormal: false };
+    try {
+      const [rows]: any = await conn.query(
+        "SELECT `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'ACCOUNT_TYPE' AND `code` = ? LIMIT 1",
+        [norm]
+      );
+      const meta = rows?.[0]?.metadata_json ? JSON.parse(rows[0].metadata_json) : {};
+      const bg = String(meta?.baseGroup || 'EXPENSE').toUpperCase();
+      const baseGroup = (['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'].includes(bg) ? bg : 'EXPENSE') as
+        | 'ASSET'
+        | 'LIABILITY'
+        | 'EQUITY'
+        | 'REVENUE'
+        | 'EXPENSE';
+      const nb = String(meta?.normalBalance || '').toUpperCase();
+      const isDebitNormal =
+        nb === 'DEBIT' || nb === 'CREDIT' ? nb === 'DEBIT' : (baseGroup === 'ASSET' || baseGroup === 'EXPENSE');
+      return { baseGroup, isDebitNormal };
+    } catch {}
+    return { baseGroup: 'EXPENSE', isDebitNormal: true };
+  }
+
+  private async allocateOverdraftCoaCode(conn: mysql.Pool | mysql.PoolConnection): Promise<string> {
+    const [rows]: any = await conn.query('SELECT `code` FROM `solar_acc_accounts`');
+    const usedCodes = new Set((rows || []).map((r: any) => String(r.code || '').trim()));
+    for (let num = 2051; num <= 2099; num++) {
+      const candidate = String(num);
+      if (!usedCodes.has(candidate)) return candidate;
+    }
+    for (let num = 2401; num <= 2999; num++) {
+      const candidate = String(num);
+      if (!usedCodes.has(candidate)) return candidate;
+    }
+    return `20${randDigits(3)}`;
+  }
+
+  private async migrateOverdraftAccounts(pool: mysql.Pool): Promise<void> {
+    let changed = false;
+
+    // 1. Upgrade any custom Overdraft REGISTER_TYPE master options to baseBehavior = 'OVERDRAFT'
+    const [regOpts]: any = await pool.query(
+      "SELECT * FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE'"
+    );
+    const odRegCodes = new Set<string>(Array.from(OVERDRAFT_EXPLICIT_CODES));
+    for (const opt of regOpts || []) {
+      let meta: any = {};
+      try {
+        if (opt.metadata_json) meta = JSON.parse(opt.metadata_json);
+      } catch {}
+      if (isOverdraftCodePattern(opt.code, opt.label, meta)) {
+        odRegCodes.add(String(opt.code || '').toUpperCase());
+        if (String(meta.baseBehavior || '').toUpperCase() !== 'OVERDRAFT' || String(meta.accountGroup || '').toUpperCase() !== 'LIABILITY') {
+          const nextMeta = { ...meta, baseBehavior: 'OVERDRAFT', accountGroup: 'LIABILITY', coaSubType: 'Loans & Borrowings' };
+          await pool.query('UPDATE `solar_acc_master_options` SET `metadata_json` = ? WHERE `id` = ?', [
+            JSON.stringify(nextMeta),
+            opt.id
+          ]);
+          changed = true;
+        }
+      }
+    }
+
+    // 2. Upgrade any custom Overdraft ACCOUNT_TYPE master options misclassified under ASSET
+    const [accOpts]: any = await pool.query(
+      "SELECT * FROM `solar_acc_master_options` WHERE `option_group` = 'ACCOUNT_TYPE'"
+    );
+    for (const opt of accOpts || []) {
+      let meta: any = {};
+      try {
+        if (opt.metadata_json) meta = JSON.parse(opt.metadata_json);
+      } catch {}
+      if (isOverdraftCodePattern(opt.code, opt.label, {}) && String(meta.baseGroup || '').toUpperCase() === 'ASSET') {
+        await pool.query('UPDATE `solar_acc_master_options` SET `metadata_json` = ? WHERE `id` = ?', [
+          JSON.stringify({ ...meta, baseGroup: 'LIABILITY', normalBalance: 'CREDIT' }),
+          opt.id
+        ]);
+        changed = true;
+      }
+    }
+
+    // 3. Reclassify existing Overdraft / OD bank accounts and their linked COA ledgers
+    const [bankRows]: any = await pool.query('SELECT * FROM `solar_acc_bank_accounts`');
+    const [coaRows]: any = await pool.query('SELECT * FROM `solar_acc_accounts`');
+    const coaById = new Map<string, any>((coaRows || []).map((c: any) => [c.id, c]));
+
+    const nonOdBanks = (bankRows || []).filter((b: any) => {
+      const code = String(b.account_type || '').toUpperCase();
+      return !odRegCodes.has(code) && !isOverdraftTextPattern(b.account_name);
+    });
+    const nonOdCoaIds = new Set<string>(nonOdBanks.map((b: any) => String(b.coa_account_id || '')).filter(Boolean));
+    const coreAssetCoaIds = new Set<string>(['acc-1010', 'acc-1020', 'acc-1090', 'acc-1100', 'acc-1150', 'acc-1200', 'acc-1500', 'acc-1590']);
+
+    const odBanks = (bankRows || []).filter((b: any) => {
+      const code = String(b.account_type || '').toUpperCase();
+      return odRegCodes.has(code) || isOverdraftTextPattern(b.account_name);
+    });
+
+    for (const b of odBanks) {
+      const curType = String(b.account_type || '').toUpperCase();
+      if (!odRegCodes.has(curType)) {
+        await pool.query("UPDATE `solar_acc_bank_accounts` SET `account_type` = 'OVERDRAFT' WHERE `id` = ?", [b.id]);
+        changed = true;
+      }
+
+      const currentCoaId = String(b.coa_account_id || '').trim();
+      const linkedCoa = currentCoaId ? coaById.get(currentCoaId) : null;
+      const isSharedOrMissingAssetCoa =
+        !linkedCoa ||
+        coreAssetCoaIds.has(currentCoaId) ||
+        nonOdCoaIds.has(currentCoaId);
+
+      if (isSharedOrMissingAssetCoa) {
+        const cleanSuffix = String(b.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+        const dedicatedCoaId = `acc-od-${cleanSuffix}`.slice(0, 64);
+        let existingDedicated = coaById.get(dedicatedCoaId);
+        if (!existingDedicated) {
+          const newCode = await this.allocateOverdraftCoaCode(pool);
+          const coaName = String(b.account_name || 'Overdraft Account').trim();
+          const openingLiability = round2(-Number(b.opening_balance || 0));
+          const currentLiability = round2(-Number(b.current_balance || 0));
+          await pool.query(
+            `INSERT INTO \`solar_acc_accounts\` (\`id\`, \`code\`, \`name\`, \`account_type\`, \`sub_type\`, \`description\`, \`opening_balance\`, \`current_balance\`, \`is_system\`, \`is_active\`)
+             VALUES (?, ?, ?, 'LIABILITY', 'Loans & Borrowings', ?, ?, ?, 0, ?)`,
+            [
+              dedicatedCoaId,
+              newCode,
+              coaName,
+              `Auto-migrated Overdraft / OD borrowing ledger for ${coaName}`,
+              openingLiability,
+              currentLiability,
+              b.is_active === 0 ? 0 : 1
+            ]
+          );
+          existingDedicated = { id: dedicatedCoaId, code: newCode, name: coaName, account_type: 'LIABILITY', sub_type: 'Loans & Borrowings' };
+          coaById.set(dedicatedCoaId, existingDedicated);
+          changed = true;
+        }
+
+        if (currentCoaId !== dedicatedCoaId) {
+          await pool.query('UPDATE `solar_acc_bank_accounts` SET `coa_account_id` = ? WHERE `id` = ?', [
+            dedicatedCoaId,
+            b.id
+          ]);
+          changed = true;
+        }
+
+        // Safely move historical journal lines belonging to this OD bank register off the shared Asset COA onto its Liability COA
+        if (currentCoaId) {
+          const [directMoveRes]: any = await pool.query(
+            `UPDATE \`solar_acc_journal_lines\`
+             SET \`account_id\` = ?, \`account_code\` = ?, \`account_name\` = ?
+             WHERE \`account_id\` = ? AND \`bank_account_id\` = ?`,
+            [dedicatedCoaId, existingDedicated.code, existingDedicated.name, currentCoaId, b.id]
+          );
+          if (Number(directMoveRes?.affectedRows || 0) > 0) changed = true;
+
+          // Backfill & move legacy journal lines linked by source record tables where bank_account_id was blank
+          const sourceQueries: Array<[string, string, string]> = [
+            ['CUSTOMER_RECEIPT', 'solar_payments', 'bank_account_id'],
+            ['VENDOR_PAYMENT', 'solar_acc_vendor_payments', 'bank_account_id'],
+            ['VENDOR_SALES_RECEIPT', 'solar_vendor_sales_payments', 'bank_account_id'],
+            ['EXPENSE_PAYMENT', 'solar_expenses', 'bank_account_id'],
+            ['ASSET_PURCHASE', 'solar_acc_fixed_assets', 'payment_bank_account_id'],
+            ['SALES_RETURN_REFUND', 'solar_sales_returns', 'bank_account_id'],
+            ['PURCHASE_RETURN_REFUND', 'solar_purchase_returns', 'bank_account_id'],
+            ['SUSPENSE_TRANSFER', 'solar_acc_suspense_transfers', 'bank_account_id']
+          ];
+          const jeIdsToMove = new Set<string>();
+          for (const [refType, tbl, col] of sourceQueries) {
+            const [sRows]: any = await pool.query(
+              `SELECT je.\`id\` FROM \`solar_acc_journal_entries\` je
+               INNER JOIN \`${tbl}\` src ON src.\`id\` = je.\`reference_id\`
+               WHERE je.\`reference_type\` = ? AND src.\`${col}\` = ?`,
+              [refType, b.id]
+            ).catch(() => [[]]);
+            for (const r of sRows || []) {
+              if (r.id) jeIdsToMove.add(String(r.id));
+            }
+          }
+          if (jeIdsToMove.size > 0) {
+            const idList = Array.from(jeIdsToMove);
+            const placeholders = idList.map(() => '?').join(', ');
+            const [legacyRes]: any = await pool.query(
+              `UPDATE \`solar_acc_journal_lines\`
+               SET \`account_id\` = ?, \`account_code\` = ?, \`account_name\` = ?, \`bank_account_id\` = ?
+               WHERE \`account_id\` = ? AND \`journal_id\` IN (${placeholders}) AND (\`bank_account_id\` IS NULL OR \`bank_account_id\` = '')`,
+              [dedicatedCoaId, existingDedicated.code, existingDedicated.name, b.id, currentCoaId, ...idList]
+            );
+            if (Number(legacyRes?.affectedRows || 0) > 0) changed = true;
+          }
+
+          // Contra transfers referencing this OD bank without bank_account_id on lines
+          const [trRows]: any = await pool.query(
+            'SELECT `id`, `from_account_id`, `to_account_id` FROM `solar_acc_bank_transfers` WHERE `from_account_id` = ? OR `to_account_id` = ?',
+            [b.id, b.id]
+          ).catch(() => [[]]);
+          for (const tr of trRows || []) {
+            if (tr.to_account_id === b.id) {
+              const [r1]: any = await pool.query(
+                `UPDATE \`solar_acc_journal_lines\` l
+                 INNER JOIN \`solar_acc_journal_entries\` je ON je.\`id\` = l.\`journal_id\`
+                 SET l.\`account_id\` = ?, l.\`account_code\` = ?, l.\`account_name\` = ?, l.\`bank_account_id\` = ?
+                 WHERE je.\`reference_type\` = 'CONTRA_TRANSFER' AND je.\`reference_id\` = ? AND l.\`account_id\` = ? AND l.\`debit\` > 0 AND (l.\`bank_account_id\` IS NULL OR l.\`bank_account_id\` = '')`,
+                [dedicatedCoaId, existingDedicated.code, existingDedicated.name, b.id, tr.id, currentCoaId]
+              ).catch(() => [{}]);
+              if (Number(r1?.affectedRows || 0) > 0) changed = true;
+            }
+            if (tr.from_account_id === b.id) {
+              const [r2]: any = await pool.query(
+                `UPDATE \`solar_acc_journal_lines\` l
+                 INNER JOIN \`solar_acc_journal_entries\` je ON je.\`id\` = l.\`journal_id\`
+                 SET l.\`account_id\` = ?, l.\`account_code\` = ?, l.\`account_name\` = ?, l.\`bank_account_id\` = ?
+                 WHERE je.\`reference_type\` = 'CONTRA_TRANSFER' AND je.\`reference_id\` = ? AND l.\`account_id\` = ? AND l.\`credit\` > 0 AND (l.\`bank_account_id\` IS NULL OR l.\`bank_account_id\` = '')`,
+                [dedicatedCoaId, existingDedicated.code, existingDedicated.name, b.id, tr.id, currentCoaId]
+              ).catch(() => [{}]);
+              if (Number(r2?.affectedRows || 0) > 0) changed = true;
+            }
+          }
+        }
+      } else if (linkedCoa) {
+        // Dedicated existing COA row — reclassify in place preserving ID, code, and journal lines
+        const cls = await this.resolveAccountBaseGroup(pool, linkedCoa.account_type);
+        const needsSubType = String(linkedCoa.sub_type || '').toLowerCase() !== 'loans & borrowings';
+        if (cls.baseGroup !== 'LIABILITY' || needsSubType) {
+          const nextOb = cls.isDebitNormal
+            ? round2(-Number(linkedCoa.opening_balance || 0))
+            : round2(Number(linkedCoa.opening_balance || 0));
+          await pool.query(
+            "UPDATE `solar_acc_accounts` SET `account_type` = 'LIABILITY', `sub_type` = 'Loans & Borrowings', `opening_balance` = ? WHERE `id` = ?",
+            [nextOb, linkedCoa.id]
+          );
+          linkedCoa.account_type = 'LIABILITY';
+          linkedCoa.sub_type = 'Loans & Borrowings';
+          changed = true;
+        }
+      }
+    }
+
+    // 4. Reclassify any standalone non-system Overdraft-named COA ledgers sitting under ASSET
+    const [refreshedCoaRows]: any = await pool.query('SELECT * FROM `solar_acc_accounts` WHERE `is_system` = 0');
+    for (const c of refreshedCoaRows || []) {
+      if (coreAssetCoaIds.has(c.id)) continue;
+      if (!isOverdraftTextPattern(c.name) && !OVERDRAFT_EXPLICIT_CODES.has(String(c.account_type || '').toUpperCase())) continue;
+      const cls = await this.resolveAccountBaseGroup(pool, c.account_type);
+      if (cls.baseGroup === 'ASSET') {
+        const nextOb = cls.isDebitNormal
+          ? round2(-Number(c.opening_balance || 0))
+          : round2(Number(c.opening_balance || 0));
+        await pool.query(
+          "UPDATE `solar_acc_accounts` SET `account_type` = 'LIABILITY', `sub_type` = 'Loans & Borrowings', `opening_balance` = ? WHERE `id` = ?",
+          [nextOb, c.id]
+        );
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      await this.recalculateAccountBalances(pool);
+      await this.logAudit(
+        pool,
+        { id: 'system', name: 'System Migration', role: 'Admin' },
+        'ACCOUNTS',
+        'MIGRATE_OVERDRAFT_CLASSIFICATION',
+        'acc-2050',
+        'OVERDRAFT',
+        'Automatically reclassified Overdraft / OD accounts from Assets to Liabilities (Loans & Borrowings)'
+      ).catch(() => {});
+    }
   }
 
   private mapCreditorRow(r: any): any {
@@ -2480,6 +2809,38 @@ class AccountingService {
       throw createHttpError(`Account code "${code}" is already in use.`, 409);
     }
 
+    // Enforce Overdraft classification: never allow Overdraft / OD accounts under ASSET or non-LIABILITY groups
+    const resolvedClass = await this.resolveAccountBaseGroup(pool, accountType);
+    const [linkedBankRows]: any = await pool.query(
+      'SELECT `id`, `account_name`, `account_type` FROM `solar_acc_bank_accounts` WHERE `coa_account_id` = ?',
+      [id]
+    );
+    let linkedToOverdraftBank = false;
+    for (const lb of linkedBankRows || []) {
+      if ((await this.getRegisterBaseBehavior(pool, lb.account_type)) === 'OVERDRAFT') {
+        linkedToOverdraftBank = true;
+        break;
+      }
+    }
+    const isOdAccount =
+      id === 'acc-2050' ||
+      linkedToOverdraftBank ||
+      isOverdraftTextPattern(name) ||
+      isOverdraftCodePattern(accountType);
+
+    if (isOdAccount && resolvedClass.baseGroup !== 'LIABILITY') {
+      throw createHttpError(
+        'Overdraft / OD accounts must be classified under Liabilities → Loans & Borrowings (Credit normal balance) and cannot be saved under Assets.',
+        400
+      );
+    }
+    const normalizedSubType =
+      isOdAccount && !String(data.subType || '').trim()
+        ? 'Loans & Borrowings'
+        : isOdAccount && ['bank', 'cash', 'current asset', 'fixed asset'].includes(String(data.subType || '').trim().toLowerCase())
+          ? 'Loans & Borrowings'
+          : String(data.subType || '');
+
     const opening = round2(data.openingBalance || 0);
     await pool.query(
       `INSERT INTO \`solar_acc_accounts\` (\`id\`, \`code\`, \`name\`, \`account_type\`, \`sub_type\`, \`parent_id\`, \`description\`, \`opening_balance\`, \`current_balance\`, \`is_system\`, \`is_active\`)
@@ -2498,7 +2859,7 @@ class AccountingService {
         code,
         name,
         accountType,
-        data.subType || '',
+        normalizedSubType,
         data.parentId || null,
         data.description || '',
         opening,
@@ -3476,16 +3837,21 @@ class AccountingService {
     await this.ensureAccountingSchema(pool);
     const id = data.id || `bank-${Date.now()}-${randHex(3)}`;
     const accountName = String(data.accountName || '').trim();
-    if (!accountName) throw new Error('Account name is required.');
+    if (!accountName) throw createHttpError('Account name is required.', 400);
 
     const opening = round2(data.openingBalance || 0);
     const rawRegType = String(data.accountType || 'BANK').trim().toUpperCase();
     let accountType = rawRegType || 'BANK';
-    let baseBehavior: 'CASH' | 'BANK' = accountType === 'CASH' ? 'CASH' : 'BANK';
+    let baseBehavior: 'CASH' | 'BANK' | 'OVERDRAFT' =
+      accountType === 'CASH'
+        ? 'CASH'
+        : isOverdraftCodePattern(accountType)
+          ? 'OVERDRAFT'
+          : 'BANK';
 
-    if (accountType !== 'CASH' && accountType !== 'BANK') {
+    if (accountType !== 'CASH' && accountType !== 'BANK' && accountType !== 'OVERDRAFT') {
       const [regOptRows]: any = await pool.query(
-        "SELECT `code`, `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE' AND `code` = ? AND `is_active` = 1 LIMIT 1",
+        "SELECT `code`, `label`, `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE' AND `code` = ? AND `is_active` = 1 LIMIT 1",
         [accountType]
       );
       if (!regOptRows?.length) {
@@ -3493,11 +3859,24 @@ class AccountingService {
       }
       try {
         const meta = regOptRows[0].metadata_json ? JSON.parse(regOptRows[0].metadata_json) : {};
-        baseBehavior = String(meta.baseBehavior || 'BANK').toUpperCase() === 'CASH' ? 'CASH' : 'BANK';
+        const behav = String(meta.baseBehavior || '').trim().toUpperCase();
+        if (behav === 'OVERDRAFT' || isOverdraftCodePattern(regOptRows[0].code, regOptRows[0].label, meta)) {
+          baseBehavior = 'OVERDRAFT';
+        } else if (behav === 'CASH') {
+          baseBehavior = 'CASH';
+        } else {
+          baseBehavior = 'BANK';
+        }
       } catch {}
     }
 
-    let coaAccountId = data.coaAccountId || (baseBehavior === 'CASH' ? 'acc-1010' : 'acc-1020');
+    // Prevent saving Overdraft-named accounts as Asset Bank/Cash registers
+    if (baseBehavior !== 'OVERDRAFT' && isOverdraftTextPattern(accountName)) {
+      throw createHttpError(
+        'Overdraft / OD accounts must use Register Type "Overdraft / OD Account" so they are classified under Liabilities → Loans & Borrowings, not Assets.',
+        400
+      );
+    }
 
     const [existingRows]: any = await pool.query('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1', [id]);
     const existing = existingRows?.[0];
@@ -3505,20 +3884,50 @@ class AccountingService {
       ? round2(Number(existing.current_balance || 0) + (opening - round2(Number(existing.opening_balance || 0))))
       : opening;
 
-    if (!existing && data.createCoaLedger) {
-      const code = `10${randDigits(2)}`;
-      const coaId = `acc-${code}-${Date.now()}`;
+    let coaAccountId = String(data.coaAccountId || '').trim();
+    if (!coaAccountId) {
+      coaAccountId =
+        baseBehavior === 'OVERDRAFT'
+          ? 'acc-2050'
+          : baseBehavior === 'CASH'
+            ? 'acc-1010'
+            : 'acc-1020';
+    }
+
+    if (data.createCoaLedger && (!existing || (baseBehavior === 'OVERDRAFT' && (coaAccountId === 'acc-1020' || coaAccountId === 'acc-1010')))) {
+      const code = baseBehavior === 'OVERDRAFT' ? await this.allocateOverdraftCoaCode(pool) : `10${randDigits(2)}`;
+      const coaId = baseBehavior === 'OVERDRAFT' ? `acc-od-${code}-${Date.now()}` : `acc-${code}-${Date.now()}`;
       await this.saveAccount(pool, {
         id: coaId,
         code,
         name: accountName,
-        accountType: 'ASSET',
-        subType: baseBehavior === 'CASH' ? 'Cash' : 'Bank',
-        openingBalance: opening,
+        accountType: baseBehavior === 'OVERDRAFT' ? 'LIABILITY' : 'ASSET',
+        subType: baseBehavior === 'OVERDRAFT' ? 'Loans & Borrowings' : (baseBehavior === 'CASH' ? 'Cash' : 'Bank'),
+        openingBalance: baseBehavior === 'OVERDRAFT' ? round2(-opening) : opening,
         isSystem: false,
         isActive: true
       }, actor);
       coaAccountId = coaId;
+    } else {
+      const [coaRows]: any = await pool.query('SELECT `id`, `account_type`, `sub_type` FROM `solar_acc_accounts` WHERE `id` = ? LIMIT 1', [coaAccountId]);
+      const linkedCoa = coaRows?.[0];
+      if (!linkedCoa) {
+        throw createHttpError('Selected Chart of Accounts ledger was not found.', 400);
+      }
+      const cls = await this.resolveAccountBaseGroup(pool, linkedCoa.account_type);
+      if (baseBehavior === 'OVERDRAFT') {
+        if (coaAccountId === 'acc-1010' || coaAccountId === 'acc-1020' || cls.baseGroup !== 'LIABILITY') {
+          throw createHttpError(
+            'Overdraft / OD accounts cannot be linked to Asset or Cash/Bank ledgers. Assign a Liabilities → Loans & Borrowings ledger.',
+            400
+          );
+        }
+      } else if (cls.baseGroup === 'LIABILITY') {
+        throw createHttpError(
+          'Standard Cash and Bank Asset registers cannot be linked to a Liability ledger. Use Overdraft / OD Account type for borrowing facilities.',
+          400
+        );
+      }
     }
 
     if (data.isPrimary) {
@@ -3542,7 +3951,7 @@ class AccountingService {
       ]
     );
     await this.logAudit(pool, actor, 'CASH_BANK', existing ? 'UPDATE_BANK_ACCOUNT' : 'CREATE_BANK_ACCOUNT', id, accountName, `Saved ${accountType} account: ${accountName}`);
-    return { id, accountName, currentBalance };
+    return { id, accountName, coaAccountId, accountType, currentBalance };
   }
 
   public async deleteBankAccount(pool: mysql.Pool, id: string, actor: any): Promise<void> {
@@ -3598,10 +4007,10 @@ class AccountingService {
       const id = `xfer-${Date.now()}-${randHex(3)}`;
       const transferNumber = `TRF-${transferDate.slice(0, 4)}-${randDigits(4)}`;
 
-      const fromIsCash = (await this.getRegisterBaseBehavior(conn, fromAcc.account_type)) === 'CASH';
-      const toIsCash = (await this.getRegisterBaseBehavior(conn, toAcc.account_type)) === 'CASH';
-      const fromCoa = fromAcc.coa_account_id || (fromIsCash ? 'acc-1010' : 'acc-1020');
-      const toCoa = toAcc.coa_account_id || (toIsCash ? 'acc-1010' : 'acc-1020');
+      const fromBehavior = await this.getRegisterBaseBehavior(conn, fromAcc.account_type);
+      const toBehavior = await this.getRegisterBaseBehavior(conn, toAcc.account_type);
+      const fromCoa = fromAcc.coa_account_id || (fromBehavior === 'CASH' ? 'acc-1010' : fromBehavior === 'OVERDRAFT' ? 'acc-2050' : 'acc-1020');
+      const toCoa = toAcc.coa_account_id || (toBehavior === 'CASH' ? 'acc-1010' : toBehavior === 'OVERDRAFT' ? 'acc-2050' : 'acc-1020');
 
       const journalEntryId = await this.insertAndPostJournalTx(
         conn,
@@ -5888,8 +6297,9 @@ class AccountingService {
     if (bank.is_active === 0) {
       throw new Error(`Cash/Bank account "${bank.account_name}" is inactive.`);
     }
-    const isCash = (await this.getRegisterBaseBehavior(conn, bank.account_type)) === 'CASH' || String(paymentMode || '').toLowerCase().includes('cash');
-    const coaId = bank.coa_account_id || (isCash ? (settings.default_cash_account_id || 'acc-1010') : (settings.default_bank_account_id || 'acc-1020'));
+    const behav = await this.getRegisterBaseBehavior(conn, bank.account_type);
+    const isCash = behav === 'CASH' || (behav !== 'OVERDRAFT' && String(paymentMode || '').toLowerCase().includes('cash'));
+    const coaId = bank.coa_account_id || (isCash ? (settings.default_cash_account_id || 'acc-1010') : behav === 'OVERDRAFT' ? 'acc-2050' : (settings.default_bank_account_id || 'acc-1020'));
     return { bank, coaId };
   }
 
@@ -5898,8 +6308,8 @@ class AccountingService {
     const b = rows?.[0];
     if (!b) return settings.default_bank_account_id || 'acc-1020';
     if (b.coa_account_id) return b.coa_account_id;
-    const isCash = (await this.getRegisterBaseBehavior(conn, b.account_type)) === 'CASH';
-    return isCash ? (settings.default_cash_account_id || 'acc-1010') : (settings.default_bank_account_id || 'acc-1020');
+    const behav = await this.getRegisterBaseBehavior(conn, b.account_type);
+    return behav === 'CASH' ? (settings.default_cash_account_id || 'acc-1010') : behav === 'OVERDRAFT' ? 'acc-2050' : (settings.default_bank_account_id || 'acc-1020');
   }
 
   private async ensureSalesInvoiceJournalTx(conn: mysql.PoolConnection, inv: any, settings: any, actor: any): Promise<string | null> {

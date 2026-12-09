@@ -117,8 +117,9 @@ function accGetDefaultMasterOptionsPhp() {
         ['id' => 'mo-acc-equity', 'option_group' => 'ACCOUNT_TYPE', 'code' => 'EQUITY', 'label' => 'Equity', 'metadata' => ['baseGroup' => 'EQUITY', 'normalBalance' => 'CREDIT']],
         ['id' => 'mo-acc-revenue', 'option_group' => 'ACCOUNT_TYPE', 'code' => 'REVENUE', 'label' => 'Revenue', 'metadata' => ['baseGroup' => 'REVENUE', 'normalBalance' => 'CREDIT']],
         ['id' => 'mo-acc-expense', 'option_group' => 'ACCOUNT_TYPE', 'code' => 'EXPENSE', 'label' => 'Expense', 'metadata' => ['baseGroup' => 'EXPENSE', 'normalBalance' => 'DEBIT']],
-        ['id' => 'mo-reg-bank', 'option_group' => 'REGISTER_TYPE', 'code' => 'BANK', 'label' => 'Bank Account', 'metadata' => ['baseBehavior' => 'BANK']],
-        ['id' => 'mo-reg-cash', 'option_group' => 'REGISTER_TYPE', 'code' => 'CASH', 'label' => 'Cash Register', 'metadata' => ['baseBehavior' => 'CASH']],
+        ['id' => 'mo-reg-bank', 'option_group' => 'REGISTER_TYPE', 'code' => 'BANK', 'label' => 'Bank Account', 'metadata' => ['baseBehavior' => 'BANK', 'accountGroup' => 'ASSET']],
+        ['id' => 'mo-reg-cash', 'option_group' => 'REGISTER_TYPE', 'code' => 'CASH', 'label' => 'Cash Register', 'metadata' => ['baseBehavior' => 'CASH', 'accountGroup' => 'ASSET']],
+        ['id' => 'mo-reg-overdraft', 'option_group' => 'REGISTER_TYPE', 'code' => 'OVERDRAFT', 'label' => 'Overdraft / OD Account', 'metadata' => ['baseBehavior' => 'OVERDRAFT', 'accountGroup' => 'LIABILITY', 'coaSubType' => 'Loans & Borrowings']],
         ['id' => 'mo-ent-direct', 'option_group' => 'ENTRY_TYPE', 'code' => 'DIRECT_EXPENSE', 'label' => 'Direct Expense', 'metadata' => ['requiresEmployee' => false, 'requireApproval' => false]],
         ['id' => 'mo-ent-reimb', 'option_group' => 'ENTRY_TYPE', 'code' => 'REIMBURSEMENT', 'label' => 'Employee Reimbursement', 'metadata' => ['requiresEmployee' => true, 'requireApproval' => true]],
         ['id' => 'mo-ast-tools', 'option_group' => 'ASSET_CATEGORY', 'code' => 'TOOLS_TESTING_EQUIPMENT', 'label' => 'Tools & Testing Equipment', 'metadata' => new stdClass()],
@@ -127,6 +128,26 @@ function accGetDefaultMasterOptionsPhp() {
         ['id' => 'mo-ast-machinery', 'option_group' => 'ASSET_CATEGORY', 'code' => 'MACHINERY_PLANT', 'label' => 'Machinery & Plant', 'metadata' => new stdClass()],
         ['id' => 'mo-ast-furniture', 'option_group' => 'ASSET_CATEGORY', 'code' => 'OFFICE_FURNITURE_FIXTURES', 'label' => 'Office Furniture & Fixtures', 'metadata' => new stdClass()],
     ];
+}
+
+function accGetOverdraftExplicitCodesPhp() {
+    return ['OVERDRAFT', 'OD', 'OD_ACCOUNT', 'BANK_OD', 'BANK_OVERDRAFT', 'OVERDRAFT_ACCOUNT', 'CC_OD', 'OD_FACILITY'];
+}
+
+function accIsOverdraftTextPatternPhp($value) {
+    $s = trim((string)($value ?? ''));
+    if ($s === '') return false;
+    return preg_match('/\b(overdraft|od\s*a\/c|od\s*account|od\s*facility|bank\s*od|cc\s*\/?\s*od|od)\b/i', $s) === 1;
+}
+
+function accIsOverdraftCodePatternPhp($code, $label = '', $metadata = []) {
+    $normCode = strtoupper(trim((string)($code ?? '')));
+    if (in_array($normCode, accGetOverdraftExplicitCodesPhp(), true)) return true;
+    if (is_array($metadata) && strtoupper(trim((string)($metadata['baseBehavior'] ?? ''))) === 'OVERDRAFT') return true;
+    if (is_array($metadata) && strtoupper(trim((string)($metadata['accountGroup'] ?? ''))) === 'LIABILITY') return true;
+    if ($normCode !== '' && strpos($normCode, 'OVERDRAFT') !== false) return true;
+    if ($label !== '' && accIsOverdraftTextPatternPhp($label)) return true;
+    return false;
 }
 
 function accMapMasterOptionRowPhp($r) {
@@ -223,13 +244,24 @@ function accCreateMasterOptionPhp($pdo, $data, $actor) {
         if (!in_array($baseGroup, ['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'], true)) {
             throw new Exception('Account classification group must be ASSET, LIABILITY, EQUITY, REVENUE, or EXPENSE.', 400);
         }
+        if (accIsOverdraftCodePatternPhp($rawCodeInput, $label, $rawMeta) && $baseGroup !== 'LIABILITY') {
+            throw new Exception('Overdraft / OD account types must be classified under LIABILITY (Credit normal balance), never under ASSET.', 400);
+        }
         $defaultNormal = ($baseGroup === 'ASSET' || $baseGroup === 'EXPENSE') ? 'DEBIT' : 'CREDIT';
         $reqNorm = strtoupper(trim((string)($rawMeta['normalBalance'] ?? '')));
         $normalBalance = ($reqNorm === 'DEBIT' || $reqNorm === 'CREDIT') ? $reqNorm : $defaultNormal;
+        if (accIsOverdraftCodePatternPhp($rawCodeInput, $label, $rawMeta) && $normalBalance !== 'CREDIT') {
+            throw new Exception('Overdraft / OD accounts must have a CREDIT normal balance.', 400);
+        }
         $metadata = ['baseGroup' => $baseGroup, 'normalBalance' => $normalBalance];
     } elseif ($optionGroup === 'REGISTER_TYPE') {
-        $baseBehavior = (strtoupper(trim((string)($rawMeta['baseBehavior'] ?? 'BANK'))) === 'CASH') ? 'CASH' : 'BANK';
-        $metadata = ['baseBehavior' => $baseBehavior];
+        $rawBehav = strtoupper(trim((string)($rawMeta['baseBehavior'] ?? '')));
+        if ($rawBehav === 'OVERDRAFT' || accIsOverdraftCodePatternPhp($rawCodeInput, $label, $rawMeta)) {
+            $metadata = ['baseBehavior' => 'OVERDRAFT', 'accountGroup' => 'LIABILITY', 'coaSubType' => 'Loans & Borrowings'];
+        } else {
+            $baseBehavior = ($rawBehav === 'CASH') ? 'CASH' : 'BANK';
+            $metadata = ['baseBehavior' => $baseBehavior, 'accountGroup' => 'ASSET'];
+        }
     } elseif ($optionGroup === 'ENTRY_TYPE') {
         $metadata = [
             'requiresEmployee' => !empty($rawMeta['requiresEmployee']),
@@ -265,19 +297,235 @@ function accCreateMasterOptionPhp($pdo, $data, $actor) {
 function accGetRegisterBaseBehaviorPhp($pdo, $accountType) {
     $norm = strtoupper(trim((string)($accountType ?? 'BANK')));
     if ($norm === 'CASH') return 'CASH';
+    if (in_array($norm, accGetOverdraftExplicitCodesPhp(), true) || strpos($norm, 'OVERDRAFT') !== false) return 'OVERDRAFT';
     if ($norm === 'BANK' || $norm === '') return 'BANK';
     try {
-        $stmt = $pdo->prepare("SELECT `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE' AND `code` = ? LIMIT 1");
+        $stmt = $pdo->prepare("SELECT `code`, `label`, `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE' AND `code` = ? LIMIT 1");
         $stmt->execute([$norm]);
         $row = $stmt->fetch(PDO::FETCH_ASSOC);
-        if ($row && !empty($row['metadata_json'])) {
-            $meta = json_decode((string)$row['metadata_json'], true);
-            if (is_array($meta) && strtoupper(trim((string)($meta['baseBehavior'] ?? 'BANK'))) === 'CASH') {
+        if ($row) {
+            $meta = !empty($row['metadata_json']) ? json_decode((string)$row['metadata_json'], true) : [];
+            if (!is_array($meta)) $meta = [];
+            $behav = strtoupper(trim((string)($meta['baseBehavior'] ?? 'BANK')));
+            if ($behav === 'OVERDRAFT' || accIsOverdraftCodePatternPhp($row['code'] ?? '', $row['label'] ?? '', $meta)) {
+                return 'OVERDRAFT';
+            }
+            if ($behav === 'CASH') {
                 return 'CASH';
             }
         }
     } catch (Exception $e) {}
     return 'BANK';
+}
+
+function accResolveAccountBaseGroupPhp($pdo, $accountType) {
+    $norm = strtoupper(trim((string)($accountType ?? '')));
+    if ($norm === 'ASSET' || $norm === 'EXPENSE') return ['baseGroup' => $norm, 'isDebitNormal' => true];
+    if ($norm === 'LIABILITY' || $norm === 'EQUITY' || $norm === 'REVENUE') return ['baseGroup' => $norm, 'isDebitNormal' => false];
+    try {
+        $stmt = $pdo->prepare("SELECT `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'ACCOUNT_TYPE' AND `code` = ? LIMIT 1");
+        $stmt->execute([$norm]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        $meta = (!empty($row['metadata_json'])) ? json_decode((string)$row['metadata_json'], true) : [];
+        if (!is_array($meta)) $meta = [];
+        $bg = strtoupper(trim((string)($meta['baseGroup'] ?? 'EXPENSE')));
+        if (!in_array($bg, ['ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE'], true)) $bg = 'EXPENSE';
+        $nb = strtoupper(trim((string)($meta['normalBalance'] ?? '')));
+        $isDr = ($nb === 'DEBIT' || $nb === 'CREDIT') ? ($nb === 'DEBIT') : ($bg === 'ASSET' || $bg === 'EXPENSE');
+        return ['baseGroup' => $bg, 'isDebitNormal' => $isDr];
+    } catch (Exception $e) {}
+    return ['baseGroup' => 'EXPENSE', 'isDebitNormal' => true];
+}
+
+function accAllocateOverdraftCoaCodePhp($pdo) {
+    $rows = $pdo->query('SELECT `code` FROM `solar_acc_accounts`')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $used = [];
+    foreach ($rows as $r) {
+        $c = trim((string)($r['code'] ?? ''));
+        if ($c !== '') $used[$c] = true;
+    }
+    for ($n = 2051; $n <= 2099; $n++) {
+        $cand = (string)$n;
+        if (!isset($used[$cand])) return $cand;
+    }
+    for ($n = 2401; $n <= 2999; $n++) {
+        $cand = (string)$n;
+        if (!isset($used[$cand])) return $cand;
+    }
+    return '20' . accRandDigits(3);
+}
+
+function accMigrateOverdraftAccountsPhp($pdo) {
+    $changed = false;
+
+    $regOpts = $pdo->query("SELECT * FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE'")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $odRegCodes = [];
+    foreach (accGetOverdraftExplicitCodesPhp() as $ec) $odRegCodes[$ec] = true;
+
+    $updMo = $pdo->prepare('UPDATE `solar_acc_master_options` SET `metadata_json` = ? WHERE `id` = ?');
+    foreach ($regOpts as $opt) {
+        $meta = !empty($opt['metadata_json']) ? json_decode((string)$opt['metadata_json'], true) : [];
+        if (!is_array($meta)) $meta = [];
+        if (accIsOverdraftCodePatternPhp($opt['code'] ?? '', $opt['label'] ?? '', $meta)) {
+            $odRegCodes[strtoupper(trim((string)($opt['code'] ?? '')))] = true;
+            if (strtoupper((string)($meta['baseBehavior'] ?? '')) !== 'OVERDRAFT' || strtoupper((string)($meta['accountGroup'] ?? '')) !== 'LIABILITY') {
+                $nextMeta = array_merge($meta, ['baseBehavior' => 'OVERDRAFT', 'accountGroup' => 'LIABILITY', 'coaSubType' => 'Loans & Borrowings']);
+                $updMo->execute([json_encode($nextMeta), $opt['id']]);
+                $changed = true;
+            }
+        }
+    }
+
+    $accOpts = $pdo->query("SELECT * FROM `solar_acc_master_options` WHERE `option_group` = 'ACCOUNT_TYPE'")->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    foreach ($accOpts as $opt) {
+        $meta = !empty($opt['metadata_json']) ? json_decode((string)$opt['metadata_json'], true) : [];
+        if (!is_array($meta)) $meta = [];
+        if (accIsOverdraftCodePatternPhp($opt['code'] ?? '', $opt['label'] ?? '', []) && strtoupper((string)($meta['baseGroup'] ?? '')) === 'ASSET') {
+            $nextMeta = array_merge($meta, ['baseGroup' => 'LIABILITY', 'normalBalance' => 'CREDIT']);
+            $updMo->execute([json_encode($nextMeta), $opt['id']]);
+            $changed = true;
+        }
+    }
+
+    $bankRows = $pdo->query('SELECT * FROM `solar_acc_bank_accounts`')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $coaRows = $pdo->query('SELECT * FROM `solar_acc_accounts`')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    $coaById = [];
+    foreach ($coaRows as $c) $coaById[$c['id']] = $c;
+
+    $nonOdCoaIds = [];
+    $odBanks = [];
+    foreach ($bankRows as $b) {
+        $code = strtoupper(trim((string)($b['account_type'] ?? '')));
+        if (isset($odRegCodes[$code]) || accIsOverdraftTextPatternPhp($b['account_name'] ?? '')) {
+            $odBanks[] = $b;
+        } elseif (!empty($b['coa_account_id'])) {
+            $nonOdCoaIds[$b['coa_account_id']] = true;
+        }
+    }
+    $coreAssetCoaIds = ['acc-1010' => true, 'acc-1020' => true, 'acc-1090' => true, 'acc-1100' => true, 'acc-1150' => true, 'acc-1200' => true, 'acc-1500' => true, 'acc-1590' => true];
+
+    foreach ($odBanks as $b) {
+        $curType = strtoupper(trim((string)($b['account_type'] ?? '')));
+        if (!isset($odRegCodes[$curType])) {
+            $pdo->prepare("UPDATE `solar_acc_bank_accounts` SET `account_type` = 'OVERDRAFT' WHERE `id` = ?")->execute([$b['id']]);
+            $changed = true;
+        }
+        $currentCoaId = trim((string)($b['coa_account_id'] ?? ''));
+        $linkedCoa = ($currentCoaId !== '' && isset($coaById[$currentCoaId])) ? $coaById[$currentCoaId] : null;
+        $isSharedOrMissing = (!$linkedCoa || isset($coreAssetCoaIds[$currentCoaId]) || isset($nonOdCoaIds[$currentCoaId]));
+
+        if ($isSharedOrMissing) {
+            $cleanSuffix = substr(preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$b['id']), 0, 48);
+            $dedicatedCoaId = substr('acc-od-' . $cleanSuffix, 0, 64);
+            $existingDedicated = $coaById[$dedicatedCoaId] ?? null;
+            if (!$existingDedicated) {
+                $newCode = accAllocateOverdraftCoaCodePhp($pdo);
+                $coaName = trim((string)($b['account_name'] ?? 'Overdraft Account'));
+                $openingLiability = accRound2(-floatval($b['opening_balance'] ?? 0));
+                $currentLiability = accRound2(-floatval($b['current_balance'] ?? 0));
+                $pdo->prepare("INSERT INTO `solar_acc_accounts` (`id`,`code`,`name`,`account_type`,`sub_type`,`description`,`opening_balance`,`current_balance`,`is_system`,`is_active`) VALUES (?,?,?,'LIABILITY','Loans & Borrowings',?,?,?,0,?)")
+                    ->execute([
+                        $dedicatedCoaId,
+                        $newCode,
+                        $coaName,
+                        "Auto-migrated Overdraft / OD borrowing ledger for {$coaName}",
+                        $openingLiability,
+                        $currentLiability,
+                        (isset($b['is_active']) && intval($b['is_active']) === 0) ? 0 : 1
+                    ]);
+                $existingDedicated = ['id' => $dedicatedCoaId, 'code' => $newCode, 'name' => $coaName, 'account_type' => 'LIABILITY', 'sub_type' => 'Loans & Borrowings'];
+                $coaById[$dedicatedCoaId] = $existingDedicated;
+                $changed = true;
+            }
+            if ($currentCoaId !== $dedicatedCoaId) {
+                $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `coa_account_id` = ? WHERE `id` = ?')->execute([$dedicatedCoaId, $b['id']]);
+                $changed = true;
+            }
+            if ($currentCoaId !== '') {
+                $u1 = $pdo->prepare('UPDATE `solar_acc_journal_lines` SET `account_id` = ?, `account_code` = ?, `account_name` = ? WHERE `account_id` = ? AND `bank_account_id` = ?');
+                $u1->execute([$dedicatedCoaId, $existingDedicated['code'], $existingDedicated['name'], $currentCoaId, $b['id']]);
+                if ($u1->rowCount() > 0) $changed = true;
+
+                $sourceQueries = [
+                    ['CUSTOMER_RECEIPT', 'solar_payments', 'bank_account_id'],
+                    ['VENDOR_PAYMENT', 'solar_acc_vendor_payments', 'bank_account_id'],
+                    ['VENDOR_SALES_RECEIPT', 'solar_vendor_sales_payments', 'bank_account_id'],
+                    ['EXPENSE_PAYMENT', 'solar_expenses', 'bank_account_id'],
+                    ['ASSET_PURCHASE', 'solar_acc_fixed_assets', 'payment_bank_account_id'],
+                    ['SALES_RETURN_REFUND', 'solar_sales_returns', 'bank_account_id'],
+                    ['PURCHASE_RETURN_REFUND', 'solar_purchase_returns', 'bank_account_id'],
+                    ['SUSPENSE_TRANSFER', 'solar_acc_suspense_transfers', 'bank_account_id'],
+                ];
+                $jeIdsToMove = [];
+                foreach ($sourceQueries as $sq) {
+                    try {
+                        $qs = $pdo->prepare("SELECT je.`id` FROM `solar_acc_journal_entries` je INNER JOIN `{$sq[1]}` src ON src.`id` = je.`reference_id` WHERE je.`reference_type` = ? AND src.`{$sq[2]}` = ?");
+                        $qs->execute([$sq[0], $b['id']]);
+                        foreach ($qs->fetchAll(PDO::FETCH_ASSOC) ?: [] as $sr) {
+                            if (!empty($sr['id'])) $jeIdsToMove[$sr['id']] = true;
+                        }
+                    } catch (Exception $e) {}
+                }
+                if (!empty($jeIdsToMove)) {
+                    $idList = array_keys($jeIdsToMove);
+                    $ph = implode(', ', array_fill(0, count($idList), '?'));
+                    $legStmt = $pdo->prepare("UPDATE `solar_acc_journal_lines` SET `account_id` = ?, `account_code` = ?, `account_name` = ?, `bank_account_id` = ? WHERE `account_id` = ? AND `journal_id` IN ({$ph}) AND (`bank_account_id` IS NULL OR `bank_account_id` = '')");
+                    $legStmt->execute(array_merge([$dedicatedCoaId, $existingDedicated['code'], $existingDedicated['name'], $b['id'], $currentCoaId], $idList));
+                    if ($legStmt->rowCount() > 0) $changed = true;
+                }
+
+                try {
+                    $trs = $pdo->prepare('SELECT `id`, `from_account_id`, `to_account_id` FROM `solar_acc_bank_transfers` WHERE `from_account_id` = ? OR `to_account_id` = ?');
+                    $trs->execute([$b['id'], $b['id']]);
+                    foreach ($trs->fetchAll(PDO::FETCH_ASSOC) ?: [] as $tr) {
+                        if ($tr['to_account_id'] === $b['id']) {
+                            $uIn = $pdo->prepare("UPDATE `solar_acc_journal_lines` l INNER JOIN `solar_acc_journal_entries` je ON je.`id` = l.`journal_id` SET l.`account_id` = ?, l.`account_code` = ?, l.`account_name` = ?, l.`bank_account_id` = ? WHERE je.`reference_type` = 'CONTRA_TRANSFER' AND je.`reference_id` = ? AND l.`account_id` = ? AND l.`debit` > 0 AND (l.`bank_account_id` IS NULL OR l.`bank_account_id` = '')");
+                            $uIn->execute([$dedicatedCoaId, $existingDedicated['code'], $existingDedicated['name'], $b['id'], $tr['id'], $currentCoaId]);
+                            if ($uIn->rowCount() > 0) $changed = true;
+                        }
+                        if ($tr['from_account_id'] === $b['id']) {
+                            $uOut = $pdo->prepare("UPDATE `solar_acc_journal_lines` l INNER JOIN `solar_acc_journal_entries` je ON je.`id` = l.`journal_id` SET l.`account_id` = ?, l.`account_code` = ?, l.`account_name` = ?, l.`bank_account_id` = ? WHERE je.`reference_type` = 'CONTRA_TRANSFER' AND je.`reference_id` = ? AND l.`account_id` = ? AND l.`credit` > 0 AND (l.`bank_account_id` IS NULL OR l.`bank_account_id` = '')");
+                            $uOut->execute([$dedicatedCoaId, $existingDedicated['code'], $existingDedicated['name'], $b['id'], $tr['id'], $currentCoaId]);
+                            if ($uOut->rowCount() > 0) $changed = true;
+                        }
+                    }
+                } catch (Exception $e) {}
+            }
+        } elseif ($linkedCoa) {
+            $cls = accResolveAccountBaseGroupPhp($pdo, $linkedCoa['account_type'] ?? '');
+            $needsSubType = strtolower(trim((string)($linkedCoa['sub_type'] ?? ''))) !== 'loans & borrowings';
+            if ($cls['baseGroup'] !== 'LIABILITY' || $needsSubType) {
+                $nextOb = $cls['isDebitNormal']
+                    ? accRound2(-floatval($linkedCoa['opening_balance'] ?? 0))
+                    : accRound2(floatval($linkedCoa['opening_balance'] ?? 0));
+                $pdo->prepare("UPDATE `solar_acc_accounts` SET `account_type` = 'LIABILITY', `sub_type` = 'Loans & Borrowings', `opening_balance` = ? WHERE `id` = ?")
+                    ->execute([$nextOb, $linkedCoa['id']]);
+                $changed = true;
+            }
+        }
+    }
+
+    $nonSysCoas = $pdo->query('SELECT * FROM `solar_acc_accounts` WHERE `is_system` = 0')->fetchAll(PDO::FETCH_ASSOC) ?: [];
+    foreach ($nonSysCoas as $c) {
+        if (isset($coreAssetCoaIds[$c['id']])) continue;
+        if (!accIsOverdraftTextPatternPhp($c['name'] ?? '') && !in_array(strtoupper(trim((string)($c['account_type'] ?? ''))), accGetOverdraftExplicitCodesPhp(), true)) continue;
+        $cls = accResolveAccountBaseGroupPhp($pdo, $c['account_type'] ?? '');
+        if ($cls['baseGroup'] === 'ASSET') {
+            $nextOb = $cls['isDebitNormal']
+                ? accRound2(-floatval($c['opening_balance'] ?? 0))
+                : accRound2(floatval($c['opening_balance'] ?? 0));
+            $pdo->prepare("UPDATE `solar_acc_accounts` SET `account_type` = 'LIABILITY', `sub_type` = 'Loans & Borrowings', `opening_balance` = ? WHERE `id` = ?")
+                ->execute([$nextOb, $c['id']]);
+            $changed = true;
+        }
+    }
+
+    if ($changed) {
+        accRecalcBalancesPhp($pdo);
+        try {
+            accLogAuditPhp($pdo, ['id' => 'system', 'name' => 'System Migration', 'role' => 'Admin'], 'ACCOUNTS', 'MIGRATE_OVERDRAFT_CLASSIFICATION', 'acc-2050', 'OVERDRAFT', 'Automatically reclassified Overdraft / OD accounts from Assets to Liabilities (Loans & Borrowings)');
+        } catch (Exception $e) {}
+    }
 }
 
 function ensureAccountingTablesPhp($pdo, $force = false) {
@@ -934,6 +1182,7 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
 
     $suspenseDefaults = [
         ['acc-1090','1090','Unidentified Funds Clearing','ASSET','Current Asset','Temporary holding ledger for unidentified receipts prior to bank & party verification'],
+        ['acc-2050','2050','Bank Overdraft & OD Facilities','LIABILITY','Loans & Borrowings','Bank overdraft, cash credit & working capital borrowing facilities'],
         ['acc-2400','2400','Suspense Account','LIABILITY','Current Liability','Unidentified incoming receipts held under liabilities pending verification and bank allocation'],
     ];
 
@@ -949,6 +1198,7 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
             ['acc-1500','1500','Fixed Assets - Plant, Tools & Vehicles','ASSET','Fixed Asset','Capitalized tools, site vehicles, office equipment'],
             ['acc-1590','1590','Accumulated Depreciation','ASSET','Contra Asset','Cumulative depreciation on capitalized fixed assets'],
             ['acc-2010','2010','Accounts Payable (Sundry Creditors)','LIABILITY','Current Liability','Vendor bills & supplier payables'],
+            ['acc-2050','2050','Bank Overdraft & OD Facilities','LIABILITY','Loans & Borrowings','Bank overdraft, cash credit & working capital borrowing facilities'],
             ['acc-2100','2100','Output GST Payable','LIABILITY','Tax Liability','CGST/SGST/IGST collected on sales invoices'],
             ['acc-2150','2150','TDS Payable','LIABILITY','Tax Liability','Tax deducted at source pending government challan deposit'],
             ['acc-2200','2200','Payroll & Salary Payable','LIABILITY','Current Liability','Accrued monthly employee salaries & reimbursements'],
@@ -1044,6 +1294,12 @@ function ensureAccountingTablesPhp($pdo, $force = false) {
     try {
         $pdo->exec('UPDATE `solar_expenses` SET `net_payable` = ROUND(GREATEST(0, `amount` - COALESCE(`tds_amount`, 0)), 2) WHERE `net_payable` = 0 AND `amount` > 0 AND COALESCE(`tds_amount`, 0) = 0');
     } catch (Exception $e) {}
+
+    try {
+        accMigrateOverdraftAccountsPhp($pdo);
+    } catch (Exception $e) {
+        error_log('Overdraft migration notice: ' . $e->getMessage());
+    }
 
     @file_put_contents($accStampPath, date('c'));
     $accReady = true;
@@ -2149,10 +2405,11 @@ function accResolveBankAccountTxPhp($pdo, $bankAccountId, $settings, $paymentMod
     if (isset($bank['is_active']) && intval($bank['is_active']) === 0) {
         throw new Exception("Cash/Bank account \"{$bank['account_name']}\" is inactive.");
     }
-    $isCash = (accGetRegisterBaseBehaviorPhp($pdo, $bank['account_type'] ?? 'BANK') === 'CASH') || (stripos((string)$paymentMode, 'cash') !== false);
+    $behav = accGetRegisterBaseBehaviorPhp($pdo, $bank['account_type'] ?? 'BANK');
+    $isCash = ($behav === 'CASH') || ($behav !== 'OVERDRAFT' && stripos((string)$paymentMode, 'cash') !== false);
     $coaId = !empty($bank['coa_account_id'])
         ? $bank['coa_account_id']
-        : ($isCash ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($settings['default_bank_account_id'] ?? 'acc-1020'));
+        : ($isCash ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($behav === 'OVERDRAFT' ? 'acc-2050' : ($settings['default_bank_account_id'] ?? 'acc-1020')));
     return ['bank' => $bank, 'coaId' => $coaId];
 }
 
@@ -2162,9 +2419,9 @@ function accResolveBankCoaTxPhp($pdo, $bankAccountId, $settings) {
     $s->execute([$bankAccountId]);
     $b = $s->fetch(PDO::FETCH_ASSOC);
     if (!$b) return $settings['default_bank_account_id'] ?? 'acc-1020';
-    return !empty($b['coa_account_id'])
-        ? $b['coa_account_id']
-        : (accGetRegisterBaseBehaviorPhp($pdo, $b['account_type'] ?? 'BANK') === 'CASH' ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($settings['default_bank_account_id'] ?? 'acc-1020'));
+    if (!empty($b['coa_account_id'])) return $b['coa_account_id'];
+    $behav = accGetRegisterBaseBehaviorPhp($pdo, $b['account_type'] ?? 'BANK');
+    return $behav === 'CASH' ? ($settings['default_cash_account_id'] ?? 'acc-1010') : ($behav === 'OVERDRAFT' ? 'acc-2050' : ($settings['default_bank_account_id'] ?? 'acc-1020'));
 }
 
 function accEnsureSalesInvoiceJournalTxPhp($pdo, $inv, $settings, $actor) {
@@ -6307,9 +6564,29 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
             $dup = $pdo->prepare('SELECT `id` FROM `solar_acc_accounts` WHERE `code` = ? AND `id` <> ? LIMIT 1');
             $dup->execute([$code, $id]);
             if ($dup->fetch()) throw new Exception("Account code \"{$code}\" is already in use.", 409);
+
+            $resolvedCls = accResolveAccountBaseGroupPhp($pdo, $type);
+            $lbStmt = $pdo->prepare('SELECT `account_type` FROM `solar_acc_bank_accounts` WHERE `coa_account_id` = ?');
+            $lbStmt->execute([$id]);
+            $linkedToOdBank = false;
+            foreach ($lbStmt->fetchAll(PDO::FETCH_ASSOC) ?: [] as $lb) {
+                if (accGetRegisterBaseBehaviorPhp($pdo, $lb['account_type'] ?? 'BANK') === 'OVERDRAFT') {
+                    $linkedToOdBank = true;
+                    break;
+                }
+            }
+            $isOdAcc = ($id === 'acc-2050') || $linkedToOdBank || accIsOverdraftTextPatternPhp($name) || accIsOverdraftCodePatternPhp($type);
+            if ($isOdAcc && $resolvedCls['baseGroup'] !== 'LIABILITY') {
+                throw new Exception('Overdraft / OD accounts must be classified under Liabilities → Loans & Borrowings (Credit normal balance) and cannot be saved under Assets.', 400);
+            }
+            $subType = trim((string)($body['subType'] ?? ''));
+            if ($isOdAcc && ($subType === '' || in_array(strtolower($subType), ['bank', 'cash', 'current asset', 'fixed asset'], true))) {
+                $subType = 'Loans & Borrowings';
+            }
+
             $op = accRound2($body['openingBalance'] ?? 0);
             $stmt = $pdo->prepare("INSERT INTO `solar_acc_accounts` (`id`,`code`,`name`,`account_type`,`sub_type`,`parent_id`,`description`,`opening_balance`,`current_balance`,`is_system`,`is_active`) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE `code`=VALUES(`code`),`name`=VALUES(`name`),`account_type`=VALUES(`account_type`),`sub_type`=VALUES(`sub_type`),`parent_id`=VALUES(`parent_id`),`description`=VALUES(`description`),`opening_balance`=VALUES(`opening_balance`),`is_active`=VALUES(`is_active`)");
-            $stmt->execute([$id, $code, $name, $type, $body['subType'] ?? '', $body['parentId'] ?? null, $body['description'] ?? '', $op, $op, !empty($body['isSystem']) ? 1 : 0, (isset($body['isActive']) && $body['isActive'] === false) ? 0 : 1]);
+            $stmt->execute([$id, $code, $name, $type, $subType, $body['parentId'] ?? null, $body['description'] ?? '', $op, $op, !empty($body['isSystem']) ? 1 : 0, (isset($body['isActive']) && $body['isActive'] === false) ? 0 : 1]);
             accRecalcBalancesPhp($pdo);
             accLogAuditPhp($pdo, $actor, 'ACCOUNTS', 'SAVE_ACCOUNT', $id, $code, "Saved ledger account {$code} - {$name}");
             echo json_encode(['success' => true, 'data' => ['id' => $id, 'code' => $code, 'name' => $name]]);
@@ -6906,16 +7183,28 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
             $id = !empty($body['id']) ? $body['id'] : ('bank-' . round(microtime(true) * 1000) . '-' . accRandHex(3));
             $rawRegType = strtoupper(trim((string)($body['accountType'] ?? 'BANK')));
             $type = $rawRegType !== '' ? $rawRegType : 'BANK';
-            $baseBehavior = ($type === 'CASH') ? 'CASH' : 'BANK';
-            if ($type !== 'CASH' && $type !== 'BANK') {
-                $regStmt = $pdo->prepare("SELECT `code`, `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE' AND `code` = ? AND `is_active` = 1 LIMIT 1");
+            $baseBehavior = ($type === 'CASH') ? 'CASH' : (accIsOverdraftCodePatternPhp($type) ? 'OVERDRAFT' : 'BANK');
+            if ($type !== 'CASH' && $type !== 'BANK' && $type !== 'OVERDRAFT') {
+                $regStmt = $pdo->prepare("SELECT `code`, `label`, `metadata_json` FROM `solar_acc_master_options` WHERE `option_group` = 'REGISTER_TYPE' AND `code` = ? AND `is_active` = 1 LIMIT 1");
                 $regStmt->execute([$type]);
                 $regRow = $regStmt->fetch(PDO::FETCH_ASSOC);
                 if (!$regRow) {
                     throw new Exception("Register type \"{$type}\" is not registered or active.", 400);
                 }
                 $regMeta = !empty($regRow['metadata_json']) ? json_decode((string)$regRow['metadata_json'], true) : [];
-                $baseBehavior = (is_array($regMeta) && strtoupper(trim((string)($regMeta['baseBehavior'] ?? 'BANK'))) === 'CASH') ? 'CASH' : 'BANK';
+                if (!is_array($regMeta)) $regMeta = [];
+                $behav = strtoupper(trim((string)($regMeta['baseBehavior'] ?? 'BANK')));
+                if ($behav === 'OVERDRAFT' || accIsOverdraftCodePatternPhp($regRow['code'] ?? '', $regRow['label'] ?? '', $regMeta)) {
+                    $baseBehavior = 'OVERDRAFT';
+                } elseif ($behav === 'CASH') {
+                    $baseBehavior = 'CASH';
+                } else {
+                    $baseBehavior = 'BANK';
+                }
+            }
+
+            if ($baseBehavior !== 'OVERDRAFT' && accIsOverdraftTextPatternPhp($name)) {
+                throw new Exception('Overdraft / OD accounts must use Register Type "Overdraft / OD Account" so they are classified under Liabilities → Loans & Borrowings, not Assets.', 400);
             }
 
             $op = accRound2($body['openingBalance'] ?? 0);
@@ -6923,21 +7212,42 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
             $exStmt->execute([$id]);
             $ex = $exStmt->fetch(PDO::FETCH_ASSOC);
             $cur = $ex ? accRound2(floatval($ex['current_balance']) + ($op - accRound2(floatval($ex['opening_balance'])))) : $op;
-            $coaId = !empty($body['coaAccountId']) ? $body['coaAccountId'] : ($baseBehavior === 'CASH' ? 'acc-1010' : 'acc-1020');
+            $coaId = trim((string)($body['coaAccountId'] ?? ''));
+            if ($coaId === '') {
+                $coaId = $baseBehavior === 'OVERDRAFT' ? 'acc-2050' : ($baseBehavior === 'CASH' ? 'acc-1010' : 'acc-1020');
+            }
 
-            if (!$ex && !empty($body['createCoaLedger'])) {
-                $code = '10' . accRandDigits(2);
-                $newCoaId = 'acc-' . $code . '-' . round(microtime(true) * 1000);
-                $pdo->prepare("INSERT INTO `solar_acc_accounts` (`id`,`code`,`name`,`account_type`,`sub_type`,`opening_balance`,`current_balance`,`is_system`,`is_active`) VALUES (?,?,?,'ASSET',?,?,?,0,1)")
-                    ->execute([$newCoaId, $code, $name, $baseBehavior === 'CASH' ? 'Cash' : 'Bank', $op, $op]);
+            if (!empty($body['createCoaLedger']) && (!$ex || ($baseBehavior === 'OVERDRAFT' && ($coaId === 'acc-1020' || $coaId === 'acc-1010')))) {
+                $code = ($baseBehavior === 'OVERDRAFT') ? accAllocateOverdraftCoaCodePhp($pdo) : ('10' . accRandDigits(2));
+                $newCoaId = ($baseBehavior === 'OVERDRAFT') ? ('acc-od-' . $code . '-' . round(microtime(true) * 1000)) : ('acc-' . $code . '-' . round(microtime(true) * 1000));
+                $coaType = ($baseBehavior === 'OVERDRAFT') ? 'LIABILITY' : 'ASSET';
+                $coaSub = ($baseBehavior === 'OVERDRAFT') ? 'Loans & Borrowings' : ($baseBehavior === 'CASH' ? 'Cash' : 'Bank');
+                $coaOp = ($baseBehavior === 'OVERDRAFT') ? accRound2(-$op) : $op;
+                $pdo->prepare("INSERT INTO `solar_acc_accounts` (`id`,`code`,`name`,`account_type`,`sub_type`,`opening_balance`,`current_balance`,`is_system`,`is_active`) VALUES (?,?,?,?,?,?,?,0,1)")
+                    ->execute([$newCoaId, $code, $name, $coaType, $coaSub, $coaOp, $coaOp]);
                 $coaId = $newCoaId;
+            } else {
+                $coaChk = $pdo->prepare('SELECT `id`, `account_type`, `sub_type` FROM `solar_acc_accounts` WHERE `id` = ? LIMIT 1');
+                $coaChk->execute([$coaId]);
+                $linkedCoa = $coaChk->fetch(PDO::FETCH_ASSOC);
+                if (!$linkedCoa) {
+                    throw new Exception('Selected Chart of Accounts ledger was not found.', 400);
+                }
+                $cls = accResolveAccountBaseGroupPhp($pdo, $linkedCoa['account_type'] ?? '');
+                if ($baseBehavior === 'OVERDRAFT') {
+                    if ($coaId === 'acc-1010' || $coaId === 'acc-1020' || $cls['baseGroup'] !== 'LIABILITY') {
+                        throw new Exception('Overdraft / OD accounts cannot be linked to Asset or Cash/Bank ledgers. Assign a Liabilities → Loans & Borrowings ledger.', 400);
+                    }
+                } elseif ($cls['baseGroup'] === 'LIABILITY') {
+                    throw new Exception('Standard Cash and Bank Asset registers cannot be linked to a Liability ledger. Use Overdraft / OD Account type for borrowing facilities.', 400);
+                }
             }
 
             if (!empty($body['isPrimary'])) $pdo->exec('UPDATE `solar_acc_bank_accounts` SET `is_primary` = 0');
             $pdo->prepare("INSERT INTO `solar_acc_bank_accounts` (`id`,`account_name`,`account_type`,`bank_name`,`account_number`,`ifsc_code`,`branch`,`coa_account_id`,`opening_balance`,`current_balance`,`is_primary`,`is_active`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE `account_name`=VALUES(`account_name`),`account_type`=VALUES(`account_type`),`bank_name`=VALUES(`bank_name`),`account_number`=VALUES(`account_number`),`ifsc_code`=VALUES(`ifsc_code`),`branch`=VALUES(`branch`),`coa_account_id`=VALUES(`coa_account_id`),`opening_balance`=VALUES(`opening_balance`),`current_balance`=VALUES(`current_balance`),`is_primary`=VALUES(`is_primary`),`is_active`=VALUES(`is_active`)")
                 ->execute([$id, $name, $type, $body['bankName'] ?? '', $body['accountNumber'] ?? '', $body['ifscCode'] ?? '', $body['branch'] ?? '', $coaId, $op, $cur, !empty($body['isPrimary']) ? 1 : 0, (isset($body['isActive']) && $body['isActive'] === false) ? 0 : 1]);
             accLogAuditPhp($pdo, $actor, 'CASH_BANK', $ex ? 'UPDATE_BANK_ACCOUNT' : 'CREATE_BANK_ACCOUNT', $id, $name, "Saved {$type} account {$name}");
-            echo json_encode(['success' => true, 'data' => ['id' => $id, 'accountName' => $name, 'currentBalance' => $cur]]);
+            echo json_encode(['success' => true, 'data' => ['id' => $id, 'accountName' => $name, 'coaAccountId' => $coaId, 'accountType' => $type, 'currentBalance' => $cur]]);
             exit;
         }
 
@@ -6993,8 +7303,10 @@ function handleAccountingRoutePhp($pdo, $cleanPath, $method, $body, $actor) {
 
                 $id = 'xfer-' . round(microtime(true) * 1000) . '-' . accRandHex(3);
                 $tNo = 'TRF-' . substr($tDate, 0, 4) . '-' . accRandDigits(4);
-                $fCoa = $fromAcc['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $fromAcc['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
-                $tCoa = $toAcc['coa_account_id'] ?: (accGetRegisterBaseBehaviorPhp($pdo, $toAcc['account_type'] ?? 'BANK') === 'CASH' ? 'acc-1010' : 'acc-1020');
+                $fBehav = accGetRegisterBaseBehaviorPhp($pdo, $fromAcc['account_type'] ?? 'BANK');
+                $tBehav = accGetRegisterBaseBehaviorPhp($pdo, $toAcc['account_type'] ?? 'BANK');
+                $fCoa = $fromAcc['coa_account_id'] ?: ($fBehav === 'CASH' ? 'acc-1010' : ($fBehav === 'OVERDRAFT' ? 'acc-2050' : 'acc-1020'));
+                $tCoa = $toAcc['coa_account_id'] ?: ($tBehav === 'CASH' ? 'acc-1010' : ($tBehav === 'OVERDRAFT' ? 'acc-2050' : 'acc-1020'));
                 $jeId = accInsertJournalTxPhp($pdo, ['entryDate' => $tDate, 'referenceType' => 'CONTRA_TRANSFER', 'referenceId' => $id, 'referenceNumber' => $tNo, 'narration' => "Contra transfer {$fromAcc['account_name']} -> {$toAcc['account_name']}", 'status' => 'POSTED', 'lines' => [['accountId' => $tCoa, 'description' => "Transfer in from {$fromAcc['account_name']}", 'bankAccountId' => $toAcc['id'], 'debit' => $amt, 'credit' => 0], ['accountId' => $fCoa, 'description' => "Transfer out to {$toAcc['account_name']}", 'bankAccountId' => $fromAcc['id'], 'debit' => 0, 'credit' => $amt]]], $actor);
                 $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` - ?, 2) WHERE `id` = ?')->execute([$amt, $fromAcc['id']]);
                 $pdo->prepare('UPDATE `solar_acc_bank_accounts` SET `current_balance` = ROUND(`current_balance` + ?, 2) WHERE `id` = ?')->execute([$amt, $toAcc['id']]);

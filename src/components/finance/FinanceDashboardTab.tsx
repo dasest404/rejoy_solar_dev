@@ -15,6 +15,7 @@ import {
   buildReceivablesAgeing,
   buildPayablesAgeing,
   buildGstSummary,
+  resolveRegisterTypeBehavior,
   formatINR,
   formatDateIN,
   round2
@@ -90,10 +91,20 @@ export const FinanceDashboardTab: React.FC<FinanceDashboardTabProps> = ({
     () =>
       round2(
         (workspace.bankAccounts || [])
-          .filter(b => b.isActive)
+          .filter(b => b.isActive && resolveRegisterTypeBehavior(b.accountType, workspace.masterOptions) !== 'OVERDRAFT')
           .reduce((s, b) => s + Number(b.currentBalance || 0), 0)
       ),
-    [workspace.bankAccounts]
+    [workspace.bankAccounts, workspace.masterOptions]
+  );
+
+  const overdraftLiabilityTotal = useMemo(
+    () =>
+      round2(
+        (workspace.bankAccounts || [])
+          .filter(b => b.isActive && resolveRegisterTypeBehavior(b.accountType, workspace.masterOptions) === 'OVERDRAFT')
+          .reduce((s, b) => s + Math.max(0, -Number(b.currentBalance || 0)), 0)
+      ),
+    [workspace.bankAccounts, workspace.masterOptions]
   );
 
   // Operational fallback figures if ledger hasn't been synced yet so dashboard reflects both books & ERP
@@ -217,14 +228,18 @@ export const FinanceDashboardTab: React.FC<FinanceDashboardTabProps> = ({
           className="text-left bg-white border border-slate-200 rounded-xl p-4 hover:border-slate-300 transition-colors cursor-pointer"
         >
           <div className="flex items-center justify-between text-xs font-medium text-slate-500">
-            <span>Cash & Bank Balance</span>
+            <span>Cash & Bank Assets</span>
             <Landmark className="w-4 h-4 text-blue-600" />
           </div>
           <div className="text-xl font-bold text-slate-900 font-mono tabular-nums mt-2">
             {formatINR(cashAndBankTotal)}
           </div>
           <div className="text-xs text-slate-500 mt-1">
-            {workspace.bankAccounts.filter(b => b.isActive).length} active registers
+            {overdraftLiabilityTotal > 0 ? (
+              <span className="text-rose-700 font-medium">OD Borrowing: {formatINR(overdraftLiabilityTotal)}</span>
+            ) : (
+              `${workspace.bankAccounts.filter(b => b.isActive && resolveRegisterTypeBehavior(b.accountType, workspace.masterOptions) !== 'OVERDRAFT').length} active asset registers`
+            )}
           </div>
         </button>
 
@@ -438,18 +453,23 @@ export const FinanceDashboardTab: React.FC<FinanceDashboardTabProps> = ({
           </div>
 
           <div className="pt-2 border-t border-slate-100">
-            <div className="text-xs font-semibold text-slate-700 mb-2">Cash & Bank Registers</div>
+            <div className="text-xs font-semibold text-slate-700 mb-2">Cash, Bank &amp; OD Registers</div>
             <div className="space-y-1.5">
-              {workspace.bankAccounts.filter(b => b.isActive).slice(0, 4).map(bank => (
-                <div key={bank.id} className="flex items-center justify-between text-xs">
-                  <span className="text-slate-600 truncate pr-2">
-                    {bank.accountName} <span className="text-slate-400">({bank.accountType})</span>
-                  </span>
-                  <span className="font-mono font-semibold tabular-nums text-slate-900">
-                    {formatINR(bank.currentBalance)}
-                  </span>
-                </div>
-              ))}
+              {workspace.bankAccounts.filter(b => b.isActive).slice(0, 4).map(bank => {
+                const isOd = resolveRegisterTypeBehavior(bank.accountType, workspace.masterOptions) === 'OVERDRAFT';
+                return (
+                  <div key={bank.id} className="flex items-center justify-between text-xs">
+                    <span className="text-slate-600 truncate pr-2">
+                      {bank.accountName} <span className={isOd ? 'text-rose-600 font-medium' : 'text-slate-400'}>({isOd ? 'OD Liability' : bank.accountType})</span>
+                    </span>
+                    <span className={`font-mono font-semibold tabular-nums ${isOd && bank.currentBalance < 0 ? 'text-rose-700' : 'text-slate-900'}`}>
+                      {isOd
+                        ? `${formatINR(Math.abs(bank.currentBalance))} ${bank.currentBalance <= 0 ? 'Cr' : 'Dr'}`
+                        : formatINR(bank.currentBalance)}
+                    </span>
+                  </div>
+                );
+              })}
             </div>
           </div>
         </div>

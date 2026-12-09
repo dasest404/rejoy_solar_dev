@@ -18,6 +18,9 @@ import {
   buildBankRegisterLedger,
   BankRegisterResult,
   BankRegisterSourceMaps,
+  resolveAccountTypeClassification,
+  resolveRegisterTypeBehavior,
+  isOverdraftName,
   formatINR,
   formatDateIN,
   round2,
@@ -57,18 +60,37 @@ interface ResolvedPaymentSource {
 const resolveRegisterMeta = (
   code: string,
   options?: FinanceMasterOption[]
-): { label: string; baseBehavior: 'CASH' | 'BANK' } => {
+): {
+  label: string;
+  baseBehavior: 'CASH' | 'BANK' | 'OVERDRAFT';
+  accountGroup: 'ASSET' | 'LIABILITY';
+  coaSubType: string;
+} => {
   const normalized = String(code || 'BANK').trim().toUpperCase();
   const found = (options || []).find(
     o => o.optionGroup === 'REGISTER_TYPE' && String(o.code || '').toUpperCase() === normalized
   );
-  const metaBehav = String(found?.metadata?.baseBehavior || '').toUpperCase();
-  const baseBehavior: 'CASH' | 'BANK' =
-    metaBehav === 'CASH' || normalized === 'CASH' ? 'CASH' : 'BANK';
+  const baseBehavior = resolveRegisterTypeBehavior(normalized, options);
   const label =
     found?.label ||
-    (normalized === 'CASH' ? 'CASH' : normalized === 'BANK' ? 'BANK' : normalized.replace(/_/g, ' '));
-  return { label, baseBehavior };
+    (normalized === 'OVERDRAFT'
+      ? 'Overdraft / OD Account'
+      : normalized === 'CASH'
+      ? 'CASH'
+      : normalized === 'BANK'
+      ? 'BANK'
+      : normalized.replace(/_/g, ' '));
+  return {
+    label,
+    baseBehavior,
+    accountGroup: baseBehavior === 'OVERDRAFT' ? 'LIABILITY' : 'ASSET',
+    coaSubType:
+      baseBehavior === 'OVERDRAFT'
+        ? String(found?.metadata?.coaSubType || 'Loans & Borrowings')
+        : baseBehavior === 'CASH'
+        ? 'Cash'
+        : 'Bank'
+  };
 };
 
 interface CashBankTabProps {
@@ -121,6 +143,7 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
     branch: '',
     coaAccountId: 'acc-1020',
     openingBalance: 0,
+    openingNature: 'DR' as 'DR' | 'CR',
     isPrimary: false,
     isActive: true
   });
@@ -129,8 +152,17 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
 
   const registerTypeOptions = useMemo(() => {
     const defaults: FinanceMasterOption[] = [
-      { id: 'mo-reg-bank', optionGroup: 'REGISTER_TYPE', code: 'BANK', label: 'BANK', isSystem: true, isActive: true, metadata: { baseBehavior: 'BANK' } },
-      { id: 'mo-reg-cash', optionGroup: 'REGISTER_TYPE', code: 'CASH', label: 'CASH', isSystem: true, isActive: true, metadata: { baseBehavior: 'CASH' } }
+      { id: 'mo-reg-bank', optionGroup: 'REGISTER_TYPE', code: 'BANK', label: 'BANK', isSystem: true, isActive: true, metadata: { baseBehavior: 'BANK', accountGroup: 'ASSET', coaSubType: 'Bank' } },
+      { id: 'mo-reg-cash', optionGroup: 'REGISTER_TYPE', code: 'CASH', label: 'CASH', isSystem: true, isActive: true, metadata: { baseBehavior: 'CASH', accountGroup: 'ASSET', coaSubType: 'Cash' } },
+      {
+        id: 'mo-reg-overdraft',
+        optionGroup: 'REGISTER_TYPE',
+        code: 'OVERDRAFT',
+        label: 'Overdraft / OD Account',
+        isSystem: true,
+        isActive: true,
+        metadata: { baseBehavior: 'OVERDRAFT', accountGroup: 'LIABILITY', coaSubType: 'Loans & Borrowings' }
+      }
     ];
     const map = new Map<string, FinanceMasterOption>();
     for (const d of defaults) map.set(d.code.toUpperCase(), d);
@@ -142,6 +174,7 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
     for (const b of workspace.bankAccounts || []) {
       const c = String(b.accountType || '').trim().toUpperCase();
       if (c && !map.has(c)) {
+        const behav = resolveRegisterTypeBehavior(c);
         map.set(c, {
           id: `mo-reg-${c.toLowerCase()}`,
           optionGroup: 'REGISTER_TYPE',
@@ -149,7 +182,11 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
           label: c.replace(/_/g, ' '),
           isSystem: false,
           isActive: true,
-          metadata: { baseBehavior: c === 'CASH' ? 'CASH' : 'BANK' }
+          metadata: {
+            baseBehavior: behav,
+            accountGroup: behav === 'OVERDRAFT' ? 'LIABILITY' : 'ASSET',
+            coaSubType: behav === 'OVERDRAFT' ? 'Loans & Borrowings' : behav === 'CASH' ? 'Cash' : 'Bank'
+          }
         });
       }
     }
@@ -191,7 +228,10 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
   // Reconciliation State
   const [reconBankId, setReconBankId] = useState<string>(
     () =>
-      workspace.bankAccounts.find(b => resolveRegisterMeta(b.accountType, workspace.masterOptions).baseBehavior === 'BANK')?.id ||
+      workspace.bankAccounts.find(b => {
+        const behav = resolveRegisterMeta(b.accountType, workspace.masterOptions).baseBehavior;
+        return behav === 'BANK' || behav === 'OVERDRAFT';
+      })?.id ||
       workspace.bankAccounts[0]?.id ||
       ''
   );
@@ -219,6 +259,24 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
         workspace.bankAccounts
           .filter(b => b.isActive && resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'BANK')
           .reduce((s, b) => s + b.currentBalance, 0)
+      ),
+    [workspace.bankAccounts, registerTypeOptions]
+  );
+  const totalOdLiability = useMemo(
+    () =>
+      round2(
+        workspace.bankAccounts
+          .filter(b => b.isActive && resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'OVERDRAFT')
+          .reduce((s, b) => s + Math.max(0, -Number(b.currentBalance || 0)), 0)
+      ),
+    [workspace.bankAccounts, registerTypeOptions]
+  );
+  const totalOdSigned = useMemo(
+    () =>
+      round2(
+        workspace.bankAccounts
+          .filter(b => b.isActive && resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'OVERDRAFT')
+          .reduce((s, b) => s + Number(b.currentBalance || 0), 0)
       ),
     [workspace.bankAccounts, registerTypeOptions]
   );
@@ -742,6 +800,7 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
       branch: '',
       coaAccountId: 'acc-1020',
       openingBalance: 0,
+      openingNature: 'DR',
       isPrimary: false,
       isActive: true
     });
@@ -750,6 +809,16 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
 
   const openEditBankModal = (b: BankAccount) => {
     setAccError(null);
+    const meta = resolveRegisterMeta(b.accountType, registerTypeOptions);
+    const rawOpening = Number(b.openingBalance || 0);
+    const isOd = meta.baseBehavior === 'OVERDRAFT';
+    const openingNature: 'DR' | 'CR' = isOd ? (rawOpening <= 0 ? 'CR' : 'DR') : 'DR';
+    const displayOpening = isOd ? Math.abs(rawOpening) : rawOpening;
+    const safeCoaId =
+      isOd && (b.coaAccountId === 'acc-1010' || b.coaAccountId === 'acc-1020')
+        ? '__CREATE_NEW__'
+        : b.coaAccountId || (isOd ? '__CREATE_NEW__' : meta.baseBehavior === 'CASH' ? 'acc-1010' : 'acc-1020');
+
     setAccForm({
       id: b.id,
       accountName: b.accountName,
@@ -758,8 +827,9 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
       accountNumber: b.accountNumber || '',
       ifscCode: b.ifscCode || '',
       branch: b.branch || '',
-      coaAccountId: b.coaAccountId,
-      openingBalance: b.openingBalance,
+      coaAccountId: safeCoaId,
+      openingBalance: displayOpening,
+      openingNature,
       isPrimary: b.isPrimary,
       isActive: b.isActive !== false
     });
@@ -770,24 +840,74 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
     e.preventDefault();
     if (savingAcc) return;
     setAccError(null);
+
+    const regMeta = resolveRegisterMeta(accForm.accountType, registerTypeOptions);
+    const isOd = regMeta.baseBehavior === 'OVERDRAFT';
+    const trimmedName = accForm.accountName.trim();
+
+    if (!isOd && isOverdraftName(trimmedName)) {
+      const msg =
+        'Overdraft / OD accounts must use Register Type "Overdraft / OD Account" so they classify under Liabilities → Loans & Borrowings (Credit), not Assets.';
+      setAccError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
+    const createNewCoa = accForm.coaAccountId === '__CREATE_NEW__';
+    if (!createNewCoa && accForm.coaAccountId) {
+      const chosenCoa = workspace.accounts.find(a => a.id === accForm.coaAccountId);
+      const chosenGroup = chosenCoa
+        ? resolveAccountTypeClassification(chosenCoa.accountType, workspace.masterOptions).baseGroup
+        : regMeta.accountGroup;
+
+      if (isOd && (accForm.coaAccountId === 'acc-1010' || accForm.coaAccountId === 'acc-1020' || chosenGroup !== 'LIABILITY')) {
+        const msg =
+          'Overdraft / OD accounts cannot be saved under Assets. Link a Liabilities → Loans & Borrowings ledger or create a dedicated OD ledger.';
+        setAccError(msg);
+        showToast(msg, 'error');
+        return;
+      }
+      if (!isOd && chosenGroup === 'LIABILITY') {
+        const msg =
+          'Standard Cash and Bank Asset registers cannot be linked to a Liability ledger. Select Overdraft / OD Account for borrowing facilities.';
+        setAccError(msg);
+        showToast(msg, 'error');
+        return;
+      }
+    }
+
+    const rawAmt = Number(accForm.openingBalance || 0);
+    const signedOpening = isOd
+      ? accForm.openingNature === 'CR'
+        ? round2(-Math.abs(rawAmt))
+        : round2(Math.abs(rawAmt))
+      : round2(rawAmt);
+
+    const fallbackCoaId = isOd
+      ? 'acc-2050'
+      : regMeta.baseBehavior === 'CASH'
+      ? 'acc-1010'
+      : 'acc-1020';
+
     setSavingAcc(true);
     try {
       await apiClient.saveBankAccount({
         id: accForm.id || undefined,
-        accountName: accForm.accountName.trim(),
+        accountName: trimmedName,
         accountType: accForm.accountType,
         bankName: accForm.bankName.trim(),
         accountNumber: accForm.accountNumber.trim(),
         ifscCode: accForm.ifscCode.trim().toUpperCase(),
         branch: accForm.branch.trim(),
-        coaAccountId: accForm.coaAccountId,
-        openingBalance: Number(accForm.openingBalance || 0),
+        coaAccountId: createNewCoa ? fallbackCoaId : accForm.coaAccountId || fallbackCoaId,
+        createCoaLedger: createNewCoa,
+        openingBalance: signedOpening,
         isPrimary: accForm.isPrimary,
         isActive: accForm.isActive
       });
       setIsAccountModalOpen(false);
       await onRefresh();
-      showToast('Cash/Bank register saved.', 'success');
+      showToast('Cash/Bank/OD register saved.', 'success');
     } catch (err: any) {
       const msg = err?.message || 'Failed to save bank account';
       setAccError(msg);
@@ -902,7 +1022,7 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
   return (
     <div className="space-y-4">
       {/* KPI Strip */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center justify-between text-xs text-slate-500 font-medium">
             <span>Cash in Hand / Petty Cash</span>
@@ -910,23 +1030,33 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
           </div>
           <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">{formatINR(totalCash)}</div>
           <div className="text-xs text-slate-500 mt-0.5">
-            {workspace.bankAccounts.filter(b => resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'CASH').length} cash drawer(s)
+            {workspace.bankAccounts.filter(b => resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'CASH').length} cash drawer(s) · Asset
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
           <div className="flex items-center justify-between text-xs text-slate-500 font-medium">
-            <span>Bank Current / CC Balances</span>
+            <span>Bank Asset Balances</span>
             <Landmark className="w-4 h-4 text-blue-600" />
           </div>
           <div className="text-xl font-bold font-mono tabular-nums text-slate-900 mt-1">{formatINR(totalBank)}</div>
           <div className="text-xs text-slate-500 mt-0.5">
-            {workspace.bankAccounts.filter(b => resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'BANK').length} bank account(s)
+            {workspace.bankAccounts.filter(b => resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'BANK').length} bank account(s) · Asset
+          </div>
+        </div>
+        <div className="bg-white border border-rose-200/80 rounded-xl p-4">
+          <div className="flex items-center justify-between text-xs text-slate-500 font-medium">
+            <span>Overdraft / OD Liability</span>
+            <AlertCircle className="w-4 h-4 text-rose-600" />
+          </div>
+          <div className="text-xl font-bold font-mono tabular-nums text-rose-700 mt-1">{formatINR(totalOdLiability)}</div>
+          <div className="text-xs text-slate-500 mt-0.5">
+            {workspace.bankAccounts.filter(b => resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'OVERDRAFT').length} OD facility · Loans &amp; Borrowings (Cr)
           </div>
         </div>
         <div className="bg-white border border-slate-200 rounded-xl p-4">
-          <div className="text-xs font-medium text-slate-500">Total Liquid Funds</div>
-          <div className="text-xl font-bold font-mono tabular-nums text-emerald-700 mt-1">
-            {formatINR(round2(totalCash + totalBank))}
+          <div className="text-xs font-medium text-slate-500">Net Treasury Position</div>
+          <div className={`text-xl font-bold font-mono tabular-nums mt-1 ${round2(totalCash + totalBank + totalOdSigned) >= 0 ? 'text-emerald-700' : 'text-rose-700'}`}>
+            {formatINR(round2(totalCash + totalBank + totalOdSigned))}
           </div>
           <div className="text-xs text-slate-500 mt-0.5">
             {workspace.bankTransfers.length} contra transfers · {workspace.bankReconciliations.length} reconciliations
@@ -988,76 +1118,110 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
       {/* 1. ACCOUNTS GRID */}
       {subTab === 'ACCOUNTS' && (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {workspace.bankAccounts.map(b => (
-            <div key={b.id} className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col justify-between gap-4">
-              <div>
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="text-xs font-semibold text-slate-500">
-                      {resolveRegisterMeta(b.accountType, registerTypeOptions).label} {b.isPrimary ? '· PRIMARY' : ''} {!b.isActive ? '· INACTIVE' : ''}
-                    </div>
-                    <h4 className="text-sm font-bold text-slate-900 mt-0.5">{b.accountName}</h4>
-                  </div>
-                  {canManage && (
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => openEditBankModal(b)}
-                        className="text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
-                      >
-                        Edit
-                      </button>
-                      {!b.isPrimary && (
-                        confirmDeleteBankId === b.id ? (
-                          <button
-                            type="button"
-                            disabled={busyBankId === b.id}
-                            onClick={() => handleDeleteBankAccount(b.id)}
-                            className="text-xs font-bold text-rose-700 cursor-pointer"
-                          >
-                            {busyBankId === b.id ? '...' : 'Confirm Del'}
-                          </button>
+          {workspace.bankAccounts.map(b => {
+            const regMeta = resolveRegisterMeta(b.accountType, registerTypeOptions);
+            const isOd = regMeta.baseBehavior === 'OVERDRAFT';
+            const linkedCoa = workspace.accounts.find(a => a.id === b.coaAccountId);
+            return (
+              <div
+                key={b.id}
+                className={`bg-white border rounded-xl p-5 flex flex-col justify-between gap-4 ${
+                  isOd ? 'border-rose-200' : 'border-slate-200'
+                }`}
+              >
+                <div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-slate-500">
+                        <span>{regMeta.label}</span>
+                        {isOd ? (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-50 text-rose-700 border border-rose-200 text-[10px] font-bold">
+                            LIABILITY · Loans &amp; Borrowings
+                          </span>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteBankId(b.id)}
-                            title="Delete Account"
-                            className="text-rose-600 hover:text-rose-800 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        )
-                      )}
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px]">
+                            ASSET
+                          </span>
+                        )}
+                        {b.isPrimary && <span>· PRIMARY</span>}
+                        {!b.isActive && <span>· INACTIVE</span>}
+                      </div>
+                      <h4 className="text-sm font-bold text-slate-900 mt-1">{b.accountName}</h4>
+                    </div>
+                    {canManage && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => openEditBankModal(b)}
+                          className="text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        {!b.isPrimary && (
+                          confirmDeleteBankId === b.id ? (
+                            <button
+                              type="button"
+                              disabled={busyBankId === b.id}
+                              onClick={() => handleDeleteBankAccount(b.id)}
+                              className="text-xs font-bold text-rose-700 cursor-pointer"
+                            >
+                              {busyBankId === b.id ? '...' : 'Confirm Del'}
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteBankId(b.id)}
+                              title="Delete Account"
+                              className="text-rose-600 hover:text-rose-800 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  {(regMeta.baseBehavior === 'BANK' || regMeta.baseBehavior === 'OVERDRAFT') && (
+                    <div className="text-xs text-slate-500 mt-2 space-y-0.5 font-mono">
+                      <div>{b.bankName || (isOd ? 'Overdraft Bank Facility' : 'Bank Account')} {b.branch ? `· ${b.branch}` : ''}</div>
+                      <div>A/C: {b.accountNumber || '—'} · IFSC: {b.ifscCode || '—'}</div>
+                    </div>
+                  )}
+                  {linkedCoa && (
+                    <div className="text-[11px] text-slate-500 mt-1.5">
+                      COA Ledger: <span className="font-mono font-semibold text-slate-700">{linkedCoa.code}</span> · {linkedCoa.name} ({linkedCoa.subType})
                     </div>
                   )}
                 </div>
-                {resolveRegisterMeta(b.accountType, registerTypeOptions).baseBehavior === 'BANK' && (
-                  <div className="text-xs text-slate-500 mt-2 space-y-0.5 font-mono">
-                    <div>{b.bankName || 'Bank Account'} {b.branch ? `· ${b.branch}` : ''}</div>
-                    <div>A/C: {b.accountNumber || '—'} · IFSC: {b.ifscCode || '—'}</div>
+                <div className="pt-3 border-t border-slate-100 flex items-center justify-between">
+                  <div>
+                    <span className="text-[11px] text-slate-500 block">
+                      {isOd
+                        ? b.currentBalance <= 0
+                          ? 'Overdraft Utilized (Credit Liability)'
+                          : 'Surplus Balance (Debit)'
+                        : 'Current Book Balance'}
+                    </span>
+                    <span className={`text-lg font-bold font-mono tabular-nums ${isOd && b.currentBalance < 0 ? 'text-rose-700' : 'text-slate-900'}`}>
+                      {isOd
+                        ? `${formatINR(Math.abs(b.currentBalance))} ${b.currentBalance <= 0 ? 'Cr' : 'Dr'}`
+                        : formatINR(b.currentBalance)}
+                    </span>
                   </div>
-                )}
-              </div>
-              <div className="pt-3 border-t border-slate-100 flex items-center justify-between">
-                <div>
-                  <span className="text-[11px] text-slate-500 block">Current Book Balance</span>
-                  <span className="text-lg font-bold font-mono tabular-nums text-slate-900">
-                    {formatINR(b.currentBalance)}
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedBankId(b.id);
+                      setSubTab('CASH_BOOK');
+                    }}
+                    className="text-xs font-semibold text-amber-700 hover:text-amber-800 cursor-pointer"
+                  >
+                    View Book →
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedBankId(b.id);
-                    setSubTab('CASH_BOOK');
-                  }}
-                  className="text-xs font-semibold text-amber-700 hover:text-amber-800 cursor-pointer"
-                >
-                  View Book →
-                </button>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
 
@@ -1066,8 +1230,8 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
         <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="min-w-0">
-              <h3 className="text-sm font-bold text-slate-900">Cash & Bank Ledger Register</h3>
-              <p className="text-xs text-slate-500">Chronological inflows and outflows with verified payment source & running balance</p>
+              <h3 className="text-sm font-bold text-slate-900">Cash &amp; Bank Ledger Register</h3>
+              <p className="text-xs text-slate-500">Chronological inflows and outflows with verified payment source &amp; running balance</p>
             </div>
             <select
               value={selectedBankId}
@@ -1076,13 +1240,20 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
               className="w-full sm:w-auto max-w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
             >
               <option value="ALL">
-                All Banks & Cash Accounts — {formatINR(round2(totalCash + totalBank))}
+                All Banks, Cash &amp; OD Accounts — {formatINR(round2(totalCash + totalBank + totalOdSigned))}
               </option>
-              {workspace.bankAccounts.map(b => (
-                <option key={b.id} value={b.id}>
-                  {b.accountName} ({resolveRegisterMeta(b.accountType, registerTypeOptions).label}) — {formatINR(b.currentBalance)}
-                </option>
-              ))}
+              {workspace.bankAccounts.map(b => {
+                const regMeta = resolveRegisterMeta(b.accountType, registerTypeOptions);
+                const balLabel =
+                  regMeta.baseBehavior === 'OVERDRAFT'
+                    ? `${formatINR(Math.abs(b.currentBalance))} ${b.currentBalance <= 0 ? 'Cr' : 'Dr'}`
+                    : formatINR(b.currentBalance);
+                return (
+                  <option key={b.id} value={b.id}>
+                    {b.accountName} ({regMeta.label}) — {balLabel}
+                  </option>
+                );
+              })}
             </select>
           </div>
 
@@ -1526,11 +1697,15 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 py-3 border-y border-slate-200 text-xs">
               <div>
                 <span className="text-slate-500">Cleared Book Balance</span>
-                <div className="font-mono font-bold text-slate-900 mt-0.5">{formatINR(clearedLedgerBalance)}</div>
+                <div className="font-mono font-bold text-slate-900 mt-0.5">
+                  {formatINR(Math.abs(clearedLedgerBalance))} {clearedLedgerBalance >= 0 ? 'Dr' : 'Cr'}
+                </div>
               </div>
               <div>
                 <span className="text-slate-500">Bank Statement Balance</span>
-                <div className="font-mono font-bold text-slate-900 mt-0.5">{formatINR(statementBalance)}</div>
+                <div className="font-mono font-bold text-slate-900 mt-0.5">
+                  {formatINR(Math.abs(statementBalance))} {statementBalance >= 0 ? 'Dr' : 'Cr'}
+                </div>
               </div>
               <div>
                 <span className="text-slate-500">Unreconciled Difference</span>
@@ -1798,161 +1973,268 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
       )}
 
       {/* ADD / EDIT BANK MODAL */}
-      {isAccountModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/50">
-          <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xl">
-            <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50 shrink-0">
-              <h3 className="text-sm font-bold text-slate-900">{accForm.id ? 'Edit Register' : 'Add Cash / Bank Register'}</h3>
-              <button type="button" onClick={() => setIsAccountModalOpen(false)} className="text-slate-400 hover:text-slate-600 p-1">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <form onSubmit={handleSaveBankAccount} className="p-4 sm:p-5 space-y-3 overflow-y-auto">
-              {accError && (
-                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>{accError}</span>
+      {isAccountModalOpen && (() => {
+        const currentRegMeta = resolveRegisterMeta(accForm.accountType, registerTypeOptions);
+        const isOdType = currentRegMeta.baseBehavior === 'OVERDRAFT';
+        const showBankFields = currentRegMeta.baseBehavior === 'BANK' || isOdType;
+        const compatibleCoaAccounts = workspace.accounts
+          .filter(a => {
+            const grp = resolveAccountTypeClassification(a.accountType, workspace.masterOptions).baseGroup;
+            if (isOdType) {
+              return grp === 'LIABILITY' && a.id !== 'acc-1010' && a.id !== 'acc-1020';
+            }
+            return grp === 'ASSET';
+          })
+          .sort((a, b) => a.code.localeCompare(b.code));
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/50">
+            <div className="w-full max-w-lg max-h-[90vh] flex flex-col bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xl">
+              <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50 shrink-0">
+                <h3 className="text-sm font-bold text-slate-900">
+                  {accForm.id ? 'Edit Register' : 'Add Cash, Bank or Overdraft Register'}
+                </h3>
+                <button type="button" onClick={() => setIsAccountModalOpen(false)} className="text-slate-400 hover:text-slate-600 p-1">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <form onSubmit={handleSaveBankAccount} className="p-4 sm:p-5 space-y-3 overflow-y-auto">
+                {accError && (
+                  <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{accError}</span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Register Type *</label>
+                    <select
+                      value={accForm.accountType}
+                      onChange={e => {
+                        const val = e.target.value;
+                        if (val === '__CREATE_NEW__') {
+                          setIsCreateRegisterTypeOpen(true);
+                          return;
+                        }
+                        const meta = resolveRegisterMeta(val, registerTypeOptions);
+                        setAccForm(prev => {
+                          const nextIsOd = meta.baseBehavior === 'OVERDRAFT';
+                          const currentCoa = workspace.accounts.find(a => a.id === prev.coaAccountId);
+                          const currentCoaGroup = currentCoa
+                            ? resolveAccountTypeClassification(currentCoa.accountType, workspace.masterOptions).baseGroup
+                            : null;
+                          let nextCoaId = prev.coaAccountId;
+                          if (nextIsOd) {
+                            if (!prev.coaAccountId || prev.coaAccountId === 'acc-1010' || prev.coaAccountId === 'acc-1020' || currentCoaGroup !== 'LIABILITY') {
+                              nextCoaId = '__CREATE_NEW__';
+                            }
+                          } else {
+                            if (!prev.coaAccountId || prev.coaAccountId === '__CREATE_NEW__' || prev.coaAccountId === 'acc-2050' || currentCoaGroup === 'LIABILITY') {
+                              nextCoaId = meta.baseBehavior === 'CASH' ? 'acc-1010' : 'acc-1020';
+                            } else if (meta.baseBehavior === 'CASH' && prev.coaAccountId === 'acc-1020') {
+                              nextCoaId = 'acc-1010';
+                            } else if (meta.baseBehavior === 'BANK' && prev.coaAccountId === 'acc-1010') {
+                              nextCoaId = 'acc-1020';
+                            }
+                          }
+                          return {
+                            ...prev,
+                            accountType: val,
+                            coaAccountId: nextCoaId,
+                            openingNature: nextIsOd ? 'CR' : 'DR'
+                          };
+                        });
+                      }}
+                      className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
+                    >
+                      {registerTypeOptions.map(opt => (
+                        <option key={opt.code} value={opt.code}>
+                          {opt.code === opt.label.toUpperCase() ? opt.label : `${opt.label} (${opt.code})`}
+                        </option>
+                      ))}
+                      <option value="__CREATE_NEW__">+ Add New Register Type</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      {isOdType ? 'Opening Overdraft Balance (₹)' : 'Opening Balance (₹)'}
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      min={isOdType ? '0' : undefined}
+                      value={accForm.openingBalance}
+                      onChange={e => setAccForm({ ...accForm, openingBalance: Number(e.target.value) })}
+                      className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono"
+                    />
+                  </div>
                 </div>
-              )}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+
+                {isOdType ? (
+                  <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs space-y-2">
+                    <div className="font-semibold text-rose-800">
+                      Accounting Group: Liabilities → Loans &amp; Borrowings (Normal Balance: Credit)
+                    </div>
+                    <p className="text-[11px] text-rose-700">
+                      Overdraft facilities are automatically classified as Current Liabilities on the Trial Balance and Balance Sheet, never under Asset Bank Accounts.
+                    </p>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-rose-800 mb-1">Opening Balance Nature</label>
+                      <select
+                        value={accForm.openingNature}
+                        onChange={e => setAccForm({ ...accForm, openingNature: e.target.value === 'DR' ? 'DR' : 'CR' })}
+                        className="w-full text-xs border border-rose-200 rounded-lg px-2.5 py-1.5 bg-white text-slate-900"
+                      >
+                        <option value="CR">Cr — Overdraft Utilized / Borrowed Liability (Recommended)</option>
+                        <option value="DR">Dr — Positive Surplus in OD Account</option>
+                      </select>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-[11px] text-slate-600">
+                    Accounting Group: <strong className="text-slate-800">Assets → {currentRegMeta.coaSubType}</strong> (Normal Balance: Debit)
+                  </div>
+                )}
+
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Register Type *</label>
-                  <select
-                    value={accForm.accountType}
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Account Display Name *</label>
+                  <input
+                    type="text"
+                    required
+                    value={accForm.accountName}
                     onChange={e => {
                       const val = e.target.value;
-                      if (val === '__CREATE_NEW__') {
-                        setIsCreateRegisterTypeOpen(true);
-                        return;
-                      }
-                      const behav = resolveRegisterMeta(val, registerTypeOptions).baseBehavior;
-                      setAccForm(prev => ({
-                        ...prev,
-                        accountType: val,
-                        coaAccountId:
-                          prev.coaAccountId === 'acc-1010' || prev.coaAccountId === 'acc-1020' || !prev.coaAccountId
-                            ? behav === 'CASH'
-                              ? 'acc-1010'
-                              : 'acc-1020'
-                            : prev.coaAccountId
-                      }));
+                      setAccForm(prev => {
+                        if (!isOdType && !prev.id && isOverdraftName(val)) {
+                          const odOpt = registerTypeOptions.find(
+                            o => resolveRegisterTypeBehavior(o.code, registerTypeOptions) === 'OVERDRAFT'
+                          );
+                          return {
+                            ...prev,
+                            accountName: val,
+                            accountType: odOpt?.code || 'OVERDRAFT',
+                            coaAccountId: '__CREATE_NEW__',
+                            openingNature: 'CR'
+                          };
+                        }
+                        return { ...prev, accountName: val };
+                      });
                     }}
+                    placeholder={isOdType ? 'e.g. HDFC Overdraft A/C / SBI OD Facility' : 'e.g. HDFC Current Account / Site Petty Cash'}
+                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Linked Chart of Accounts Ledger *
+                  </label>
+                  <select
+                    value={accForm.coaAccountId}
+                    onChange={e => setAccForm({ ...accForm, coaAccountId: e.target.value })}
                     className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
                   >
-                    {registerTypeOptions.map(opt => (
-                      <option key={opt.code} value={opt.code}>
-                        {opt.code === opt.label.toUpperCase() ? opt.label : `${opt.label} (${opt.code})`}
+                    <option value="__CREATE_NEW__">
+                      {isOdType
+                        ? '+ Create Dedicated Liability Ledger (Liabilities → Loans & Borrowings)'
+                        : `+ Create Dedicated Asset Ledger (${currentRegMeta.coaSubType})`}
+                    </option>
+                    {compatibleCoaAccounts.map(a => (
+                      <option key={a.id} value={a.id}>
+                        {a.code} — {a.name} ({a.accountType} · {a.subType})
                       </option>
                     ))}
-                    <option value="__CREATE_NEW__">+ Add New Register Type</option>
                   </select>
                 </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Opening Balance (₹)</label>
-                  <input
-                    type="number"
-                    step="0.01"
-                    value={accForm.openingBalance}
-                    onChange={e => setAccForm({ ...accForm, openingBalance: Number(e.target.value) })}
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono"
-                  />
-                </div>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Account Display Name *</label>
-                <input
-                  type="text"
-                  required
-                  value={accForm.accountName}
-                  onChange={e => setAccForm({ ...accForm, accountName: e.target.value })}
-                  placeholder="e.g. HDFC Current Account / Site Petty Cash"
-                  className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
-                />
-              </div>
-              {resolveRegisterMeta(accForm.accountType, registerTypeOptions).baseBehavior === 'BANK' && (
-                <>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">Bank Name</label>
-                      <input
-                        type="text"
-                        value={accForm.bankName}
-                        onChange={e => setAccForm({ ...accForm, bankName: e.target.value })}
-                        className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
-                      />
+
+                {showBankFields && (
+                  <>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Bank Name</label>
+                        <input
+                          type="text"
+                          value={accForm.bankName}
+                          onChange={e => setAccForm({ ...accForm, bankName: e.target.value })}
+                          className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Branch</label>
+                        <input
+                          type="text"
+                          value={accForm.branch}
+                          onChange={e => setAccForm({ ...accForm, branch: e.target.value })}
+                          className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
+                        />
+                      </div>
                     </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">Branch</label>
-                      <input
-                        type="text"
-                        value={accForm.branch}
-                        onChange={e => setAccForm({ ...accForm, branch: e.target.value })}
-                        className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
-                      />
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">Account Number</label>
+                        <input
+                          type="text"
+                          value={accForm.accountNumber}
+                          onChange={e => setAccForm({ ...accForm, accountNumber: e.target.value })}
+                          className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-700 mb-1">IFSC Code</label>
+                        <input
+                          type="text"
+                          value={accForm.ifscCode}
+                          onChange={e => setAccForm({ ...accForm, ifscCode: e.target.value })}
+                          className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono uppercase"
+                        />
+                      </div>
                     </div>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">Account Number</label>
-                      <input
-                        type="text"
-                        value={accForm.accountNumber}
-                        onChange={e => setAccForm({ ...accForm, accountNumber: e.target.value })}
-                        className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs font-semibold text-slate-700 mb-1">IFSC Code</label>
-                      <input
-                        type="text"
-                        value={accForm.ifscCode}
-                        onChange={e => setAccForm({ ...accForm, ifscCode: e.target.value })}
-                        className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono uppercase"
-                      />
-                    </div>
-                  </div>
-                </>
-              )}
-              <div className="flex flex-wrap items-center gap-4">
-                <label className="inline-flex items-center gap-2 text-xs text-slate-700 font-medium cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={accForm.isPrimary}
-                    onChange={e => setAccForm({ ...accForm, isPrimary: e.target.checked })}
-                  />
-                  Set as Primary Account
-                </label>
-                {accForm.id && (
+                  </>
+                )}
+
+                <div className="flex flex-wrap items-center gap-4">
                   <label className="inline-flex items-center gap-2 text-xs text-slate-700 font-medium cursor-pointer">
                     <input
                       type="checkbox"
-                      checked={accForm.isActive}
-                      onChange={e => setAccForm({ ...accForm, isActive: e.target.checked })}
+                      checked={accForm.isPrimary}
+                      onChange={e => setAccForm({ ...accForm, isPrimary: e.target.checked })}
                     />
-                    Active Register
+                    Set as Primary Account
                   </label>
-                )}
-              </div>
-              <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setIsAccountModalOpen(false)}
-                  className="px-4 py-2 text-xs font-semibold text-slate-600 cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingAcc}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-amber-500 hover:bg-amber-600 rounded-lg cursor-pointer"
-                >
-                  {savingAcc ? 'Saving...' : 'Save Register'}
-                </button>
-              </div>
-            </form>
+                  {accForm.id && (
+                    <label className="inline-flex items-center gap-2 text-xs text-slate-700 font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={accForm.isActive}
+                        onChange={e => setAccForm({ ...accForm, isActive: e.target.checked })}
+                      />
+                      Active Register
+                    </label>
+                  )}
+                </div>
+                <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setIsAccountModalOpen(false)}
+                    className="px-4 py-2 text-xs font-semibold text-slate-600 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingAcc}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-amber-500 hover:bg-amber-600 rounded-lg cursor-pointer"
+                  >
+                    {savingAcc ? 'Saving...' : 'Save Register'}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       <CreateMasterOptionModal
         isOpen={isCreateRegisterTypeOpen}
@@ -1960,16 +2242,17 @@ export const CashBankTab: React.FC<CashBankTabProps> = ({
         onClose={() => setIsCreateRegisterTypeOpen(false)}
         onCreated={created => {
           setCreatedRegisterTypes(prev => [...prev.filter(x => x.code !== created.code), created]);
-          const behav = String(created.metadata?.baseBehavior || '').toUpperCase() === 'CASH' ? 'CASH' : 'BANK';
+          const behav = resolveRegisterTypeBehavior(created.code, [...registerTypeOptions, created]);
           setAccForm(prev => ({
             ...prev,
             accountType: created.code,
             coaAccountId:
-              prev.coaAccountId === 'acc-1010' || prev.coaAccountId === 'acc-1020' || !prev.coaAccountId
-                ? behav === 'CASH'
-                  ? 'acc-1010'
-                  : 'acc-1020'
-                : prev.coaAccountId
+              behav === 'OVERDRAFT'
+                ? '__CREATE_NEW__'
+                : behav === 'CASH'
+                ? 'acc-1010'
+                : 'acc-1020',
+            openingNature: behav === 'OVERDRAFT' ? 'CR' : 'DR'
           }));
           showToast(`Register Type "${created.label}" created and selected.`, 'success');
           void onRefresh();

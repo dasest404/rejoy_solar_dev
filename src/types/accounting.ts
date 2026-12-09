@@ -7,7 +7,9 @@ export type FinanceMasterOptionGroup =
 export interface FinanceMasterOptionMetadata {
   baseGroup?: 'ASSET' | 'LIABILITY' | 'EQUITY' | 'REVENUE' | 'EXPENSE' | string;
   normalBalance?: 'DEBIT' | 'CREDIT' | string;
-  baseBehavior?: 'BANK' | 'CASH' | string;
+  baseBehavior?: 'BANK' | 'CASH' | 'OVERDRAFT' | string;
+  accountGroup?: string;
+  coaSubType?: string;
   requiresEmployee?: boolean;
   requireApproval?: boolean;
   description?: string;
@@ -106,7 +108,7 @@ export interface JournalEntry {
 export interface BankAccount {
   id: string;
   accountName: string;
-  accountType: 'CASH' | 'BANK' | (string & {});
+  accountType: 'CASH' | 'BANK' | 'OVERDRAFT' | (string & {});
   bankName?: string;
   accountNumber?: string;
   ifscCode?: string;

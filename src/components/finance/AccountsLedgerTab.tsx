@@ -15,6 +15,9 @@ import { apiClient } from '../../services/apiClient';
 import {
   buildAccountLedger,
   buildTrialBalance,
+  resolveAccountTypeClassification,
+  resolveRegisterTypeBehavior,
+  isOverdraftName,
   formatINR,
   formatDateIN,
   round2,
@@ -84,6 +87,7 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
     description: ''
   });
   const [savingAccount, setSavingAccount] = useState(false);
+  const [accountError, setAccountError] = useState<string | null>(null);
   const [createdAccountTypes, setCreatedAccountTypes] = useState<FinanceMasterOption[]>([]);
   const [isCreateAccountTypeOpen, setIsCreateAccountTypeOpen] = useState(false);
 
@@ -194,6 +198,16 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
     return Array.from(merged.values());
   }, [allMasterOptions]);
 
+  const coaLinkedOdBankIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const b of workspace.bankAccounts || []) {
+      if (b.coaAccountId && resolveRegisterTypeBehavior(b.accountType, allMasterOptions) === 'OVERDRAFT') {
+        set.add(b.coaAccountId);
+      }
+    }
+    return set;
+  }, [workspace.bankAccounts, allMasterOptions]);
+
   const ledgerCreditors = useMemo(() => {
     const base = workspace.creditors || [];
     if (!selectedCreditorCache || base.some(c => c.id === selectedCreditorCache.id)) {
@@ -285,6 +299,7 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
 
   const openNewAccount = () => {
     setEditingAccount(null);
+    setAccountError(null);
     setAccountForm({
       code: '',
       name: '',
@@ -298,11 +313,15 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
 
   const openEditAccount = (acc: ChartAccount) => {
     setEditingAccount(acc);
+    setAccountError(null);
+    const linkedOd = coaLinkedOdBankIds.has(acc.id);
+    const cls = resolveAccountTypeClassification(acc.accountType, allMasterOptions);
+    const mustBeLiability = linkedOd || isOverdraftName(acc.name);
     setAccountForm({
       code: acc.code,
       name: acc.name,
-      accountType: acc.accountType,
-      subType: acc.subType,
+      accountType: mustBeLiability && cls.baseGroup !== 'LIABILITY' ? 'LIABILITY' : acc.accountType,
+      subType: mustBeLiability && (!acc.subType || acc.subType.toLowerCase() === 'bank') ? 'Loans & Borrowings' : acc.subType,
       openingBalance: acc.openingBalance,
       description: acc.description || ''
     });
@@ -312,6 +331,18 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
   const handleSaveAccount = async (e: React.FormEvent) => {
     e.preventDefault();
     if (savingAccount) return;
+    setAccountError(null);
+
+    const cls = resolveAccountTypeClassification(accountForm.accountType, allMasterOptions);
+    const isOd = isOverdraftName(accountForm.name) || Boolean(editingAccount && coaLinkedOdBankIds.has(editingAccount.id));
+    if (isOd && cls.baseGroup !== 'LIABILITY') {
+      const msg =
+        'Overdraft / OD accounts must be classified under Liability → Loans & Borrowings (Normal Balance: Credit) and cannot be saved under Assets.';
+      setAccountError(msg);
+      showToast(msg, 'error');
+      return;
+    }
+
     setSavingAccount(true);
     try {
       await apiClient.saveAccountingAccount({
@@ -319,7 +350,7 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
         code: accountForm.code.trim(),
         name: accountForm.name.trim(),
         accountType: accountForm.accountType,
-        subType: accountForm.subType.trim(),
+        subType: accountForm.subType.trim() || (isOd ? 'Loans & Borrowings' : ''),
         openingBalance: Number(accountForm.openingBalance || 0),
         description: accountForm.description.trim()
       });
@@ -327,7 +358,9 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
       await onRefresh();
       showToast(`Account ${accountForm.code} saved.`, 'success');
     } catch (err: any) {
-      showToast(err?.message || 'Failed to save account', 'error');
+      const msg = err?.message || 'Failed to save account';
+      setAccountError(msg);
+      showToast(msg, 'error');
     } finally {
       setSavingAccount(false);
     }
@@ -1494,116 +1527,194 @@ export const AccountsLedgerTab: React.FC<AccountsLedgerTabProps> = ({
       )}
 
       {/* Account Modal */}
-      {isAccountModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/50">
-          <div className="w-full max-w-md bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xl max-h-[90vh] flex flex-col">
-            <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50 shrink-0">
-              <h3 className="text-sm font-bold text-slate-900">
-                {editingAccount ? `Edit Account ${editingAccount.code}` : 'New Chart of Accounts Ledger'}
-              </h3>
-              <button type="button" onClick={() => setIsAccountModalOpen(false)} className="text-slate-400 hover:text-slate-600 p-1">
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <form onSubmit={handleSaveAccount} className="p-4 sm:p-5 space-y-3 overflow-y-auto">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+      {isAccountModalOpen && (() => {
+        const cls = resolveAccountTypeClassification(accountForm.accountType, allMasterOptions);
+        const linkedOd = Boolean(editingAccount && coaLinkedOdBankIds.has(editingAccount.id));
+        const indicatesOd = linkedOd || isOverdraftName(accountForm.name);
+        const selectableAccountTypes = indicatesOd
+          ? accountTypeOptions.filter(opt => resolveAccountTypeClassification(opt.code, allMasterOptions).baseGroup === 'LIABILITY')
+          : accountTypeOptions;
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/50">
+            <div className="w-full max-w-md bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xl max-h-[90vh] flex flex-col">
+              <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50 shrink-0">
+                <h3 className="text-sm font-bold text-slate-900">
+                  {editingAccount ? `Edit Account ${editingAccount.code}` : 'New Chart of Accounts Ledger'}
+                </h3>
+                <button type="button" onClick={() => setIsAccountModalOpen(false)} className="text-slate-400 hover:text-slate-600 p-1">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <form onSubmit={handleSaveAccount} className="p-4 sm:p-5 space-y-3 overflow-y-auto">
+                {accountError && (
+                  <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{accountError}</span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Account Code *</label>
+                    <input
+                      type="text"
+                      required
+                      value={accountForm.code}
+                      onChange={e => setAccountForm({ ...accountForm, code: e.target.value })}
+                      placeholder={indicatesOd ? 'e.g. 2051' : 'e.g. 5095'}
+                      className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Account Type *</label>
+                    <select
+                      value={accountForm.accountType}
+                      onChange={e => {
+                        const val = e.target.value;
+                        if (val === '__CREATE_NEW__') {
+                          setIsCreateAccountTypeOpen(true);
+                          return;
+                        }
+                        const nextCls = resolveAccountTypeClassification(val, allMasterOptions);
+                        if (indicatesOd && nextCls.baseGroup !== 'LIABILITY') {
+                          setAccountError('Overdraft accounts must remain under Liability.');
+                          return;
+                        }
+                        setAccountError(null);
+                        setAccountForm(prev => ({
+                          ...prev,
+                          accountType: val as AccountType,
+                          subType:
+                            nextCls.baseGroup === 'LIABILITY' && indicatesOd
+                              ? 'Loans & Borrowings'
+                              : prev.subType
+                        }));
+                      }}
+                      disabled={Boolean(editingAccount?.isSystem)}
+                      className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
+                    >
+                      {selectableAccountTypes.map(opt => (
+                        <option key={opt.code} value={opt.code}>
+                          {opt.code === opt.label.toUpperCase() ? opt.code : `${opt.label} (${opt.code})`}
+                        </option>
+                      ))}
+                      {!editingAccount?.isSystem && (
+                        <option value="__CREATE_NEW__">+ Create New Account Type</option>
+                      )}
+                    </select>
+                  </div>
+                </div>
+
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Account Code *</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Account Name *</label>
                   <input
                     type="text"
                     required
-                    value={accountForm.code}
-                    onChange={e => setAccountForm({ ...accountForm, code: e.target.value })}
-                    placeholder="e.g. 5095"
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Account Type *</label>
-                  <select
-                    value={accountForm.accountType}
+                    value={accountForm.name}
                     onChange={e => {
                       const val = e.target.value;
-                      if (val === '__CREATE_NEW__') {
-                        setIsCreateAccountTypeOpen(true);
-                        return;
-                      }
-                      setAccountForm({ ...accountForm, accountType: val as AccountType });
+                      setAccountError(null);
+                      setAccountForm(prev => {
+                        if (isOverdraftName(val)) {
+                          const prevCls = resolveAccountTypeClassification(prev.accountType, allMasterOptions);
+                          return {
+                            ...prev,
+                            name: val,
+                            accountType: prevCls.baseGroup === 'LIABILITY' ? prev.accountType : 'LIABILITY',
+                            subType:
+                              !prev.subType || prev.subType === 'Operating Expense' || prev.subType.toLowerCase() === 'bank'
+                                ? 'Loans & Borrowings'
+                                : prev.subType
+                          };
+                        }
+                        return { ...prev, name: val };
+                      });
                     }}
-                    disabled={Boolean(editingAccount?.isSystem)}
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 bg-white"
-                  >
-                    {accountTypeOptions.map(opt => (
-                      <option key={opt.code} value={opt.code}>
-                        {opt.code === opt.label.toUpperCase() ? opt.code : `${opt.label} (${opt.code})`}
-                      </option>
-                    ))}
-                    {!editingAccount?.isSystem && (
-                      <option value="__CREATE_NEW__">+ Create New Account Type</option>
-                    )}
-                  </select>
-                </div>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Account Name *</label>
-                <input
-                  type="text"
-                  required
-                  value={accountForm.name}
-                  onChange={e => setAccountForm({ ...accountForm, name: e.target.value })}
-                  className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
-                />
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Sub-Group</label>
-                  <input
-                    type="text"
-                    value={accountForm.subType}
-                    onChange={e => setAccountForm({ ...accountForm, subType: e.target.value })}
+                    placeholder={indicatesOd ? 'e.g. HDFC Bank Overdraft A/C' : 'e.g. Office Utilities / Solar Equipment'}
                     className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
                   />
                 </div>
+
+                <div
+                  className={`px-3 py-2 rounded-lg border text-[11px] ${
+                    indicatesOd
+                      ? 'bg-rose-50 border-rose-200 text-rose-800'
+                      : 'bg-slate-50 border-slate-200 text-slate-600'
+                  }`}
+                >
+                  Classification: <strong className="font-semibold">{cls.baseGroup}</strong> · Normal Balance:{' '}
+                  <strong className="font-semibold">{cls.isDebitNormal ? 'Debit (Dr)' : 'Credit (Cr)'}</strong>
+                  {indicatesOd && ' · Auto-locked to Liability for Overdraft facility'}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">Sub-Group</label>
+                    <input
+                      type="text"
+                      list="coa-subgroup-suggestions"
+                      value={accountForm.subType}
+                      onChange={e => setAccountForm({ ...accountForm, subType: e.target.value })}
+                      className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
+                    />
+                    <datalist id="coa-subgroup-suggestions">
+                      <option value="Loans & Borrowings" />
+                      <option value="Cash" />
+                      <option value="Bank" />
+                      <option value="Current Asset" />
+                      <option value="Fixed Asset" />
+                      <option value="Current Liability" />
+                      <option value="Tax Liability" />
+                      <option value="Equity" />
+                      <option value="Operating Revenue" />
+                      <option value="Direct Cost" />
+                      <option value="Operating Expense" />
+                    </datalist>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Opening Balance (₹ · {cls.isDebitNormal ? 'Dr' : 'Cr'})
+                    </label>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={accountForm.openingBalance}
+                      onChange={e => setAccountForm({ ...accountForm, openingBalance: Number(e.target.value) })}
+                      className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono"
+                    />
+                  </div>
+                </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Opening Balance (₹)</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Description</label>
                   <input
-                    type="number"
-                    step="0.01"
-                    value={accountForm.openingBalance}
-                    onChange={e => setAccountForm({ ...accountForm, openingBalance: Number(e.target.value) })}
-                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2 font-mono"
+                    type="text"
+                    value={accountForm.description}
+                    onChange={e => setAccountForm({ ...accountForm, description: e.target.value })}
+                    className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
                   />
                 </div>
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Description</label>
-                <input
-                  type="text"
-                  value={accountForm.description}
-                  onChange={e => setAccountForm({ ...accountForm, description: e.target.value })}
-                  className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
-                />
-              </div>
-              <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setIsAccountModalOpen(false)}
-                  className="px-3.5 py-2 text-xs font-semibold text-slate-600 cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={savingAccount}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-amber-500 hover:bg-amber-600 rounded-lg cursor-pointer disabled:opacity-50"
-                >
-                  {savingAccount ? 'Saving...' : 'Save Account'}
-                </button>
-              </div>
-            </form>
+                <div className="flex flex-wrap justify-end gap-2 pt-3 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setIsAccountModalOpen(false)}
+                    className="px-3.5 py-2 text-xs font-semibold text-slate-600 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingAccount}
+                    className="px-4 py-2 text-xs font-semibold text-white bg-amber-500 hover:bg-amber-600 rounded-lg cursor-pointer disabled:opacity-50"
+                  >
+                    {savingAccount ? 'Saving...' : 'Save Account'}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       <CreateMasterOptionModal
         isOpen={isCreateAccountTypeOpen}

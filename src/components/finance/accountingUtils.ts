@@ -94,6 +94,37 @@ export const resolveAccountTypeClassification = (
   };
 };
 
+export const OVERDRAFT_TEXT_REGEX = /\b(overdraft|od\s*a\/c|od\s*account|od\s*facility|bank\s*od|cc\s*\/?\s*od|od)\b/i;
+
+export const isOverdraftName = (value?: string | null): boolean =>
+  OVERDRAFT_TEXT_REGEX.test(String(value || '').trim());
+
+export const resolveRegisterTypeBehavior = (
+  accountType?: string | null,
+  masterOptions?: FinanceMasterOption[]
+): 'CASH' | 'BANK' | 'OVERDRAFT' => {
+  const normalized = String(accountType || 'BANK').trim().toUpperCase();
+  const found = (masterOptions || []).find(
+    o => o.optionGroup === 'REGISTER_TYPE' && String(o.code || '').toUpperCase() === normalized
+  );
+  const metaBehav = String(found?.metadata?.baseBehavior || '').trim().toUpperCase();
+  if (
+    metaBehav === 'OVERDRAFT' ||
+    normalized === 'OVERDRAFT' ||
+    normalized === 'OD' ||
+    normalized === 'BANK_OD' ||
+    normalized === 'BANK_OVERDRAFT' ||
+    isOverdraftName(found?.label) ||
+    isOverdraftName(normalized.replace(/_/g, ' '))
+  ) {
+    return 'OVERDRAFT';
+  }
+  if (metaBehav === 'CASH' || normalized === 'CASH') {
+    return 'CASH';
+  }
+  return 'BANK';
+};
+
 export const isDebitNormalAccount = (type: AccountType, masterOptions?: FinanceMasterOption[]): boolean =>
   resolveAccountTypeClassification(type, masterOptions).isDebitNormal;
 
@@ -1063,23 +1094,28 @@ export function buildCashFlowStatement(
   endDate?: string,
   masterOptions?: FinanceMasterOption[]
 ): CashFlowResult {
+  const accById = new Map((accounts || []).map(a => [a.id, a]));
   const cashCoaIds = new Set<string>(
     (accounts || [])
-      .filter(
-        a =>
-          resolveAccountTypeClassification(a.accountType, masterOptions).baseGroup === 'ASSET' &&
-          (a.subType.toLowerCase().includes('cash') ||
-            a.subType.toLowerCase().includes('bank') ||
-            a.code === '1010' ||
-            a.code === '1020')
-      )
+      .filter(a => {
+        const cls = resolveAccountTypeClassification(a.accountType, masterOptions);
+        if (cls.baseGroup !== 'ASSET') return false;
+        const sub = (a.subType || '').toLowerCase();
+        return sub.includes('cash') || sub.includes('bank') || a.code === '1010' || a.code === '1020';
+      })
       .map(a => a.id)
   );
   (bankAccounts || []).forEach(b => {
-    if (b.coaAccountId) cashCoaIds.add(b.coaAccountId);
+    if (!b.coaAccountId) return;
+    const regBehavior = resolveRegisterTypeBehavior(b.accountType, masterOptions);
+    if (regBehavior === 'OVERDRAFT') return;
+    const linkedCoa = accById.get(b.coaAccountId);
+    if (linkedCoa && resolveAccountTypeClassification(linkedCoa.accountType, masterOptions).baseGroup !== 'ASSET') {
+      return;
+    }
+    cashCoaIds.add(b.coaAccountId);
   });
 
-  const accById = new Map((accounts || []).map(a => [a.id, a]));
   const posted = getPostedJournals(journals);
 
   // Opening cash balance: CoA opening balances + movements before startDate
@@ -1124,7 +1160,15 @@ export function buildCashFlowStatement(
     });
     const hasEquityOrLoanCounterpart = nonCashLines.some(l => {
       const a = accById.get(l.accountId);
-      return a && (resolveAccountTypeClassification(a.accountType, masterOptions).baseGroup === 'EQUITY' || a.subType.toLowerCase().includes('loan'));
+      if (!a) return false;
+      const cls = resolveAccountTypeClassification(a.accountType, masterOptions);
+      const sub = (a.subType || '').toLowerCase();
+      return (
+        cls.baseGroup === 'EQUITY' ||
+        sub.includes('loan') ||
+        sub.includes('borrowing') ||
+        isOverdraftName(a.name)
+      );
     });
 
     const absAmt = Math.abs(round2(cashDelta));
