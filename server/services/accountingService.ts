@@ -807,7 +807,7 @@ class AccountingService {
       }
     }
 
-    // Seed default Cash & Primary Bank accounts if empty
+    // Seed default Cash & Primary Bank accounts if empty (and guarantee a Cash account exists if none seeded yet)
     const [bankCountRows]: any = await pool.query('SELECT COUNT(*) AS cnt FROM `solar_acc_bank_accounts`');
     if (Number(bankCountRows?.[0]?.cnt || 0) === 0) {
       await pool.query(
@@ -816,6 +816,16 @@ class AccountingService {
          ('bank-cash-main', 'Office Petty Cash Register', 'CASH', 'Cash Drawer', 'CASH-01', '', 'Head Office', 'acc-1010', 0, 0, 0, 1),
          ('bank-main-current', 'Primary Corporate Current Account', 'BANK', 'Operating Bank', 'REJOY-CORP-001', '', 'Main Branch', 'acc-1020', 0, 0, 1, 1)`
       );
+    } else {
+      const [cashCheckRows]: any = await pool.query(
+        "SELECT COUNT(*) AS cnt FROM `solar_acc_bank_accounts` WHERE UPPER(`account_type`) = 'CASH' OR `id` = 'bank-cash-main'"
+      );
+      if (Number(cashCheckRows?.[0]?.cnt || 0) === 0) {
+        await pool.query(
+          `INSERT IGNORE INTO \`solar_acc_bank_accounts\` (\`id\`, \`account_name\`, \`account_type\`, \`bank_name\`, \`account_number\`, \`ifsc_code\`, \`branch\`, \`coa_account_id\`, \`opening_balance\`, \`current_balance\`, \`is_primary\`, \`is_active\`)
+           VALUES ('bank-cash-main', 'Office Petty Cash Register', 'CASH', 'Cash Drawer', 'CASH-01', '', 'Head Office', 'acc-1010', 0, 0, 0, 1)`
+        );
+      }
     }
 
     // Seed default accounting settings row
@@ -3777,14 +3787,35 @@ class AccountingService {
 
       const [existingRows]: any = await conn.query('SELECT * FROM `solar_expenses` WHERE `id` = ? LIMIT 1 FOR UPDATE', [id]);
       const existing = existingRows?.[0];
+      if (existing && (String(existing.settlement_method || '').toUpperCase() === 'PAYROLL' || String(existing.payslip_id || '').trim() !== '')) {
+        throw createHttpError(
+          `This expense claim is already linked to Payslip ${existing.payslip_number || existing.payslip_id} and cannot be modified here.`,
+          400
+        );
+      }
+
       const wasPaidOrPosted = Boolean(existing && (existing.status === 'PAID' || existing.journal_entry_id));
+      const requestedMarkAsPaid = Boolean(data.markAsPaid) || String(data.status || '').trim().toUpperCase() === 'PAID';
+      const shouldPayNow = wasPaidOrPosted || requestedMarkAsPaid;
+      const actorRoleUpper = String(actor?.role || '').trim().toUpperCase();
+      const actorName = String(actor?.name || actor?.email || 'Admin').trim();
+
+      if (shouldPayNow && !['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'].includes(actorRoleUpper)) {
+        throw createHttpError(
+          wasPaidOrPosted
+            ? 'Access denied: Admin or Accountant authorization is required to edit a disbursed expense.'
+            : 'Access denied: Admin or Accountant authorization is required to record an immediate expense payment.',
+          403
+        );
+      }
+
+      const requestedPaidDate = data.paidDate ? (toSqlDate(data.paidDate) || expDate) : expDate;
       if (wasPaidOrPosted) {
-        const actorRoleUpper = String(actor?.role || '').trim().toUpperCase();
-        if (!['ADMIN', 'SUPER ADMIN', 'ACCOUNTANT'].includes(actorRoleUpper)) {
-          throw createHttpError('Access denied: Admin or Accountant authorization is required to edit a disbursed expense.', 403);
-        }
         const oldExpDate = toSqlDate(existing.expense_date) || todaySql();
         await this.assertNotLockedDate(conn, oldExpDate);
+        await this.assertNotLockedDate(conn, expDate);
+      } else if (shouldPayNow) {
+        await this.assertNotLockedDate(conn, requestedPaidDate);
         await this.assertNotLockedDate(conn, expDate);
       }
 
@@ -3807,8 +3838,8 @@ class AccountingService {
         throw createHttpError('GST amount cannot be negative.', 400);
       }
       const itcEligible = Boolean(data.itcEligible && gstAmount > 0);
-      const rawEntryType = String(data.expenseType || 'DIRECT_EXPENSE').trim().toUpperCase();
-      let expenseType = rawEntryType || 'DIRECT_EXPENSE';
+      const rawEntryType = String(data.expenseType || existing?.expense_type || 'DIRECT_EXPENSE').trim().toUpperCase();
+      const expenseType = rawEntryType || 'DIRECT_EXPENSE';
       let requiresEmployee = expenseType === 'REIMBURSEMENT';
       let customRequireApproval = expenseType === 'REIMBURSEMENT';
 
@@ -3827,7 +3858,7 @@ class AccountingService {
         } catch {}
       }
 
-      let vendorId = String(data.vendorId || '').trim();
+      const vendorId = String(data.vendorId || '').trim();
       let resolvedVendorName = '';
       if (vendorId) {
         const [vRows]: any = await conn.query('SELECT `id`, `name` FROM `solar_vendors` WHERE `id` = ? LIMIT 1', [vendorId]);
@@ -3837,7 +3868,7 @@ class AccountingService {
         resolvedVendorName = String(vRows[0].name || '').trim();
       }
 
-      let creditorId = String(data.creditorId || '').trim();
+      const creditorId = String(data.creditorId || '').trim();
       let creditorName = '';
       if (creditorId) {
         const [cRows]: any = await conn.query('SELECT `id`, `name` FROM `solar_acc_creditors` WHERE `id` = ? LIMIT 1', [creditorId]);
@@ -3860,8 +3891,47 @@ class AccountingService {
         String(data.category ?? '').trim() ||
         String(existing?.category || '').trim() ||
         'General Expense';
+
+      // Validate explicit Bank/Cash account (mandatory when recording/editing an actual payment; optional when unpaid/pending)
+      const providedBankId =
+        data.bankAccountId !== undefined
+          ? String(data.bankAccountId || '').trim()
+          : String(existing?.bank_account_id || '').trim();
+
+      let selectedBank: any = null;
+      if (shouldPayNow) {
+        const candidateBankId = providedBankId || String(existing?.bank_account_id || '').trim();
+        if (!candidateBankId) {
+          throw createHttpError('Please select a Cash or Bank account to record this payment.', 400);
+        }
+        const [bankRows]: any = await conn.query(
+          'SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1 FOR UPDATE',
+          [candidateBankId]
+        );
+        selectedBank = bankRows?.[0] || null;
+        if (!selectedBank) {
+          throw createHttpError('Selected Cash/Bank account was not found.', 400);
+        }
+        if (Number(selectedBank.is_active ?? 1) === 0) {
+          throw createHttpError('Selected Cash/Bank account is inactive. Please choose an active account.', 400);
+        }
+      } else if (providedBankId) {
+        const [bankRows]: any = await conn.query(
+          'SELECT `id`, `account_name`, `is_active` FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1',
+          [providedBankId]
+        );
+        selectedBank = bankRows?.[0] || null;
+        if (!selectedBank) {
+          throw createHttpError('Selected Cash/Bank account was not found.', 400);
+        }
+        if (Number(selectedBank.is_active ?? 1) === 0) {
+          throw createHttpError('Selected Cash/Bank account is inactive. Please choose an active account.', 400);
+        }
+      }
+
       const resolvedPaymentMode =
         String(data.paymentMode ?? '').trim() ||
+        (shouldPayNow && selectedBank?.account_name ? String(selectedBank.account_name) : '') ||
         String(existing?.payment_mode || '').trim() ||
         'Bank Payment';
 
@@ -3923,26 +3993,77 @@ class AccountingService {
         if (hadPostedJournal) {
           await this.recalculateAccountBalances(conn);
         }
+      } else if (shouldPayNow) {
+        // Prevent duplicate EXPENSE_PAYMENT ledger postings for newly paid expenses
+        const [dupPaymentJeRows]: any = await conn.query(
+          "SELECT `id` FROM `solar_acc_journal_entries` WHERE `reference_type` = 'EXPENSE_PAYMENT' AND `reference_id` = ? LIMIT 1 FOR UPDATE",
+          [id]
+        );
+        if (dupPaymentJeRows?.length) {
+          throw createHttpError('A payment ledger entry already exists for this expense.', 400);
+        }
+        // If this unpaid claim previously posted an accrual journal on acc-2200, supersede it cleanly so edited amounts/accounts post accurately once
+        if (existing?.approval_journal_entry_id) {
+          const [accrualJes]: any = await conn.query(
+            "SELECT * FROM `solar_acc_journal_entries` WHERE (`id` = ? OR (`reference_type` = 'EXPENSE_ACCRUAL' AND `reference_id` = ?)) FOR UPDATE",
+            [existing.approval_journal_entry_id, id]
+          );
+          let removedAccrual = false;
+          for (const je of accrualJes || []) {
+            await this.assertNotLockedDate(conn, toSqlDate(je.entry_date) || expDate);
+            await conn.query('DELETE FROM `solar_acc_journal_lines` WHERE `journal_id` = ?', [je.id]);
+            await conn.query('DELETE FROM `solar_acc_journal_entries` WHERE `id` = ?', [je.id]);
+            removedAccrual = true;
+          }
+          if (removedAccrual) {
+            await this.recalculateAccountBalances(conn);
+          }
+        }
       }
 
       const needsApproval = Boolean(settings.require_expense_approval) && amount >= Number(settings.approval_threshold || 0);
-      let status = wasPaidOrPosted ? 'PAID' : (data.status && data.status !== 'PAID' ? data.status : '');
-      if (!status || (existing && existing.status === 'REJECTED')) {
+      let status = shouldPayNow ? 'PAID' : (data.status && data.status !== 'PAID' ? data.status : '');
+      if (!status || (existing && existing.status === 'REJECTED' && !shouldPayNow)) {
         status = (customRequireApproval || needsApproval) ? 'PENDING_APPROVAL' : 'APPROVED';
       }
 
+      const nowIso = new Date().toISOString();
       const expenseAccountId = data.expenseAccountId || existing?.expense_account_id || (requiresEmployee ? 'acc-5040' : 'acc-5050');
-      const approvedByValue = wasPaidOrPosted
-        ? (existing?.approved_by || String(actor?.name || 'Admin'))
-        : (status === 'APPROVED' ? String(actor?.name || 'Auto-Approved') : '');
-      const initialBankAccountId = wasPaidOrPosted
-        ? String(data.bankAccountId || existing?.bank_account_id || prevBankId || '').trim()
-        : String(data.bankAccountId || '').trim();
+      const approvedByValue = shouldPayNow
+        ? (existing?.approved_by || actorName)
+        : (status === 'APPROVED' ? (existing?.approved_by || actorName || 'Auto-Approved') : '');
+      const approvedAtValue = shouldPayNow
+        ? (existing?.approved_at || nowIso)
+        : (status === 'APPROVED' ? (existing?.approved_at || nowIso) : null);
+      const initialBankAccountId = selectedBank?.id || providedBankId || (wasPaidOrPosted ? prevBankId : '');
+      const settlementMethod = shouldPayNow ? 'SEPARATE_PAYMENT' : (existing?.settlement_method || 'NONE');
+      const paidAtValue = shouldPayNow ? (existing?.paid_at || nowIso) : null;
+      const paidByValue = shouldPayNow ? (existing?.paid_by || actorName) : '';
+      const approvalJournalToPersist = shouldPayNow ? '' : (existing?.approval_journal_entry_id || '');
+      const isEmployeeClaimFlag = (requiresEmployee || Boolean(Number(existing?.is_employee_claim || 0))) ? 1 : 0;
+
+      const history = this.parseJsonArraySafe(existing?.approval_history_json);
+      if (!existing) {
+        history.push(
+          this.buildHistoryEntry(
+            shouldPayNow ? 'RECORDED_AND_PAID' : 'SUBMITTED',
+            actor,
+            shouldPayNow && selectedBank ? `Recorded & paid via ${selectedBank.account_name}` : 'Recorded in finance workflow',
+            shouldPayNow ? { settlementMethod: 'SEPARATE_PAYMENT' } : undefined
+          )
+        );
+      } else if (!wasPaidOrPosted && shouldPayNow && selectedBank) {
+        history.push(
+          this.buildHistoryEntry('PAID', actor, `Paid via ${selectedBank.account_name}`, {
+            settlementMethod: 'SEPARATE_PAYMENT'
+          })
+        );
+      }
 
       await conn.query(
         `INSERT INTO \`solar_expenses\`
-         (\`id\`, \`expense_number\`, \`project_id\`, \`project_code\`, \`vendor_id\`, \`vendor_name\`, \`creditor_id\`, \`creditor_name\`, \`category\`, \`amount\`, \`tds_percentage\`, \`tds_amount\`, \`net_payable\`, \`expense_date\`, \`payment_mode\`, \`reference_no\`, \`notes\`, \`receipt_url\`, \`approved_by\`, \`expense_type\`, \`status\`, \`employee_id\`, \`employee_name\`, \`gst_amount\`, \`itc_eligible\`, \`bank_account_id\`, \`expense_account_id\`, \`journal_entry_id\`, \`rejection_reason\`, \`tally_sync_status\`)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', 'NOT SYNCED')
+         (\`id\`, \`expense_number\`, \`project_id\`, \`project_code\`, \`vendor_id\`, \`vendor_name\`, \`creditor_id\`, \`creditor_name\`, \`category\`, \`amount\`, \`tds_percentage\`, \`tds_amount\`, \`net_payable\`, \`expense_date\`, \`payment_mode\`, \`reference_no\`, \`notes\`, \`receipt_url\`, \`approved_by\`, \`approved_at\`, \`expense_type\`, \`is_employee_claim\`, \`status\`, \`employee_id\`, \`employee_name\`, \`gst_amount\`, \`itc_eligible\`, \`bank_account_id\`, \`expense_account_id\`, \`journal_entry_id\`, \`approval_journal_entry_id\`, \`settlement_method\`, \`paid_at\`, \`paid_by\`, \`approval_history_json\`, \`rejection_reason\`, \`tally_sync_status\`)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, '', 'NOT SYNCED')
          ON DUPLICATE KEY UPDATE
            \`project_id\` = VALUES(\`project_id\`), \`project_code\` = VALUES(\`project_code\`),
            \`vendor_id\` = VALUES(\`vendor_id\`), \`vendor_name\` = VALUES(\`vendor_name\`),
@@ -3952,36 +4073,34 @@ class AccountingService {
            \`tds_amount\` = VALUES(\`tds_amount\`), \`net_payable\` = VALUES(\`net_payable\`),
            \`expense_date\` = VALUES(\`expense_date\`), \`payment_mode\` = VALUES(\`payment_mode\`),
            \`reference_no\` = VALUES(\`reference_no\`), \`notes\` = VALUES(\`notes\`), \`receipt_url\` = VALUES(\`receipt_url\`),
-           \`approved_by\` = VALUES(\`approved_by\`), \`expense_type\` = VALUES(\`expense_type\`), \`status\` = VALUES(\`status\`),
+           \`approved_by\` = VALUES(\`approved_by\`), \`approved_at\` = VALUES(\`approved_at\`),
+           \`expense_type\` = VALUES(\`expense_type\`), \`is_employee_claim\` = VALUES(\`is_employee_claim\`), \`status\` = VALUES(\`status\`),
            \`employee_id\` = VALUES(\`employee_id\`), \`employee_name\` = VALUES(\`employee_name\`),
            \`gst_amount\` = VALUES(\`gst_amount\`), \`itc_eligible\` = VALUES(\`itc_eligible\`),
            \`bank_account_id\` = VALUES(\`bank_account_id\`), \`expense_account_id\` = VALUES(\`expense_account_id\`),
-           \`journal_entry_id\` = '', \`rejection_reason\` = ''`,
+           \`journal_entry_id\` = '', \`approval_journal_entry_id\` = VALUES(\`approval_journal_entry_id\`),
+           \`settlement_method\` = VALUES(\`settlement_method\`), \`paid_at\` = VALUES(\`paid_at\`), \`paid_by\` = VALUES(\`paid_by\`),
+           \`approval_history_json\` = VALUES(\`approval_history_json\`), \`rejection_reason\` = ''`,
         [
           id, expNo, data.projectId || '', data.projectCode || '',
           vendorId, storedVendorName, creditorId, creditorName,
           resolvedCategory, amount, tdsPercentage, tdsAmount, netPayable,
           expDate, resolvedPaymentMode,
           data.referenceNo || '', data.notes || '', data.receiptUrl || '',
-          approvedByValue,
-          expenseType, status, data.employeeId || '', employeeName,
-          gstAmount, itcEligible ? 1 : 0, initialBankAccountId, expenseAccountId
+          approvedByValue, approvedAtValue,
+          expenseType, isEmployeeClaimFlag, status, data.employeeId || '', employeeName,
+          gstAmount, itcEligible ? 1 : 0, initialBankAccountId, expenseAccountId,
+          approvalJournalToPersist, settlementMethod, paidAtValue, paidByValue, JSON.stringify(history)
         ]
       );
 
       let newJournalEntryId = '';
-      if (wasPaidOrPosted && (hadPostedJournal || initialBankAccountId)) {
-        const targetBankId = initialBankAccountId || 'bank-main-current';
-        let [bankRows]: any = await conn.query('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1', [targetBankId]);
-        if (!bankRows?.length) {
-          [bankRows] = await conn.query('SELECT * FROM `solar_acc_bank_accounts` WHERE `is_active` = 1 ORDER BY `is_primary` DESC, `id` ASC LIMIT 1');
-        }
-        const bank = bankRows?.[0];
-        if (!bank) {
-          throw createHttpError('Valid payment Cash/Bank account is required to re-post this paid expense.', 400);
-        }
-        const oldExpDate = toSqlDate(existing.expense_date) || todaySql();
-        const postDate = (prevJeDate && expDate === oldExpDate) ? prevJeDate : expDate;
+      if (shouldPayNow && selectedBank) {
+        const bank = selectedBank;
+        const oldExpDate = existing ? (toSqlDate(existing.expense_date) || todaySql()) : expDate;
+        const postDate = wasPaidOrPosted
+          ? ((prevJeDate && expDate === oldExpDate) ? prevJeDate : expDate)
+          : requestedPaidDate;
         const isItc = Boolean(itcEligible && gstAmount > 0 && gstAmount < amount);
         const netExp = isItc ? round2(amount - gstAmount) : amount;
         const isCashBank = (await this.getRegisterBaseBehavior(conn, bank.account_type)) === 'CASH';
@@ -4031,6 +4150,9 @@ class AccountingService {
             accountId: bankCoaId,
             description: `Disbursed via ${bank.account_name}`,
             projectId: data.projectId || '',
+            partyType,
+            partyId,
+            partyName,
             bankAccountId: bank.id,
             debit: 0,
             credit: netPayable
@@ -4071,7 +4193,7 @@ class AccountingService {
         }
         await conn.query(
           'UPDATE `solar_expenses` SET `bank_account_id` = ?, `journal_entry_id` = ?, `paid_at` = COALESCE(NULLIF(`paid_at`, ""), ?), `paid_by` = COALESCE(NULLIF(`paid_by`, ""), ?) WHERE `id` = ?',
-          [bank.id, newJournalEntryId, new Date().toISOString(), String(actor?.name || 'Admin'), id]
+          [bank.id, newJournalEntryId, nowIso, actorName, id]
         );
 
         if (tdsAmount > 0) {
@@ -4107,6 +4229,7 @@ class AccountingService {
       }
 
       const tdsNote = tdsAmount > 0 ? ` (TDS ₹${tdsAmount.toFixed(2)}, Net Payable ₹${netPayable.toFixed(2)})` : '';
+      const bankNote = selectedBank ? ` [${selectedBank.account_name}]` : '';
       await this.logAudit(
         conn,
         actor,
@@ -4114,10 +4237,20 @@ class AccountingService {
         existing ? 'UPDATE_EXPENSE' : 'SAVE_EXPENSE',
         id,
         expNo,
-        `${existing ? 'Updated' : 'Submitted'} ${expenseType} ${expNo} for ₹${amount.toFixed(2)}${tdsNote} (${status})`
+        `${existing ? 'Updated' : 'Submitted'} ${expenseType} ${expNo} for ₹${amount.toFixed(2)}${tdsNote}${bankNote} (${status})`
       );
       await conn.commit();
-      return { id, expenseNumber: expNo, status, tdsPercentage, tdsAmount, netPayable, journalEntryId: newJournalEntryId || undefined };
+      return {
+        id,
+        expenseNumber: expNo,
+        status,
+        bankAccountId: initialBankAccountId,
+        bankAccountName: selectedBank?.account_name || '',
+        tdsPercentage,
+        tdsAmount,
+        netPayable,
+        journalEntryId: newJournalEntryId || undefined
+      };
     } catch (err) {
       await conn.rollback();
       throw err;
@@ -4558,13 +4691,24 @@ class AccountingService {
       const payDate = toSqlDate(payload.paidDate) || toSqlDate(exp.expense_date) || todaySql();
       await this.assertNotLockedDate(conn, payDate);
 
-      const bankId = payload.bankAccountId || exp.bank_account_id || 'bank-main-current';
-      let [bankRows]: any = await conn.query('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1', [bankId]);
-      if (!bankRows?.length) {
-        [bankRows] = await conn.query('SELECT * FROM `solar_acc_bank_accounts` WHERE `is_active` = 1 ORDER BY `is_primary` DESC, `id` ASC LIMIT 1');
+      const bankId = String(payload.bankAccountId || exp.bank_account_id || '').trim();
+      if (!bankId) {
+        throw createHttpError('Please select a Cash or Bank account to disburse this expense.', 400);
       }
+      const [bankRows]: any = await conn.query('SELECT * FROM `solar_acc_bank_accounts` WHERE `id` = ? LIMIT 1 FOR UPDATE', [bankId]);
       const bank = bankRows?.[0];
-      if (!bank) throw createHttpError('Valid payment Cash/Bank account is required.', 400);
+      if (!bank) throw createHttpError('Selected Cash/Bank account was not found.', 400);
+      if (Number(bank.is_active ?? 1) === 0) {
+        throw createHttpError('Selected Cash/Bank account is inactive. Please choose an active account.', 400);
+      }
+
+      const [dupPaymentJeRows]: any = await conn.query(
+        "SELECT `id` FROM `solar_acc_journal_entries` WHERE `reference_type` = 'EXPENSE_PAYMENT' AND `reference_id` = ? LIMIT 1 FOR UPDATE",
+        [exp.id]
+      );
+      if (dupPaymentJeRows?.length) {
+        throw createHttpError('This expense already has a posted payment entry in the general ledger.', 400);
+      }
 
       const amount = round2(Number(exp.amount || 0));
       const tdsAmount = round2(Math.max(0, Math.min(amount, Number(exp.tds_amount || 0))));
@@ -4767,7 +4911,15 @@ class AccountingService {
         `Disbursed ₹${netPayable.toFixed(2)}${tdsAmount > 0 ? ` (TDS ₹${tdsAmount.toFixed(2)})` : ''} for ${exp.expense_number} via ${bank.account_name}`
       );
       await conn.commit();
-      return { id, status: 'PAID', netPayable, tdsAmount, journalEntryId };
+      return {
+        id,
+        status: 'PAID',
+        bankAccountId: bank.id,
+        bankAccountName: bank.account_name,
+        netPayable,
+        tdsAmount,
+        journalEntryId
+      };
     } catch (err) {
       await conn.rollback();
       throw err;
@@ -5661,7 +5813,7 @@ class AccountingService {
     const totalPages = Math.max(1, Math.ceil(total / limit));
 
     const [rows]: any = await pool.query(
-      `SELECT * FROM \`solar_acc_bank_accounts\` ${whereSql} ORDER BY \`is_primary\` DESC, \`account_name\` ASC LIMIT ? OFFSET ?`,
+      `SELECT * FROM \`solar_acc_bank_accounts\` ${whereSql} ORDER BY \`is_primary\` DESC, CASE WHEN UPPER(\`account_type\`) = 'CASH' THEN 0 ELSE 1 END ASC, \`account_name\` ASC LIMIT ? OFFSET ?`,
       [...params, limit, offset]
     );
     const data = (rows || []).map((b: any) => ({

@@ -2821,7 +2821,34 @@ class ApiClient {
     return json.data;
   }
 
-  async saveAccountingExpense(payload: any): Promise<any> {
+  async saveAccountingExpense(payload: {
+    id?: string;
+    expenseDate?: string;
+    paidDate?: string;
+    expenseType?: string;
+    vendorId?: string;
+    vendorName?: string;
+    creditorId?: string;
+    creditorName?: string;
+    employeeId?: string;
+    employeeName?: string;
+    projectId?: string;
+    projectCode?: string;
+    amount: number;
+    tdsPercentage?: number;
+    tdsAmount?: number;
+    netPayable?: number;
+    gstAmount?: number;
+    itcEligible?: boolean;
+    bankAccountId?: string;
+    markAsPaid?: boolean;
+    paymentMode?: string;
+    referenceNo?: string;
+    expenseAccountId?: string;
+    notes?: string;
+    status?: string;
+    [key: string]: any;
+  }): Promise<any> {
     const res = await this.request(`${this.baseUrl}/accounting/expenses`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -2848,7 +2875,10 @@ class ApiClient {
     return data.data;
   }
 
-  async payAccountingExpense(id: string, payload: { bankAccountId: string; paidDate?: string }): Promise<any> {
+  async payAccountingExpense(
+    id: string,
+    payload: { bankAccountId: string; paidDate?: string; paymentMode?: string; referenceNo?: string }
+  ): Promise<any> {
     const res = await this.request(`${this.baseUrl}/accounting/expenses/${encodeURIComponent(id)}/pay`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

@@ -307,7 +307,11 @@ export const SearchableBankSelect: React.FC<SearchableBankSelectProps> = ({
           }`}
         >
           <div className="min-w-0 flex-1 flex items-center gap-1.5">
-            <Landmark className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            {String(selectedBank?.accountType || '').toUpperCase() === 'CASH' ? (
+              <Wallet className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+            ) : (
+              <Landmark className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+            )}
             {selectedBank ? (
               <div className="min-w-0 flex-1 truncate">
                 <span className="font-semibold text-slate-900">{selectedBank.accountName}</span>
@@ -474,7 +478,7 @@ export const SearchableBankSelect: React.FC<SearchableBankSelectProps> = ({
                   const navIdx = (includeAllOption ? 1 : 0) + idx;
                   const isSelected = b.id === value;
                   const isActive = navIdx === highlightedIndex;
-                  const isCash = b.accountType === 'CASH';
+                  const isCash = String(b.accountType || '').toUpperCase() === 'CASH';
                   return (
                     <div
                       key={b.id}

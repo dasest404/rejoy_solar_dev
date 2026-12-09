@@ -1,6 +1,7 @@
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   AccountingWorkspace,
+  BankAccount,
   Creditor,
   ExpenseClaimAttachment,
   ExpenseRecord,
@@ -16,6 +17,7 @@ import { formatINR, formatDateIN, round2, resolveAccountTypeClassification } fro
 import { CreateMasterOptionModal } from './CreateMasterOptionModal';
 import { SearchableVendorSelect } from '../common/SearchableVendorSelect';
 import { SearchableCreditorSelect } from '../common/SearchableCreditorSelect';
+import { SearchableBankSelect } from '../common/SearchableBankSelect';
 import { QuickCreditorModal } from './QuickCreditorModal';
 import {
   Plus,
@@ -103,13 +105,13 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [editingIsPaid, setEditingIsPaid] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [bankError, setBankError] = useState<string | null>(null);
   const [payError, setPayError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [payModalExpense, setPayModalExpense] = useState<ExpenseRecord | null>(null);
-  const [payBankId, setPayBankId] = useState(
-    workspace.bankAccounts.find(b => b.isPrimary)?.id || workspace.bankAccounts[0]?.id || ''
-  );
+  const [payBankId, setPayBankId] = useState('');
+  const [payDate, setPayDate] = useState(new Date().toISOString().slice(0, 10));
   const [rejectTargetId, setRejectTargetId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [rejectError, setRejectError] = useState<string | null>(null);
@@ -149,6 +151,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
   const [form, setForm] = useState({
     id: '',
     expenseDate: today,
+    paidDate: today,
     expenseType: 'DIRECT_EXPENSE' as string,
     vendorId: '',
     vendorName: '',
@@ -161,6 +164,8 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     tdsAmount: 0,
     gstAmount: 0,
     itcEligible: false,
+    bankAccountId: '',
+    markAsPaid: false,
     referenceNo: '',
     expenseAccountId: 'acc-5020',
     notes: ''
@@ -181,6 +186,14 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     }
     return map;
   }, [workspace.accounts]);
+
+  const bankById = useMemo(() => {
+    const map = new Map<string, BankAccount>();
+    for (const b of workspace.bankAccounts || []) {
+      if (b?.id) map.set(b.id, b);
+    }
+    return map;
+  }, [workspace.bankAccounts]);
 
   const hydratedVendors = useMemo(() => {
     if (!form.vendorId || vendors.some(v => v.id === form.vendorId)) return vendors;
@@ -410,11 +423,13 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
 
   const openCreateModal = () => {
     setFormError(null);
+    setBankError(null);
     setEditingIsPaid(false);
     setTdsManuallyOverridden(false);
     setForm({
       id: '',
       expenseDate: today,
+      paidDate: today,
       expenseType: 'DIRECT_EXPENSE',
       vendorId: '',
       vendorName: '',
@@ -427,6 +442,8 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
       tdsAmount: 0,
       gstAmount: 0,
       itcEligible: false,
+      bankAccountId: '',
+      markAsPaid: false,
       referenceNo: '',
       expenseAccountId: 'acc-5020',
       notes: ''
@@ -436,7 +453,9 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
 
   const openEditModal = (exp: ExpenseRecord) => {
     setFormError(null);
-    setEditingIsPaid(Boolean(exp.status === 'PAID' || exp.journalEntryId));
+    setBankError(null);
+    const isAlreadyPaid = Boolean(exp.status === 'PAID' || exp.journalEntryId);
+    setEditingIsPaid(isAlreadyPaid);
     const amt = round2(Number(exp.amount || 0));
     const pct = round2(Number(exp.tdsPercentage || 0));
     const tds = round2(Number(exp.tdsAmount || 0));
@@ -444,9 +463,11 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     setTdsManuallyOverridden(tds > 0 && Math.abs(tds - autoTds) > 0.01);
     const hasLegacyVendorText =
       !exp.vendorId && !exp.creditorId && exp.vendorName && exp.vendorName !== 'General Expense';
+    const expDateNorm = (exp.expenseDate || exp.date || today).slice(0, 10);
     setForm({
       id: exp.id,
-      expenseDate: (exp.expenseDate || exp.date || today).slice(0, 10),
+      expenseDate: expDateNorm,
+      paidDate: (exp.paidAt ? String(exp.paidAt).slice(0, 10) : '') || expDateNorm,
       expenseType: exp.expenseType || 'DIRECT_EXPENSE',
       vendorId: exp.vendorId || '',
       vendorName: exp.vendorId ? (exp.vendorName || '') : (hasLegacyVendorText ? exp.vendorName : ''),
@@ -459,11 +480,20 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
       tdsAmount: tds,
       gstAmount: round2(Number(exp.gstAmount || 0)),
       itcEligible: Boolean(exp.itcEligible),
+      bankAccountId: exp.bankAccountId || '',
+      markAsPaid: isAlreadyPaid,
       referenceNo: exp.referenceNo || '',
       expenseAccountId: exp.expenseAccountId || 'acc-5020',
       notes: exp.notes || ''
     });
     setIsModalOpen(true);
+  };
+
+  const openPayModal = (exp: ExpenseRecord) => {
+    setPayError(null);
+    setPayBankId(exp.bankAccountId || '');
+    setPayDate(today);
+    setPayModalExpense(exp);
   };
 
   const handleAmountChange = (rawVal: string) => {
@@ -520,6 +550,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
     e.preventDefault();
     if (saving) return;
     setFormError(null);
+    setBankError(null);
 
     const emp = employees.find(em => em.id === form.employeeId);
     const proj = projects.find(p => p.id === form.projectId);
@@ -549,6 +580,12 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
       setFormError('TDS Amount cannot exceed the Total Expense Amount.');
       return;
     }
+    if (form.markAsPaid && !form.bankAccountId) {
+      const msg = 'Please select a Bank or Cash Account to record this expense payment.';
+      setBankError(msg);
+      setFormError(msg);
+      return;
+    }
 
     setSaving(true);
     try {
@@ -557,6 +594,9 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
         : undefined;
       const selectedCreditor = form.creditorId
         ? hydratedCreditors.find(c => c.id === form.creditorId)
+        : undefined;
+      const selectedBank = form.bankAccountId
+        ? bankById.get(form.bankAccountId)
         : undefined;
 
       const resolvedVendorName =
@@ -567,6 +607,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
       await apiClient.saveAccountingExpense({
         id: form.id || undefined,
         expenseDate: form.expenseDate,
+        paidDate: form.markAsPaid ? (form.paidDate || form.expenseDate) : undefined,
         expenseType: form.expenseType,
         vendorId: selectedVendor?.id || undefined,
         vendorName: resolvedVendorName || undefined,
@@ -582,6 +623,9 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
         netPayable: round2(Math.max(0, grossAmount - tdsAmt)),
         gstAmount: round2(Number(form.gstAmount || 0)),
         itcEligible: form.itcEligible,
+        bankAccountId: form.bankAccountId || '',
+        markAsPaid: form.markAsPaid,
+        paymentMode: form.markAsPaid && selectedBank ? selectedBank.accountName : undefined,
         referenceNo: form.referenceNo,
         expenseAccountId: form.expenseAccountId,
         notes: form.notes
@@ -590,8 +634,8 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
       await onRefresh();
       showToast(
         form.id
-          ? (editingIsPaid ? 'Expense updated and accounting ledger balances recalculated.' : 'Expense updated in finance workflow.')
-          : 'Expense entry submitted to finance workflow.',
+          ? (form.markAsPaid ? 'Expense saved, paid, and ledger balances updated.' : 'Expense updated in finance workflow.')
+          : (form.markAsPaid ? 'Expense recorded, paid, and posted to General Ledger & Bank Register.' : 'Expense entry submitted as unpaid/pending.'),
         'success'
       );
     } catch (err: any) {
@@ -730,16 +774,20 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
       setPayError('This claim is linked to Payroll settlement and cannot be disbursed separately.');
       return;
     }
+    if (!payBankId) {
+      setPayError('Please select a Cash or Bank Account to disburse this expense.');
+      return;
+    }
     setPayError(null);
     setBusyId(payModalExpense.id);
     try {
       await apiClient.payAccountingExpense(payModalExpense.id, {
         bankAccountId: payBankId,
-        paidDate: today
+        paidDate: payDate || today
       });
       setPayModalExpense(null);
       await onRefresh();
-      showToast('Expense disbursed & posted to general ledger.', 'success');
+      showToast('Expense disbursed & posted to General Ledger and Bank Register.', 'success');
     } catch (err: any) {
       const msg = err?.message || 'Failed to pay expense';
       setPayError(msg);
@@ -1001,6 +1049,14 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                       {exp.projectCode ? ` · ${exp.projectCode}` : ''}
                     </span>
                   </div>
+                  {exp.bankAccountId && (
+                    <div className="text-[11px] text-slate-600">
+                      {st === 'PAID' ? 'Paid via ' : 'Preferred Account: '}
+                      <strong className="text-slate-800">
+                        {bankById.get(exp.bankAccountId)?.accountName || exp.bankAccountName || exp.paymentMode || exp.bankAccountId}
+                      </strong>
+                    </div>
+                  )}
                   {exp.itcEligible && Number(exp.gstAmount) > 0 && (
                     <div className="text-[11px] text-emerald-700 font-mono">ITC {formatINR(exp.gstAmount || 0)}</div>
                   )}
@@ -1012,7 +1068,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                     >
                       <Eye className="w-3.5 h-3.5" /> View
                     </button>
-                    {canEdit && (
+                    {canEdit && String(exp.settlementMethod || '').toUpperCase() !== 'PAYROLL' && (
                       <button
                         type="button"
                         onClick={() => openEditModal(exp)}
@@ -1044,10 +1100,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                     {canApprove && st === 'APPROVED' && String(exp.settlementMethod || '').toUpperCase() !== 'PAYROLL' && (
                       <button
                         type="button"
-                        onClick={() => {
-                          setPayError(null);
-                          setPayModalExpense(exp);
-                        }}
+                        onClick={() => openPayModal(exp)}
                         className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded text-xs font-semibold cursor-pointer"
                       >
                         <Wallet className="w-3 h-3" /> Pay
@@ -1186,7 +1239,16 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                           </div>
                         )}
                         {sm === 'SEPARATE_PAYMENT' && (
-                          <div className="text-[10px] font-mono text-emerald-700 mt-1">Paid Separately</div>
+                          <div className="text-[10px] font-mono text-emerald-700 mt-1">
+                            {exp.bankAccountId
+                              ? `Paid · ${bankById.get(exp.bankAccountId)?.accountName || exp.bankAccountName || exp.paymentMode || 'Cash/Bank'}`
+                              : 'Paid Separately'}
+                          </div>
+                        )}
+                        {sm !== 'SEPARATE_PAYMENT' && sm !== 'PAYROLL' && exp.bankAccountId && (
+                          <div className="text-[10px] text-slate-500 mt-1">
+                            Acct: {bankById.get(exp.bankAccountId)?.accountName || exp.bankAccountName || exp.bankAccountId}
+                          </div>
                         )}
                         {sm === 'NONE' && st === 'APPROVED' && (exp.isEmployeeClaim || exp.expenseType === 'REIMBURSEMENT') && (
                           <div className="text-[10px] font-mono text-slate-500 mt-1">Payable (acc-2200)</div>
@@ -1246,10 +1308,7 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                           ) : (
                             <button
                               type="button"
-                              onClick={() => {
-                                setPayError(null);
-                                setPayModalExpense(exp);
-                              }}
+                              onClick={() => openPayModal(exp)}
                               className="inline-flex items-center gap-1 px-2.5 py-1 bg-amber-500 hover:bg-amber-600 text-white rounded text-xs font-semibold cursor-pointer"
                             >
                               <Wallet className="w-3 h-3" /> Pay
@@ -1333,14 +1392,14 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
       {/* Pay Expense Modal */}
       {payModalExpense && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-900/50">
-          <div className="w-full max-w-sm max-h-[90vh] flex flex-col bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xl">
+          <div className="w-full max-w-md max-h-[90vh] flex flex-col bg-white rounded-xl border border-slate-200 overflow-hidden shadow-xl">
             <div className="flex items-center justify-between px-4 sm:px-5 py-3.5 border-b border-slate-200 bg-slate-50 shrink-0">
               <h3 className="text-sm font-bold text-slate-900 truncate">Disburse {payModalExpense.expenseNumber}</h3>
-              <button type="button" onClick={() => setPayModalExpense(null)} className="text-slate-400 hover:text-slate-600 p-1">
+              <button type="button" onClick={() => setPayModalExpense(null)} className="text-slate-400 hover:text-slate-600 p-1 cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <form onSubmit={handlePayExpense} className="p-4 sm:p-5 space-y-3 overflow-y-auto">
+            <form onSubmit={handlePayExpense} className="p-4 sm:p-5 space-y-3.5 overflow-y-auto">
               {payError && (
                 <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-xs text-rose-700 flex items-center gap-2">
                   <AlertCircle className="w-4 h-4 shrink-0" />
@@ -1358,17 +1417,17 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                 </div>
                 <div className="flex justify-between gap-2">
                   <span>Gross Expense:</span>
-                  <strong className="font-mono text-slate-900">{formatINR(payModalExpense.amount)}</strong>
+                  <strong className="font-mono tabular-nums text-slate-900">{formatINR(payModalExpense.amount)}</strong>
                 </div>
                 {Number(payModalExpense.tdsAmount || 0) > 0 && (
                   <div className="flex justify-between gap-2 text-amber-800">
                     <span>Less TDS ({round2(Number(payModalExpense.tdsPercentage || 0))}%):</span>
-                    <strong className="font-mono">- {formatINR(payModalExpense.tdsAmount || 0)}</strong>
+                    <strong className="font-mono tabular-nums">- {formatINR(payModalExpense.tdsAmount || 0)}</strong>
                   </div>
                 )}
                 <div className="flex justify-between gap-2 pt-1 border-t border-slate-200 text-emerald-800 font-semibold">
                   <span>Net Bank/Cash Payout:</span>
-                  <strong className="font-mono">
+                  <strong className="font-mono tabular-nums">
                     {formatINR(
                       payModalExpense.netPayable !== undefined
                         ? payModalExpense.netPayable
@@ -1378,19 +1437,29 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Disburse From Cash / Bank *</label>
-                <select
-                  required
+                <SearchableBankSelect
+                  id="pay-expense-bank-select"
+                  label="Disburse From Bank / Cash Account"
                   value={payBankId}
-                  onChange={e => setPayBankId(e.target.value)}
+                  bankAccounts={workspace.bankAccounts}
+                  onChange={b => {
+                    setPayError(null);
+                    setPayBankId(b?.id || '');
+                  }}
+                  placeholder="Search bank or cash account (e.g. Petty Cash)..."
+                  required={true}
+                  showClear={false}
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Date *</label>
+                <input
+                  type="date"
+                  required
+                  value={payDate}
+                  onChange={e => setPayDate(e.target.value)}
                   className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
-                >
-                  {workspace.bankAccounts.filter(b => b.isActive).map(b => (
-                    <option key={b.id} value={b.id}>
-                      {b.accountName} ({formatINR(b.currentBalance)})
-                    </option>
-                  ))}
-                </select>
+                />
               </div>
               <div className="flex flex-wrap justify-end gap-2 pt-2">
                 <button
@@ -1403,9 +1472,9 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                 <button
                   type="submit"
                   disabled={busyId === payModalExpense.id}
-                  className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-50"
                 >
-                  Disburse & Post Ledger
+                  {busyId === payModalExpense.id ? 'Disbursing...' : 'Disburse & Post Ledger'}
                 </button>
               </div>
             </form>
@@ -1687,6 +1756,135 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                 </div>
               </div>
 
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Reference / Bill # (Optional)</label>
+                <input
+                  type="text"
+                  value={form.referenceNo}
+                  onChange={e => setForm({ ...form, referenceNo: e.target.value })}
+                  placeholder="UTR / Cheque / Receipt No."
+                  className="w-full text-xs border border-slate-200 rounded-lg px-3 py-2"
+                />
+              </div>
+
+              {/* Payment Status & Bank / Cash Account Selection */}
+              <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-800">Payment &amp; Bank / Cash Account</span>
+                  <span className="text-[11px] font-medium text-slate-500">
+                    {form.markAsPaid ? 'Required for payment posting' : 'Optional while pending / unpaid'}
+                  </span>
+                </div>
+
+                {(canApprove || editingIsPaid) && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={editingIsPaid}
+                      onClick={() => {
+                        setBankError(null);
+                        setFormError(null);
+                        setForm(prev => ({ ...prev, markAsPaid: false }));
+                      }}
+                      className={`text-left px-3 py-2.5 rounded-lg border text-xs transition-colors ${
+                        editingIsPaid
+                          ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
+                          : !form.markAsPaid
+                            ? 'bg-white border-amber-500 ring-2 ring-amber-500/20 text-slate-900 cursor-pointer'
+                            : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300 cursor-pointer'
+                      }`}
+                    >
+                      <div className="font-bold">Save as Unpaid / Pending</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        Bank balance stays unchanged until paid
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBankError(null);
+                        setFormError(null);
+                        setForm(prev => ({
+                          ...prev,
+                          markAsPaid: true,
+                          paidDate: prev.paidDate || prev.expenseDate || today
+                        }));
+                      }}
+                      className={`text-left px-3 py-2.5 rounded-lg border text-xs transition-colors cursor-pointer ${
+                        form.markAsPaid
+                          ? 'bg-white border-emerald-600 ring-2 ring-emerald-500/20 text-slate-900'
+                          : 'bg-white border-slate-200 text-slate-600 hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="font-bold text-emerald-800">Pay Now &amp; Post to Ledger</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        Updates Bank/Cash balance &amp; GL immediately
+                      </div>
+                    </button>
+                  </div>
+                )}
+
+                <div className={`grid grid-cols-1 ${form.markAsPaid && !editingIsPaid ? 'sm:grid-cols-3' : ''} gap-3`}>
+                  <div className={form.markAsPaid && !editingIsPaid ? 'sm:col-span-2' : ''}>
+                    <SearchableBankSelect
+                      id="expense-bank-select"
+                      label={
+                        form.markAsPaid
+                          ? 'Bank / Cash Account'
+                          : 'Bank / Cash Account (Optional)'
+                      }
+                      value={form.bankAccountId}
+                      bankAccounts={workspace.bankAccounts}
+                      onChange={b => {
+                        setBankError(null);
+                        setFormError(null);
+                        setForm(prev => ({ ...prev, bankAccountId: b?.id || '' }));
+                      }}
+                      placeholder="Search bank or cash account (e.g. Petty Cash)..."
+                      required={form.markAsPaid}
+                      showClear={!form.markAsPaid}
+                      error={bankError || undefined}
+                    />
+                  </div>
+                  {form.markAsPaid && !editingIsPaid && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Date *</label>
+                      <input
+                        type="date"
+                        required={form.markAsPaid}
+                        value={form.paidDate}
+                        onChange={e => setForm(prev => ({ ...prev, paidDate: e.target.value }))}
+                        className="w-full text-xs bg-white border border-slate-200 rounded-lg px-3 py-2"
+                      />
+                    </div>
+                  )}
+                </div>
+
+                {(() => {
+                  const chosenBank = form.bankAccountId ? bankById.get(form.bankAccountId) : undefined;
+                  if (form.markAsPaid && chosenBank) {
+                    return (
+                      <div className="text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg px-3 py-2">
+                        Net payout of <strong className="font-mono tabular-nums">{formatINR(Math.max(0, netPayable))}</strong> will be credited from{' '}
+                        <strong>{chosenBank.accountName}</strong> ({chosenBank.accountType}) and posted to General Ledger &amp; Cash/Bank Register.
+                      </div>
+                    );
+                  }
+                  if (form.markAsPaid) {
+                    return (
+                      <div className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                        Select a Bank Account or Cash Account above to record and post this expense payment.
+                      </div>
+                    );
+                  }
+                  return (
+                    <div className="text-[11px] text-slate-600 bg-white border border-slate-200 rounded-lg px-3 py-1.5">
+                      Unpaid / pending expense: no bank or cash balance will be reduced until disbursed.
+                    </div>
+                  );
+                })()}
+              </div>
+
               <label className="inline-flex items-center gap-2 text-xs text-slate-700 font-medium cursor-pointer">
                 <input
                   type="checkbox"
@@ -1717,9 +1915,13 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                 <button
                   type="submit"
                   disabled={saving}
-                  className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold rounded-lg cursor-pointer"
+                  className="px-4 py-2 bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold rounded-lg cursor-pointer disabled:opacity-50"
                 >
-                  {saving ? 'Submitting...' : form.id ? 'Save Changes' : 'Submit Expense'}
+                  {saving
+                    ? (form.markAsPaid ? 'Posting Payment...' : 'Submitting...')
+                    : form.id
+                      ? (form.markAsPaid ? 'Save & Post Ledger' : 'Save Changes')
+                      : (form.markAsPaid ? 'Record & Pay Expense' : 'Submit Expense')}
                 </button>
               </div>
             </form>
@@ -1820,6 +2022,16 @@ export const ExpensesFinanceTab: React.FC<ExpensesFinanceTabProps> = ({
                 <div className="flex flex-wrap justify-between gap-1">
                   <span className="text-slate-500">Settlement Journal:</span>
                   <span className="font-mono text-slate-700 break-all">{viewExpense.journalEntryId}</span>
+                </div>
+              )}
+              {viewExpense.bankAccountId && (
+                <div className="flex flex-wrap justify-between gap-1">
+                  <span className="text-slate-500">
+                    {viewExpense.status === 'PAID' ? 'Paid From Account:' : 'Preferred Account:'}
+                  </span>
+                  <strong className="text-slate-900">
+                    {bankById.get(viewExpense.bankAccountId)?.accountName || viewExpense.bankAccountName || viewExpense.paymentMode || viewExpense.bankAccountId}
+                  </strong>
                 </div>
               )}
               {viewExpense.settlementMethod && viewExpense.settlementMethod !== 'NONE' && (

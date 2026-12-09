@@ -507,6 +507,7 @@ export interface ExpenseRecord {
   gstAmount?: number;
   itcEligible?: boolean;
   bankAccountId?: string;
+  bankAccountName?: string;
   expenseAccountId?: string;
   journalEntryId?: string;
   approvalJournalEntryId?: string;
